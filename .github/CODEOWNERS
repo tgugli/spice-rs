@@ -1,0 +1,8 @@
+# Sensitive files: the guardrails and the definition of "correct".
+# Replace @OWNER-PLACEHOLDER with the repository owner's GitHub handle.
+/.github/              @OWNER-PLACEHOLDER
+/.claude/              @OWNER-PLACEHOLDER
+/scripts/check.sh      @OWNER-PLACEHOLDER
+/tests/acceptance/     @OWNER-PLACEHOLDER
+/tests/golden/         @OWNER-PLACEHOLDER
+/Cargo.toml            @OWNER-PLACEHOLDER

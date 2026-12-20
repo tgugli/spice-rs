@@ -1,0 +1,5 @@
+# spice-rs
+
+- Check everything with `scripts/check.sh` (fmt, clippy -D warnings, all tests in release). CI runs the same script, so green locally means green in CI.
+- Units are SI everywhere. The parser converts suffixes (`1k`, `10u`, `1meg`) at parse time, so device and analysis code only ever see plain `f64` SI values and never handle suffixes.
+- Reference results come from ngspice (`tests/golden/`, generated from `tests/netlists/`). Tolerances live in `tests/acceptance/tolerances.toml`. Don't loosen a tolerance to make a test pass: a loosened tolerance hides real numerical bugs. If you think one is wrong, say so.
