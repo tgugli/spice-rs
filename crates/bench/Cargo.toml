@@ -1,0 +1,18 @@
+[package]
+name = "spice-bench"
+description = "Runtime and peak-memory comparison of spice-rs against ngspice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "spice-bench"
+path = "src/main.rs"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# The generated circuits must parse with the real spice-rs parser.
+spice-netlist = { version = "0.1.0", path = "../netlist" }
