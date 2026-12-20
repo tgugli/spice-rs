@@ -1,0 +1,8 @@
+Series RLC, output across R, resonance near 5.03 kHz
+* golden: v(b) i(v1)
+V1 in 0 AC 1
+L1 in a 1m
+C1 a b 1u
+R1 b 0 10
+.ac dec 50 100 100k
+.end

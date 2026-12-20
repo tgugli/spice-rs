@@ -1,0 +1,8 @@
+Underdamped series RLC step response
+* golden: v(b) i(l1)
+V1 in 0 PULSE(0 1 0 1n 1n 10m 20m)
+R1 in a 10
+L1 a b 1m
+C1 b 0 1u
+.tran 1u 1m
+.end

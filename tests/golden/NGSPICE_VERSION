@@ -1,0 +1,2 @@
+ngspice-42 : Circuit level simulation program
+.options reltol=1e-6 vntol=1e-9 abstol=1e-15

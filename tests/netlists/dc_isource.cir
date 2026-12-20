@@ -1,0 +1,10 @@
+Current source and voltage source driving a resistor network
+* golden: v(a) v(b) v(c) i(v1)
+I1 0 a DC 2m
+R1 a 0 1k
+R2 a b 2k
+R3 b 0 2k
+V1 c 0 DC 3
+R4 c b 1k
+.op
+.end

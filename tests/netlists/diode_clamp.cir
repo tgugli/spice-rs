@@ -1,0 +1,11 @@
+Series diode pair with a reverse diode and parallel resistor
+* golden: v(a) v(b) i(v1)
+V1 in 0 DC 10
+R1 in a 1k
+D1 a b dmod
+D2 b 0 dmod
+R2 a 0 10k
+D3 0 a dmod
+.model dmod D(IS=1e-12 N=1.5)
+.op
+.end

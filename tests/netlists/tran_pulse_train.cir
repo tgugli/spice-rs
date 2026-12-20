@@ -1,0 +1,7 @@
+Periodic pulse train into an RC load
+* golden: v(out)
+V1 in 0 PULSE(0 5 10u 1u 1u 100u 250u)
+R1 in out 2k
+C1 out 0 22n
+.tran 1u 1m
+.end

@@ -1,0 +1,7 @@
+RL step response, tau = 100 us
+* golden: v(a) i(l1)
+V1 in 0 PULSE(0 2 0 1n 1n 10m 20m)
+R1 in a 100
+L1 a 0 10m
+.tran 1u 500u
+.end

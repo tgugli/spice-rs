@@ -1,0 +1,10 @@
+Two voltage sources and a current source
+* golden: v(a) v(b) v(c) i(v1) i(v2)
+V1 a 0 DC 5
+V2 c 0 DC -3
+R1 a b 1k
+R2 b c 2k
+R3 b 0 500
+I1 b 0 DC 1m
+.op
+.end

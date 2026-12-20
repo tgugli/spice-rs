@@ -1,0 +1,7 @@
+Resistive voltage divider
+* golden: v(in) v(mid) i(v1)
+V1 in 0 DC 10
+R1 in mid 1k
+R2 mid 0 3k
+.op
+.end

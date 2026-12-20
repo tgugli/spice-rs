@@ -1,0 +1,8 @@
+Parallel RLC tank driven by an AC current source
+* golden: v(a)
+I1 0 a AC 1m
+R1 a 0 1k
+L1 a 0 10m
+C1 a 0 100n
+.ac dec 50 100 100k
+.end

@@ -1,0 +1,9 @@
+Small-signal response of a forward-biased diode
+* golden: v(a)
+V1 in 0 DC 2 AC 1
+R1 in a 1k
+D1 a 0 dmod
+C1 a 0 10u
+.model dmod D(IS=1e-14 N=1)
+.ac dec 20 1 1meg
+.end

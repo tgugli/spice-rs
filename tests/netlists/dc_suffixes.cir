@@ -1,0 +1,14 @@
+Value suffixes, including M meaning milli
+* golden: v(in) v(a) v(b) v(c) v(d) i(v1)
+V1 in 0 DC 1.5
+R1 in a 4.7k
+R2 a b 2.2MEG
+R3 b 0 1meg
+R4 a 0 100k
+R5 b c 470
+R6 c 0 0.47k
+I1 0 c 10u
+R7 c d 1M
+R8 d 0 1kohm
+.op
+.end
