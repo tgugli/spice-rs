@@ -163,6 +163,13 @@ pub(crate) fn run(
     tmax: Option<f64>,
     options: &Options,
 ) -> Result<Waveform, SimError> {
+    if c.u.len() == 0 {
+        // Nothing but ground: nothing to report, as for an operating point.
+        return Ok(Waveform {
+            time: vec![0.0, tstop],
+            ..Waveform::default()
+        });
+    }
     // Every source's waveform, by element index.
     let waves: Vec<Option<Wave>> = c
         .elems

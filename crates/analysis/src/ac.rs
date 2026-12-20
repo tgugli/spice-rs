@@ -48,6 +48,13 @@ fn phasor(spec: &SourceSpec) -> (f64, f64) {
 /// The AC sweep of `c` linearized at operating point `x_op`.
 pub(crate) fn sweep(c: &Circuit, x_op: &[f64], freqs: Vec<f64>) -> Result<AcSweep, SimError> {
     let n = c.u.len();
+    if n == 0 {
+        // Nothing but ground: nothing to report, as for an operating point.
+        return Ok(AcSweep {
+            freq: freqs,
+            ..AcSweep::default()
+        });
+    }
     let gd: Vec<f64> = c
         .diodes
         .iter()

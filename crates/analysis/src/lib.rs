@@ -627,4 +627,23 @@ mod tests {
         assert_eq!(w.voltages["out"][0], 2.0);
         assert!((w.voltages["out"].last().unwrap() - 3.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn ground_only_circuit_reports_nothing_in_every_analysis() {
+        let n =
+            spice_netlist::parse("t\nR1 0 0 1k\n.op\n.tran 1u 1m\n.ac dec 1 1 10\n.end\n").unwrap();
+        let r = run(&n).unwrap();
+        assert_eq!(r[0], AnalysisResult::Op(OpPoint::default()));
+        match &r[1] {
+            AnalysisResult::Tran(w) => {
+                assert_eq!(w.time, [0.0, 1e-3]);
+                assert!(w.voltages.is_empty() && w.currents.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        match &r[2] {
+            AnalysisResult::Ac(a) => assert_eq!(a.freq.len(), 2),
+            other => panic!("{other:?}"),
+        }
+    }
 }
