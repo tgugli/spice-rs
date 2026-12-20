@@ -141,8 +141,13 @@ impl Diode {
                 } else {
                     vcrit
                 }
-            } else {
+            } else if vnew > 0.0 {
                 vte * (vnew / vte).ln()
+            } else {
+                // Only reachable when IS is so large that vcrit is negative:
+                // the log needs a positive voltage, and a step that ends
+                // reverse biased needs no limiting.
+                return (vnew, false);
             };
             (limited, true)
         } else {
@@ -384,6 +389,14 @@ mod tests {
         // From reverse bias: vte ln(vnew / vte).
         let (v, limited) = d.limit(100.0, -1.0);
         assert!(limited && (v - vte * (100.0 / vte).ln()).abs() < 1e-15);
+        // An IS so large that vcrit is negative: no log of a non-positive
+        // voltage, at 0 or below.
+        let big = Diode { is: 0.1, n: 1.0 };
+        assert!(big.vcrit() < 0.0);
+        for vnew in [-0.01, 0.0] {
+            let (v, limited) = big.limit(vnew, -0.1);
+            assert!(v.is_finite() && v == vnew && !limited, "{vnew}: {v}");
+        }
     }
 
     #[test]

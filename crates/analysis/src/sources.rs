@@ -188,10 +188,24 @@ impl Wave {
 /// At t = 0 neither function depends on the `.tran` defaults (delays are
 /// never negative), so this holds for a bare `.op` too.
 pub(crate) fn dc_value(name: &str, spec: &SourceSpec) -> Result<f64, SimError> {
+    // (For `.op` and the operating point of `.ac`; ngspice's MODEDCOP.)
     match spec.dc {
         Some(v) => Ok(v),
         // Any tstep and tstop give the same value at t = 0.
         None => Ok(Wave::new(name, spec, 1.0, 1.0)?.value(0.0)),
+    }
+}
+
+/// The value a source takes in a transient run's own operating point
+/// (ngspice's MODETRANOP): its time function at t = 0 whenever it has one,
+/// even if it also has a DC value (`vsrcload.c` uses the DC value only in
+/// MODEDCOP), so the run starts where its sources start. Otherwise its DC
+/// value, or 0.
+pub(crate) fn tran_op_value(name: &str, spec: &SourceSpec) -> Result<f64, SimError> {
+    match spec.tran {
+        // Any tstep and tstop give the same value at t = 0.
+        Some(_) => Ok(Wave::new(name, spec, 1.0, 1.0)?.value(0.0)),
+        None => Ok(spec.dc.unwrap_or(0.0)),
     }
 }
 
@@ -285,6 +299,9 @@ mod tests {
         assert_eq!(dc_value("v1", &spec("DC 3 PULSE(1 2)")).unwrap(), 3.0);
         assert!((dc_value("v1", &spec("SIN(1 2 1k 0 0 30)")).unwrap() - 2.0).abs() < 1e-15);
         assert_eq!(dc_value("v1", &spec("AC 1")).unwrap(), 0.0);
+        // A transient's operating point uses the function even with a DC value.
+        assert_eq!(tran_op_value("v1", &spec("DC 3 PULSE(1 2)")).unwrap(), 1.0);
+        assert_eq!(tran_op_value("v1", &spec("DC 3 AC 1")).unwrap(), 3.0);
         assert!(matches!(
             dc_value("v1", &spec("PULSE(1 2 -1u)")),
             Err(SimError::Unsupported(_))

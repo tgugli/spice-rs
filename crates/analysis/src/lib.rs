@@ -31,7 +31,9 @@
 //!   module).
 //!
 //! A source with no DC value takes its time function's value at t = 0 in
-//! the operating point, as in ngspice.
+//! the operating point, as in ngspice. A transient run's own operating point
+//! uses each source's time function at t = 0 even when it has a DC value,
+//! also as in ngspice, so the run starts where its sources start.
 
 mod ac;
 mod circuit;
@@ -41,7 +43,7 @@ mod tran;
 
 use circuit::Circuit;
 use newton::NewtonError;
-use spice_netlist::{Analysis, Netlist};
+use spice_netlist::{Analysis, Netlist, SourceSpec};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -155,7 +157,7 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
         .iter()
         .map(|a| match *a {
             Analysis::Op => {
-                let x = dc_solution(&circuit, options)?;
+                let x = dc_solution(&circuit, options, sources::dc_value)?;
                 Ok(AnalysisResult::Op(op_point(&circuit, &x)))
             }
             Analysis::Tran {
@@ -169,7 +171,7 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
                         ".tran with tstart = {tstart:e} s: only tstart = 0 is supported"
                     )));
                 }
-                let x = dc_solution(&circuit, options)?;
+                let x = dc_solution(&circuit, options, sources::tran_op_value)?;
                 tran::run(&circuit, &x, tstep, tstop, tmax, options).map(AnalysisResult::Tran)
             }
             Analysis::AcDec {
@@ -177,7 +179,7 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
                 fstart,
                 fstop,
             } => {
-                let x = dc_solution(&circuit, options)?;
+                let x = dc_solution(&circuit, options, sources::dc_value)?;
                 let freqs = ac::decade_points(points_per_decade, fstart, fstop);
                 ac::sweep(&circuit, &x, freqs).map(AnalysisResult::Ac)
             }
@@ -188,12 +190,16 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
 /// The DC operating point, as a vector of every unknown (internal nodes
 /// included). Linear circuits take one linear solve; circuits with diodes
 /// use Newton-Raphson, starting every junction at `vcrit` as SPICE does.
-pub(crate) fn dc_solution(c: &Circuit, options: &Options) -> Result<Vec<f64>, SimError> {
+pub(crate) fn dc_solution(
+    c: &Circuit,
+    options: &Options,
+    value: impl Fn(&str, &SourceSpec) -> Result<f64, SimError>,
+) -> Result<Vec<f64>, SimError> {
     let n = c.u.len();
     if n == 0 {
         return Ok(Vec::new());
     }
-    let lin = c.dc_stamps(sources::dc_value)?;
+    let lin = c.dc_stamps(value)?;
     let mut x = vec![0.0; n];
     let mut vj: Vec<f64> = c.diodes.iter().map(|d| d.model.vcrit()).collect();
     let params = newton::Params {
@@ -617,15 +623,24 @@ mod tests {
     }
 
     #[test]
-    fn tran_starts_from_the_operating_point() {
-        // DC 2 holds at the operating point; the PULSE takes over after.
-        let w = tran(
-            "t\nV1 in 0 DC 2 PULSE(2 3 1u 1u)\nR1 in out 1k\nC1 out 0 1n\n.tran 1u 20u\n.end\n",
-            &Options::default(),
-        )
-        .unwrap();
-        assert_eq!(w.voltages["out"][0], 2.0);
-        assert!((w.voltages["out"].last().unwrap() - 3.0).abs() < 1e-6);
+    fn tran_starts_from_the_sources_value_at_zero() {
+        // As in ngspice, the transient's operating point takes the PULSE at
+        // t = 0 (1 V), not the DC value (0 V), which only a plain .op uses.
+        let src = "t\nV1 in 0 DC 0 PULSE(1 2 1u 1u)\nR1 in out 1k\nC1 out 0 1n\n\
+                   .op\n.tran 1u 20u\n.end\n";
+        let n = spice_netlist::parse(src).unwrap();
+        let r = run(&n).unwrap();
+        match (&r[0], &r[1]) {
+            (AnalysisResult::Op(op), AnalysisResult::Tran(w)) => {
+                assert_eq!(op.voltages["out"], 0.0);
+                assert_eq!(w.voltages["out"][0], 1.0);
+                // No jump on the first step: still 1 V until the pulse rises.
+                let k = w.time.iter().position(|&t| t >= 0.5e-6).unwrap();
+                assert!((w.voltages["out"][k] - 1.0).abs() < 1e-12);
+                assert!((w.voltages["out"].last().unwrap() - 2.0).abs() < 1e-6);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -645,5 +660,59 @@ mod tests {
             AnalysisResult::Ac(a) => assert_eq!(a.freq.len(), 2),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn capacitor_pinned_by_a_pulse_source_follows_its_corners() {
+        // The capacitor's slope jumps from 0 to 5e9 V/s at the 10 us corner.
+        // That must not drive the step below the minimum.
+        let w = tran(
+            "t\nV1 in 0 PULSE(0 5 10u 1n 1n 1m)\nC1 in 0 1n\nR1 in 0 1k\n.tran 1u 1m\n.end\n",
+            &Options::default(),
+        )
+        .unwrap();
+        let wave = crate::sources::Wave::Pulse {
+            v1: 0.0,
+            v2: 5.0,
+            td: 10e-6,
+            tr: 1e-9,
+            tf: 1e-9,
+            pw: 1e-3,
+            per: 1e-3,
+        };
+        for (t, v) in w.time.iter().zip(&w.voltages["in"]) {
+            assert!((v - wave.value(*t)).abs() < 1e-12, "t={t:e}");
+        }
+        // The source supplies the capacitor's current on the 1 ns ramp:
+        // C dv/dt = 5 A, plus the resistor's.
+        let k = w.time.iter().position(|&t| t > 10.0005e-6).unwrap();
+        let i = -w.currents["v1"][k];
+        let want = 1e-9 * 5e9 + w.voltages["in"][k] / 1e3;
+        assert!((i - want).abs() < 1e-3 * want, "{i} vs {want}");
+    }
+
+    #[test]
+    fn nearly_coincident_corners_are_one_breakpoint() {
+        // Two corners 3e-19 s apart, three times the minimum step of
+        // 1e-11 * 10 ns: closer than ten minimum steps, so they merge.
+        let w = tran(
+            "t\nV1 a 0 PULSE(0 1 0.3m 1u)\nR1 a 0 1k\nV2 b 0 PULSE(0 1 0.0003000000000000003 1u)\n\
+             R2 b 0 1k\nC1 a b 1n\n.tran 10n 0.4m\n.end\n",
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(*w.time.last().unwrap(), 0.4e-3);
+    }
+
+    #[test]
+    fn huge_saturation_current_diode_in_a_transient() {
+        // IS = 0.1 A puts vcrit below 0; limiting must stay finite.
+        let w = tran(
+            "t\nV1 in 0 SIN(0 1 1k)\nR1 in a 10\nD1 a 0 big\n.model big D(IS=0.1)\n\
+             .tran 2u 2m\n.end\n",
+            &Options::default(),
+        )
+        .unwrap();
+        assert!(w.voltages["a"].iter().all(|v| v.is_finite()));
     }
 }

@@ -1,28 +1,33 @@
 //! Transient analysis (`.tran`).
 //!
-//! The run starts from the DC operating point (sources at their DC values,
-//! or their t = 0 values when they have none) and steps to `tstop`, which it
+//! The run starts from its own operating point, with every source at its
+//! time function's value at t = 0 (its DC value only if it has no time
+//! function), as ngspice's MODETRANOP does, and steps to `tstop`, which it
 //! hits exactly. Each step replaces capacitors and inductors with their
 //! companion models ([`spice_devices::tran`]) and solves the resulting
 //! circuit with Newton-Raphson, as at the operating point but without node
 //! damping (as in ngspice).
 //!
 //! Step control:
-//! - Every source corner is a breakpoint, hit exactly. The first step of the
-//!   run and the first step after each breakpoint use backward Euler, whose
-//!   damping keeps the trapezoidal rule from ringing on the corner; every
-//!   other step is trapezoidal.
+//! - Every source corner is a breakpoint, hit exactly. The first two steps
+//!   of the run and after each breakpoint use backward Euler, whose damping
+//!   keeps the trapezoidal rule from ringing on the corner; every other step
+//!   is trapezoidal.
 //! - After each step the local truncation error of every capacitor voltage
 //!   and inductor current is estimated from divided differences of the
 //!   accepted points since the last breakpoint (`h^2 |y[3 points]|` for
 //!   backward Euler, `h^3 / 2 |y[4 points]|` for trapezoidal, the leading
-//!   error terms). Near a breakpoint, where fewer points are available, the
-//!   state's derivative at the breakpoint stands in for the missing point:
-//!   it is continuous there because the sources are. A step whose error
-//!   exceeds `LTE_RELTOL` of the state's magnitude (the largest seen so far,
-//!   so the tolerance is relative to the signal's scale), plus a small
-//!   absolute floor, is rejected and retried with a smaller step; otherwise
-//!   the next step is sized from the same estimate.
+//!   error terms). Nothing from before a breakpoint is used: a state's
+//!   derivative can jump at a corner (a capacitor across a PULSE source
+//!   follows the source's slope). The first step after a breakpoint has too
+//!   few points for an estimate of its own, so the second step checks it
+//!   too, with the same curvature estimate and the first step's length, and
+//!   if it was too long the run goes back to the breakpoint and retakes it
+//!   shorter. A step whose error exceeds `LTE_RELTOL` of the state's
+//!   magnitude (the largest seen so far, so the tolerance is relative to the
+//!   signal's scale), plus a small absolute floor, is rejected and retried
+//!   with a smaller step; otherwise the next step is sized from the same
+//!   estimate.
 //! - The result is a list of samples that will be read by linear
 //!   interpolation (as the acceptance tests and most plotting do), so a step
 //!   is also accepted only if linear interpolation between its two points is
@@ -75,6 +80,7 @@ const NEWTON_CUT: f64 = 8.0;
 /// inductor's current, and `dy` its derivative's other half (the
 /// capacitor's current, the inductor's voltage), both at the last accepted
 /// time point.
+#[derive(Clone)]
 struct Reactive {
     a: Option<usize>,
     b: Option<usize>,
@@ -87,8 +93,8 @@ struct Reactive {
 
 #[derive(Clone, Copy)]
 enum Kind {
-    C { farads: f64 },
-    L { k: usize, henries: f64 },
+    C,
+    L { k: usize },
 }
 
 impl Reactive {
@@ -99,45 +105,25 @@ impl Reactive {
 
     fn state(&self, x: &[f64]) -> f64 {
         match self.kind {
-            Kind::C { .. } => self.voltage(x),
-            Kind::L { k, .. } => x[k],
-        }
-    }
-
-    /// `dy/dt` at the last accepted point: `i / C` or `v / L`.
-    fn derivative(&self) -> f64 {
-        match self.kind {
-            Kind::C { farads } => self.dy / farads,
-            Kind::L { henries, .. } => self.dy / henries,
+            Kind::C => self.voltage(x),
+            Kind::L { k } => x[k],
         }
     }
 
     fn abstol(&self) -> f64 {
         match self.kind {
-            Kind::C { .. } => LTE_ABSTOL_V,
+            Kind::C => LTE_ABSTOL_V,
             Kind::L { .. } => LTE_ABSTOL_I,
         }
     }
 }
 
-/// The divided difference `y[z0, ..., zm]` of the points `(ts, ys)`, with the
-/// last point repeated when `derivative` is given (its value is `y'` there).
-fn divided_difference(ts: &[f64], ys: &[f64], derivative: Option<f64>) -> f64 {
-    let mut z = ts.to_vec();
-    let mut f = ys.to_vec();
-    if derivative.is_some() {
-        z.push(*ts.last().expect("at least one point"));
-        f.push(*ys.last().expect("at least one point"));
-    }
+/// The divided difference `y[z0, ..., zm]` of the points `(ts, ys)`, at
+/// distinct times.
+fn divided_difference(z: &[f64], f: &[f64]) -> f64 {
     let m = z.len();
     let mut dd: Vec<f64> = (0..m - 1)
-        .map(|i| {
-            if z[i + 1] == z[i] {
-                derivative.expect("repeated point only with a derivative")
-            } else {
-                (f[i + 1] - f[i]) / (z[i + 1] - z[i])
-            }
-        })
+        .map(|i| (f[i + 1] - f[i]) / (z[i + 1] - z[i]))
         .collect();
     for k in 2..m {
         dd = (0..m - k)
@@ -145,6 +131,15 @@ fn divided_difference(ts: &[f64], ys: &[f64], derivative: Option<f64>) -> f64 {
             .collect();
     }
     dd[0]
+}
+
+/// What to restore when going back to the start of a segment.
+struct Snapshot {
+    x: Vec<f64>,
+    reactive: Vec<Reactive>,
+    peak: Vec<f64>,
+    /// The waveform's length there.
+    len: usize,
 }
 
 fn tran_error(t: f64, detail: String) -> SimError {
@@ -191,8 +186,11 @@ pub(crate) fn run(
     breaks.sort_by(f64::total_cmp);
     let h_max = tmax.unwrap_or(tstep.min(tstop / 50.0));
     let h_min = MIN_STEP_REL * h_max;
-    // Corners closer together than the smallest step are one corner.
-    breaks.dedup_by(|later, earlier| *later - *earlier < h_min);
+    // Corners too close together to step between are one corner: after a
+    // breakpoint the first step is a tenth of the gap to the next, which must
+    // not be below the minimum step. (Corners meant to coincide can come out
+    // an ulp or so apart from different sources' arithmetic.)
+    breaks.dedup_by(|later, earlier| *later - *earlier < 10.0 * h_min);
     if let Some(last) = breaks.last_mut() {
         *last = tstop;
     }
@@ -201,8 +199,8 @@ pub(crate) fn run(
         .elems
         .iter()
         .filter_map(|e| match *e {
-            Elem::C { a, b, farads } => Some((a, b, Kind::C { farads })),
-            Elem::L { a, b, k, henries } => Some((a, b, Kind::L { k, henries })),
+            Elem::C { a, b, .. } => Some((a, b, Kind::C)),
+            Elem::L { a, b, k, .. } => Some((a, b, Kind::L { k })),
             _ => None,
         })
         .map(|(a, b, kind)| {
@@ -245,8 +243,6 @@ pub(crate) fn run(
     // element's state. The first is the breakpoint (or t = 0).
     let mut seg_t: Vec<f64> = vec![0.0];
     let mut seg_y: Vec<Vec<f64>> = vec![reactive.iter().map(|r| r.y).collect()];
-    // Each element's dy/dt at the segment's start.
-    let mut seg_dy: Vec<f64> = reactive.iter().map(|r| r.derivative()).collect();
     // The solutions at the segment's last two accepted points (newest last),
     // for the interpolation check, and every reported unknown's largest
     // magnitude so far.
@@ -257,11 +253,23 @@ pub(crate) fn run(
         .collect();
     let mut peak: Vec<f64> = x.iter().map(|v| v.abs()).collect();
     let mut next_break = 0;
-    let mut method = Method::BackwardEuler;
     let mut h = (tstop / 100.0).min(tstep) / 10.0;
     h = h.min(0.1 * breaks[0]);
+    // The state at the segment's start, to go back to if the second step
+    // finds the first one was too long.
+    let mut snapshot = Snapshot {
+        x: x.clone(),
+        reactive: reactive.clone(),
+        peak: peak.clone(),
+        len: 1,
+    };
 
     while t < tstop {
+        let method = if seg_t.len() < 3 {
+            Method::BackwardEuler
+        } else {
+            Method::Trapezoidal
+        };
         // Fit the step to the next breakpoint: land on it, or split the gap
         // evenly rather than leave a sliver.
         let bp = breaks[next_break];
@@ -378,24 +386,49 @@ pub(crate) fn run(
             Method::BackwardEuler => 3,
             Method::Trapezoidal => 4,
         };
-        // The newest `points - 1` points before the new one, oldest first,
-        // and whether the segment's start (with its derivative) is needed.
-        let have = seg_t.len().min(points - 1);
-        let use_derivative = have < points - 1;
-        let mut ts: Vec<f64> = vec![t_new];
-        ts.extend(seg_t.iter().rev().take(have));
-        for (j, r) in reactive.iter().enumerate() {
-            let y_new = r.state(&x_new);
-            let mut ys = vec![y_new];
-            ys.extend(seg_y.iter().rev().take(have).map(|y| y[j]));
-            let dd = divided_difference(&ts, &ys, use_derivative.then_some(seg_dy[j]));
-            let lte = match method {
-                Method::BackwardEuler => step * step * dd.abs(),
-                Method::Trapezoidal => step * step * step / 2.0 * dd.abs(),
-            };
-            let scale = y_new.abs().max(r.y.abs()).max(r.peak);
-            let allowed = LTE_RELTOL * scale + r.abstol();
-            ratio = ratio.max(lte / allowed);
+        // The second step after a breakpoint also judges the first, whose
+        // length is `first`.
+        let mut first_ratio: f64 = 0.0;
+        let first = (seg_t.len() == 2).then(|| seg_t[1] - seg_t[0]);
+        // The newest `points - 1` points of the segment before the new one;
+        // the first step after a breakpoint has only one.
+        if seg_t.len() >= points - 1 {
+            let mut ts: Vec<f64> = vec![t_new];
+            ts.extend(seg_t.iter().rev().take(points - 1));
+            for (j, r) in reactive.iter().enumerate() {
+                let y_new = r.state(&x_new);
+                let mut ys = vec![y_new];
+                ys.extend(seg_y.iter().rev().take(points - 1).map(|y| y[j]));
+                let dd = divided_difference(&ts, &ys).abs();
+                let lte = match method {
+                    Method::BackwardEuler => step * step * dd,
+                    Method::Trapezoidal => step * step * step / 2.0 * dd,
+                };
+                let scale = y_new.abs().max(r.y.abs()).max(r.peak);
+                let allowed = LTE_RELTOL * scale + r.abstol();
+                ratio = ratio.max(lte / allowed);
+                if let Some(h1) = first {
+                    first_ratio = first_ratio.max(h1 * h1 * dd / allowed);
+                }
+            }
+        }
+        if first_ratio.is_nan() || first_ratio > 1.0 {
+            // Back to the breakpoint, for a shorter first step.
+            let h1 = first.expect("set with first_ratio");
+            let back = (SAFETY * first_ratio.powf(-0.5)).clamp(MAX_SHRINK, 1.0);
+            h = h1 * if back.is_nan() { MAX_SHRINK } else { back };
+            x = snapshot.x.clone();
+            reactive = snapshot.reactive.clone();
+            peak = snapshot.peak.clone();
+            w.time.truncate(snapshot.len);
+            for v in w.voltages.values_mut().chain(w.currents.values_mut()) {
+                v.truncate(snapshot.len);
+            }
+            t = seg_t[0];
+            seg_t.truncate(1);
+            seg_y.truncate(1);
+            seg_x.truncate(1);
+            continue;
         }
         let order = match method {
             Method::BackwardEuler => 1.0,
@@ -417,7 +450,7 @@ pub(crate) fn run(
             let (t1, t0) = (seg_t[seg_t.len() - 1], seg_t[seg_t.len() - 2]);
             let mut interp: f64 = 0.0;
             for &(k, abstol) in &reported {
-                let dd = divided_difference(&[t_new, t1, t0], &[x_new[k], x1[k], x0[k]], None);
+                let dd = divided_difference(&[t_new, t1, t0], &[x_new[k], x1[k], x0[k]]);
                 // x'' = 2 dd, and the chord's largest error is h^2/8 |x''|.
                 let err = step * step / 4.0 * dd.abs();
                 let scale = x_new[k].abs().max(peak[k]);
@@ -445,7 +478,7 @@ pub(crate) fn run(
             r.y = r.state(&x_new);
             r.dy = match r.kind {
                 // The companion's current: g v + i0.
-                Kind::C { .. } => g * r.y + i0,
+                Kind::C => g * r.y + i0,
                 Kind::L { .. } => r.voltage(&x_new),
             };
             r.peak = r.peak.max(r.y.abs());
@@ -467,9 +500,13 @@ pub(crate) fn run(
             next_break += 1;
             seg_t = vec![t];
             seg_y = vec![reactive.iter().map(|r| r.y).collect()];
-            seg_dy = reactive.iter().map(|r| r.derivative()).collect();
             seg_x = vec![x.clone()];
-            method = Method::BackwardEuler;
+            snapshot = Snapshot {
+                x: x.clone(),
+                reactive: reactive.clone(),
+                peak: peak.clone(),
+                len: w.time.len(),
+            };
             if let Some(&next) = breaks.get(next_break) {
                 h = h.min(0.1 * (next - t));
             }
@@ -477,8 +514,7 @@ pub(crate) fn run(
             seg_t.push(t);
             seg_y.push(reactive.iter().map(|r| r.y).collect());
             // Three points (with the new one, four) are all the estimate
-            // uses; once the segment's start drops out, its derivative is no
-            // longer needed either.
+            // uses. Once there are more, the method is trapezoidal for good.
             if seg_t.len() > 3 {
                 seg_t.remove(0);
                 seg_y.remove(0);
@@ -487,7 +523,6 @@ pub(crate) fn run(
             if seg_x.len() > 2 {
                 seg_x.remove(0);
             }
-            method = Method::Trapezoidal;
         }
     }
     Ok(w)
