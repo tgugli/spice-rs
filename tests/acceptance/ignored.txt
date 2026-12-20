@@ -1,0 +1,5 @@
+# Golden tests to skip, one per line: `<name>: <reason>`, where <name> is a
+# file in tests/golden/ without `.csv`. The test is generated as
+# #[ignore = "<reason>"] (and the CLI's cli_<name> too), and runs with
+# `cargo test -- --ignored <name>`. This file is owner-only, so only the
+# owner adds or removes entries.
