@@ -1,7 +1,8 @@
-//! Independent source values over time: PULSE and SIN as ngspice evaluates
-//! them, with its defaults (which depend on the `.tran` card).
+//! Independent source values: DC, AC phasor, and PULSE and SIN over time as
+//! ngspice evaluates them, with its defaults (which depend on the `.tran`
+//! card). Shared by [`crate::vsource`] and [`crate::isource`].
 
-use crate::SimError;
+use crate::{DcMode, DeviceError};
 use spice_netlist::{SourceSpec, TranFunction};
 
 /// A source's time function with every default filled in.
@@ -28,9 +29,9 @@ pub(crate) enum Wave {
     },
 }
 
-fn check_delay(name: &str, td: Option<f64>) -> Result<f64, SimError> {
+fn check_delay(name: &str, td: Option<f64>) -> Result<f64, DeviceError> {
     match td {
-        Some(td) if td < 0.0 => Err(SimError::Unsupported(format!(
+        Some(td) if td < 0.0 => Err(DeviceError::Unsupported(format!(
             "{name}: a negative delay ({td:e} s) is not supported"
         ))),
         td => Ok(td.unwrap_or(0.0)),
@@ -45,7 +46,7 @@ impl Wave {
     /// `tstop`), and its `per` to `tstop` (also when 0 or less); a SIN's
     /// `freq` defaults to `1 / tstop` (also when given as 0). A source with
     /// no time function holds its DC value (0 if it has none).
-    pub fn new(name: &str, spec: &SourceSpec, tstep: f64, tstop: f64) -> Result<Wave, SimError> {
+    pub fn new(name: &str, spec: &SourceSpec, tstep: f64, tstop: f64) -> Result<Wave, DeviceError> {
         Ok(match spec.tran {
             None => Wave::Constant(spec.dc.unwrap_or(0.0)),
             Some(TranFunction::Pulse {
@@ -187,7 +188,7 @@ impl Wave {
 /// has one, otherwise its time function at t = 0 (as ngspice does), or 0.
 /// At t = 0 neither function depends on the `.tran` defaults (delays are
 /// never negative), so this holds for a bare `.op` too.
-pub(crate) fn dc_value(name: &str, spec: &SourceSpec) -> Result<f64, SimError> {
+pub(crate) fn dc_value(name: &str, spec: &SourceSpec) -> Result<f64, DeviceError> {
     // (For `.op` and the operating point of `.ac`; ngspice's MODEDCOP.)
     match spec.dc {
         Some(v) => Ok(v),
@@ -201,11 +202,34 @@ pub(crate) fn dc_value(name: &str, spec: &SourceSpec) -> Result<f64, SimError> {
 /// even if it also has a DC value (`vsrcload.c` uses the DC value only in
 /// MODEDCOP), so the run starts where its sources start. Otherwise its DC
 /// value, or 0.
-pub(crate) fn tran_op_value(name: &str, spec: &SourceSpec) -> Result<f64, SimError> {
+pub(crate) fn tran_op_value(name: &str, spec: &SourceSpec) -> Result<f64, DeviceError> {
     match spec.tran {
         // Any tstep and tstop give the same value at t = 0.
         Some(_) => Ok(Wave::new(name, spec, 1.0, 1.0)?.value(0.0)),
         None => Ok(spec.dc.unwrap_or(0.0)),
+    }
+}
+
+/// The source's value in a DC solution of `mode`.
+pub(crate) fn dc_mode_value(
+    name: &str,
+    spec: &SourceSpec,
+    mode: DcMode,
+) -> Result<f64, DeviceError> {
+    match mode {
+        DcMode::Op => dc_value(name, spec),
+        DcMode::TranOp => tran_op_value(name, spec),
+    }
+}
+
+/// The source's AC phasor `(re, im)`: its `AC mag phase`, or 0.
+pub(crate) fn phasor(spec: &SourceSpec) -> (f64, f64) {
+    match spec.ac {
+        Some(a) => {
+            let ph = a.phase_degrees.to_radians();
+            (a.magnitude * ph.cos(), a.magnitude * ph.sin())
+        }
+        None => (0.0, 0.0),
     }
 }
 
@@ -215,12 +239,13 @@ mod tests {
 
     fn wave(src: &str, tstep: f64, tstop: f64) -> Wave {
         let n = spice_netlist::parse(&format!("t\nV1 a 0 {src}\nR1 a 0 1\n.op\n.end\n")).unwrap();
-        match &n.elements[0].kind {
-            spice_netlist::ElementKind::VoltageSource { spec, .. } => {
-                Wave::new("v1", spec, tstep, tstop).unwrap()
-            }
-            _ => unreachable!(),
-        }
+        Wave::new(
+            "v1",
+            n.elements[0].card.source.as_ref().unwrap(),
+            tstep,
+            tstop,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -290,10 +315,7 @@ mod tests {
         let spec = |src: &str| {
             let n =
                 spice_netlist::parse(&format!("t\nV1 a 0 {src}\nR1 a 0 1\n.op\n.end\n")).unwrap();
-            match &n.elements[0].kind {
-                spice_netlist::ElementKind::VoltageSource { spec, .. } => spec.clone(),
-                _ => unreachable!(),
-            }
+            n.elements[0].card.source.clone().unwrap()
         };
         assert_eq!(dc_value("v1", &spec("PULSE(1 2)")).unwrap(), 1.0);
         assert_eq!(dc_value("v1", &spec("DC 3 PULSE(1 2)")).unwrap(), 3.0);
@@ -304,7 +326,7 @@ mod tests {
         assert_eq!(tran_op_value("v1", &spec("DC 3 AC 1")).unwrap(), 3.0);
         assert!(matches!(
             dc_value("v1", &spec("PULSE(1 2 -1u)")),
-            Err(SimError::Unsupported(_))
+            Err(DeviceError::Unsupported(_))
         ));
     }
 }

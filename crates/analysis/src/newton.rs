@@ -1,28 +1,29 @@
-//! Newton-Raphson for circuits with diodes.
+//! Newton-Raphson for circuits with nonlinear devices.
 //!
-//! Each iteration stamps the linear part of the circuit and every junction
-//! linearized at its evaluation point, solves, and then:
+//! Each iteration stamps the linear part of the circuit and every nonlinear
+//! device linearized at its evaluation points, solves, and then:
 //! - damps the update, as ngspice's node damping does: an update that moves
 //!   some node by more than 10 V is scaled down to move it by 10 V (but by no
 //!   less than a tenth of the step). This applies only when the step was
-//!   solved at unlimited junction voltages: after a limited step the
-//!   iterate's junction voltages can be far from the evaluation points, and
-//!   damping would keep them there, so that each `pnjlim` call pushed the
-//!   evaluation point further up (a 1 kV source through 1 ohm into a diode
-//!   then never converges). Not on the first iteration either, whose update
-//!   is from the arbitrary starting guess;
-//! - limits each junction's next evaluation point with SPICE's `pnjlim`
-//!   ([`spice_devices::Diode::limit`]).
+//!   solved at unlimited evaluation points: after a limited step the
+//!   iterate can be far from the evaluation points, and damping would keep
+//!   it there, so that each limiting call pushed the evaluation point
+//!   further up (a hard-driven exponential characteristic then never
+//!   converges). Not on the first iteration either, whose update is from
+//!   the arbitrary starting guess;
+//! - has each device limit its next evaluation points
+//!   ([`spice_devices::Nonlinear::limit`], SPICE-style step limiting).
 //!
 //! An iteration has converged only if it was neither damped nor limited, its
 //! update is small (`RELTOL` relative plus `VNTOL` / `ABSTOL` absolute), and
-//! the circuit's own equations, with the junction currents evaluated
+//! the circuit's own equations, with the nonlinear currents evaluated
 //! exactly at the new solution, balance to `RELTOL` of the currents meeting
 //! at each node plus `ABSTOL`. Otherwise, after the iteration cap, the
 //! answer is an error: the last iterate is never returned as a result.
 
-use crate::circuit::{solve_error, Circuit, Lin};
+use crate::circuit::{solve_error, Circuit};
 use crate::SimError;
+use spice_devices::Lin;
 use spice_mna::System;
 
 /// Relative convergence tolerance on updates and on equation residuals.
@@ -52,17 +53,17 @@ pub(crate) enum NewtonError {
 }
 
 /// The circuit's equations `F(x) = A x - b` (KCL rows: current leaving the
-/// node; branch rows: KVL), with the junctions evaluated exactly at their
-/// voltages in `x`. Returns, per row:
+/// node; branch rows: KVL), with the nonlinear devices evaluated exactly
+/// at `x`. Returns, per row:
 /// - `F`;
 /// - the sum of the magnitudes of the device terms that make it up (per
 ///   device, as a device's terms move together), the scale its tolerance is
 ///   relative to;
 /// - how much `F` moves when every unknown moves by one relative unit (each
 ///   conductance times the magnitudes of its node voltages), so a tolerance
-///   can allow for the rounding of the unknowns themselves: a 1 ohm resistor
+///   can allow for the rounding of the unknowns themselves: a 1 S conductance
 ///   between two nodes near 1 kV carries a current known only to about
-///   `ulp(1000) / 1 ohm`, 1e-13 A, however exact the solution.
+///   `ulp(1000) * 1 S`, 1e-13 A, however exact the solution.
 struct Residual {
     f: Vec<f64>,
     scale: Vec<f64>,
@@ -113,13 +114,15 @@ fn residual(c: &Circuit, lin: &[Lin], x: &[f64]) -> Residual {
                 r.scale[k] += magnitude;
                 r.rounding[k] += magnitude;
             }
+            Lin::Terms { row, terms, rhs } => {
+                let parts = terms.map(|(u, coeff)| coeff * v(u));
+                let rounding = parts.iter().map(|p| p.abs()).sum();
+                node(row, parts.iter().sum::<f64>() - rhs, rounding, &mut r);
+            }
         }
     }
-    for d in &c.diodes {
-        let (i, g) = d.model.eval(d.vj(x));
-        let rounding = g * (v(d.junction).abs() + v(d.cathode).abs());
-        node(d.junction, i, rounding, &mut r);
-        node(d.cathode, -i, rounding, &mut r);
+    for (d, ..) in c.nonlinear() {
+        d.currents(x, &mut |k, i, rounding| node(k, i, rounding, &mut r));
     }
     r
 }
@@ -135,18 +138,18 @@ pub(crate) struct Params<'a> {
     pub damping: bool,
 }
 
-/// Solve the circuit with linear part `lin` and every diode junction.
+/// Solve the circuit with linear part `lin` and every nonlinear device.
 ///
-/// `x` is the starting guess and receives the answer; `vj` holds each
-/// junction's starting evaluation point (`vcrit` for a DC operating point,
-/// the previous time point's junction voltage in a transient). A circuit
-/// without diodes is solved with one linear solve. Returns the number of
-/// iterations taken.
+/// `x` is the starting guess and receives the answer; `eval` holds every
+/// nonlinear device's starting evaluation points (from
+/// [`spice_devices::Nonlinear::dc_start`] for a DC operating point, from the
+/// previous time point in a transient). A circuit without nonlinear devices
+/// is solved with one linear solve. Returns the number of iterations taken.
 pub(crate) fn solve(
     c: &Circuit,
     lin: &[Lin],
     x: &mut [f64],
-    vj: &mut [f64],
+    eval: &mut [f64],
     p: &Params,
 ) -> Result<usize, NewtonError> {
     let Params {
@@ -156,20 +159,20 @@ pub(crate) fn solve(
         damping,
     } = *p;
     let n = c.u.len();
-    let linear_solve = |vj: &[f64]| -> Result<Vec<f64>, NewtonError> {
+    let linear_solve = |eval: &[f64]| -> Result<Vec<f64>, NewtonError> {
         let mut sys = System::new(n);
         for l in lin {
             l.stamp(&mut sys);
         }
-        for (d, &v) in c.diodes.iter().zip(vj) {
-            d.model.stamp(&mut sys, d.junction, d.cathode, v);
+        for (d, slot, _) in c.nonlinear() {
+            d.load(&mut sys, &eval[slot]);
         }
         spice_mna::solve(&sys)
             .map(|s| s.x)
             .map_err(|e| NewtonError::Solve(solve_error(e, &c.u, context, dc_hint)))
     };
-    if c.diodes.is_empty() {
-        x.copy_from_slice(&linear_solve(vj)?);
+    if c.nonlinear.is_empty() {
+        x.copy_from_slice(&linear_solve(eval)?);
         return Ok(1);
     }
 
@@ -178,7 +181,7 @@ pub(crate) fn solve(
     // Whether the evaluation points of this iteration's solve were limited.
     let mut limited = false;
     for iteration in 1..=max_iterations {
-        let full = linear_solve(vj)?;
+        let full = linear_solve(eval)?;
 
         let mut damped = false;
         let mut x_new = full.clone();
@@ -196,10 +199,8 @@ pub(crate) fn solve(
         }
 
         limited = false;
-        for (d, v) in c.diodes.iter().zip(vj.iter_mut()) {
-            let (next, l) = d.model.limit(d.vj(&x_new), *v);
-            *v = next;
-            limited |= l;
+        for (d, slot, _) in c.nonlinear() {
+            limited |= d.limit(&x_new, &mut eval[slot]);
         }
 
         // The largest update, relative to its tolerance.
@@ -238,7 +239,7 @@ pub(crate) fn solve(
             c.u.describe(worst_at),
             if damped { " (damped)" } else { "" },
             if limited {
-                "; a junction voltage was still being limited"
+                "; a device was still limiting its evaluation point"
             } else {
                 ""
             },
@@ -251,4 +252,58 @@ pub(crate) fn solve(
         iterations: max_iterations,
         detail: last,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spice_devices::DcMode;
+
+    #[test]
+    fn terms_stamp_and_residual_agree() {
+        // A transconductance of 1 mS from v(a), pushing its current into b
+        // (through 1k to ground, so v(b) = v(a)), and a term in v1's branch
+        // row making it v(a) - 0.5 v(b) = 2 + 1. A ground column is dropped.
+        let n = spice_netlist::parse("t\nV1 a 0 2\nR1 b 0 1k\n.end\n").unwrap();
+        let c = Circuit::compile(&n).unwrap();
+        let (a, b, k) = (Some(0), Some(1), 2);
+        let mut lin = c.dc_stamps(DcMode::Op).unwrap();
+        lin.push(Lin::Terms {
+            row: b,
+            terms: [(a, -1e-3), (None, 0.0)],
+            rhs: 0.0,
+        });
+        lin.push(Lin::Terms {
+            row: Some(k),
+            terms: [(b, -0.5), (None, 7.0)],
+            rhs: 1.0,
+        });
+        let mut sys = System::new(c.u.len());
+        for l in &lin {
+            l.stamp(&mut sys);
+        }
+        let x = spice_mna::solve(&sys).unwrap().x;
+        // v(a) - 0.5 v(b) = 3 and v(b) = v(a): v(a) = v(b) = 6.
+        assert!(
+            (x[0] - 6.0).abs() < 1e-12 && (x[1] - 6.0).abs() < 1e-12,
+            "{x:?}"
+        );
+        let r = residual(&c, &lin, &x);
+        for (i, f) in r.f.iter().enumerate() {
+            let tol = RELTOL * r.scale[i] + ROUNDING * r.rounding[i] + ABSTOL;
+            assert!(f.abs() <= tol, "row {i}: {f:e} vs {tol:e}");
+        }
+        // Off the solution, each row is A x - b.
+        let y = [1.0, 3.0, 0.25];
+        let r = residual(&c, &lin, &y);
+        let ay = sys.matrix().mul(&y);
+        for i in 0..3 {
+            let want = ay[i] - sys.rhs()[i];
+            assert!(
+                (r.f[i] - want).abs() < 1e-15,
+                "row {i}: {} vs {want}",
+                r.f[i]
+            );
+        }
+    }
 }

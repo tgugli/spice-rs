@@ -732,6 +732,7 @@ name = "spice-devices"
 version = "0.1.0"
 dependencies = [
  "spice-mna",
+ "spice-netlist",
 ]
 
 [[package]]

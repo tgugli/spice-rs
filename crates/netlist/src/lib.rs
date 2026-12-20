@@ -5,18 +5,28 @@
 //! Element and node names are case-insensitive and are stored in lowercase.
 //! Node `0` (alias `gnd`) is ground, and is stored as [`GROUND`].
 //!
-//! Supported input, as exercised by `tests/netlists/`:
-//! - `R`, `C`, `L` elements; `V` and `I` sources with `DC`, `AC`, `PULSE(...)`
-//!   and `SIN(...)` specifications; `D` diodes with `.model <name> D(IS= N= RS=)`
-//! - `.op`, `.tran tstep tstop [tstart [tmax]]`, `.ac dec n fstart fstop`, `.end`
+//! The parser knows the syntax of a netlist, not what its devices mean:
+//! - each element line becomes a generic [`Card`] (nodes, referenced element
+//!   names, model name, values, `key=value` parameters, flags, and a source
+//!   specification for `V` and `I`), laid out by its letter's entry in
+//!   [`layout`];
+//! - each `.model name TYPE(k=v ...)` becomes a generic [`Model`] (type,
+//!   parameters, line), for the types [`MODEL_TYPES`] lists;
+//! - the analysis cards are `.op`, `.tran tstep tstop [tstart [tmax]]` and
+//!   `.ac dec n fstart fstop`, and `.end` ends the netlist.
 //!
-//! Every number is converted to SI by [`parse_value`] at parse time, so code
-//! downstream never sees a suffix.
+//! Which letters, parameters and values each device accepts, and what they
+//! mean, is up to the device's own module in `spice-devices`: it rejects
+//! anything it doesn't support with a line-numbered error. Every number is
+//! converted to SI by [`parse_value`] at parse time, so code downstream
+//! never sees a suffix.
 //!
-//! Anything outside that subset is a [`ParseError`], never skipped: an
+//! Anything outside the syntax is a [`ParseError`], never skipped: an
 //! ignored parameter or card would give a plausible circuit that isn't the
 //! one the netlist describes. The first line is always the title, whatever
 //! it says, as in SPICE.
+
+pub mod layout;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -24,16 +34,27 @@ use std::fmt;
 /// The name ground is stored under (`0` and `gnd` in the input).
 pub const GROUND: &str = "0";
 
+/// The `.model` types the parser accepts, in lowercase. Whether a type is
+/// implemented is up to the devices.
+pub const MODEL_TYPES: &[&str] = &["d", "npn", "pnp", "njf", "pjf", "nmos", "pmos", "sw", "csw"];
+
 /// A parsed circuit and its analysis cards.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Netlist {
     pub title: String,
     /// Elements in netlist order. Names are unique.
     pub elements: Vec<Element>,
-    /// Diode models by lowercase name. Every diode's model is present here.
-    pub models: BTreeMap<String, DiodeModel>,
+    /// Models by lowercase name. Every element's model is present here.
+    pub models: BTreeMap<String, Model>,
     /// Analysis cards in netlist order.
     pub analyses: Vec<Analysis>,
+}
+
+impl Netlist {
+    /// The element named `name` (lowercase), if any.
+    pub fn element(&self, name: &str) -> Option<&Element> {
+        self.elements.iter().find(|e| e.name == name)
+    }
 }
 
 /// One circuit element.
@@ -43,47 +64,53 @@ pub struct Element {
     pub name: String,
     /// The 1-based line the element starts on.
     pub line: usize,
-    pub kind: ElementKind,
+    pub card: Card,
 }
 
-/// Node names are lowercase; ground is [`GROUND`].
+impl Element {
+    /// The element's type letter, lowercase (`'r'` for `r1`).
+    pub fn letter(&self) -> char {
+        self.name
+            .chars()
+            .next()
+            .expect("element names are not empty")
+    }
+}
+
+/// An element line, split as its letter's [`layout::Layout`] says, with
+/// every number in SI units. Node names are lowercase; ground is
+/// [`GROUND`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Card {
+    /// Terminal nodes, in netlist order.
+    pub nodes: Vec<String>,
+    /// Names of other elements this one refers to (lowercase), such as the
+    /// controlling source of a current-controlled source.
+    pub refs: Vec<String>,
+    /// Lowercase model name, a key of [`Netlist::models`].
+    pub model: Option<String>,
+    /// Positional values, in netlist order: the required ones, then any of
+    /// the optional ones given.
+    pub values: Vec<f64>,
+    /// `key=value` parameters after the values, keys lowercase, in netlist
+    /// order. Keys are unique.
+    pub params: Vec<(String, f64)>,
+    /// Bare words after the values, lowercase, such as `off`.
+    pub flags: Vec<String>,
+    /// The value specification of an independent source (`V`, `I`).
+    pub source: Option<SourceSpec>,
+}
+
+/// `.model name TYPE(k=v ...)`, as written: what the parameters mean is up
+/// to the device that uses the model type.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ElementKind {
-    Resistor {
-        a: String,
-        b: String,
-        /// Non-zero and finite.
-        ohms: f64,
-    },
-    Capacitor {
-        a: String,
-        b: String,
-        farads: f64,
-    },
-    Inductor {
-        a: String,
-        b: String,
-        henries: f64,
-    },
-    /// Holds `v(pos) - v(neg)` at the source's value.
-    VoltageSource {
-        pos: String,
-        neg: String,
-        spec: SourceSpec,
-    },
-    /// Drives its value from `pos`, through the source, to `neg` (the SPICE
-    /// convention: `I1 0 a 1m` pushes 1 mA into node `a`).
-    CurrentSource {
-        pos: String,
-        neg: String,
-        spec: SourceSpec,
-    },
-    Diode {
-        anode: String,
-        cathode: String,
-        /// Lowercase model name, a key of [`Netlist::models`].
-        model: String,
-    },
+pub struct Model {
+    /// Lowercase type, one of [`MODEL_TYPES`].
+    pub kind: String,
+    /// Parameters in netlist order, keys lowercase. Keys are unique.
+    pub params: Vec<(String, f64)>,
+    /// The 1-based line of the `.model` card.
+    pub line: usize,
 }
 
 /// The value specification of an independent source. Each part is `None`
@@ -127,27 +154,6 @@ pub enum TranFunction {
         theta: Option<f64>,
         phase_degrees: Option<f64>,
     },
-}
-
-/// `.model <name> D(IS= N= RS=)`, with SPICE defaults for omitted values.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DiodeModel {
-    /// Saturation current, A. Default 1e-14. Positive.
-    pub is: f64,
-    /// Emission coefficient. Default 1. Positive.
-    pub n: f64,
-    /// Series resistance, ohms. Default 0. Non-negative.
-    pub rs: f64,
-}
-
-impl Default for DiodeModel {
-    fn default() -> Self {
-        DiodeModel {
-            is: 1e-14,
-            n: 1.0,
-            rs: 0.0,
-        }
-    }
 }
 
 /// An analysis card.
@@ -423,81 +429,117 @@ struct Statement {
 }
 
 enum Parsed {
-    Element(Element),
-    Model(String, DiodeModel),
+    Element(Box<Element>),
+    Model(String, Model),
     Analysis(Analysis),
     End,
 }
 
-fn parse_statement(st: &Statement) -> Result<Parsed, ParseError> {
+fn cursor<'a>(toks: &'a [Tok], line: usize) -> Cursor<'a> {
+    Cursor { toks, pos: 0, line }
+}
+
+fn parse_statement(st: &Statement, models: &BTreeMap<String, Model>) -> Result<Parsed, ParseError> {
     let toks = tokenize(&st.text);
-    let mut c = Cursor {
-        toks: &toks,
-        pos: 0,
-        line: st.line,
-    };
+    let mut c = cursor(&toks, st.line);
     let first = c.word("an element or card")?;
     if let Some(card) = first.strip_prefix('.') {
         return parse_card(card, &mut c);
     }
     let name = first.to_owned();
-    let kind = match name.as_bytes()[0] {
-        b'r' => {
-            let (a, b) = (c.node("node")?, c.node("node")?);
-            let ohms = c.value("resistance")?;
-            c.finish("the resistance")?;
-            if ohms == 0.0 {
-                return err(st.line, format!("{name} has zero resistance"));
-            }
-            ElementKind::Resistor { a, b, ohms }
-        }
-        b'c' => {
-            let (a, b) = (c.node("node")?, c.node("node")?);
-            let farads = c.value("capacitance")?;
-            c.finish("the capacitance")?;
-            ElementKind::Capacitor { a, b, farads }
-        }
-        b'l' => {
-            let (a, b) = (c.node("node")?, c.node("node")?);
-            let henries = c.value("inductance")?;
-            c.finish("the inductance")?;
-            ElementKind::Inductor { a, b, henries }
-        }
-        b'v' => {
-            let (pos, neg) = (c.node("node")?, c.node("node")?);
-            let spec = parse_source_spec(&mut c)?;
-            ElementKind::VoltageSource { pos, neg, spec }
-        }
-        b'i' => {
-            let (pos, neg) = (c.node("node")?, c.node("node")?);
-            let spec = parse_source_spec(&mut c)?;
-            ElementKind::CurrentSource { pos, neg, spec }
-        }
-        b'd' => {
-            let (anode, cathode) = (c.node("anode")?, c.node("cathode")?);
-            let model = c.word("model name")?.to_owned();
-            c.finish("the model name")?;
-            ElementKind::Diode {
-                anode,
-                cathode,
-                model,
-            }
-        }
-        _ => {
-            return err(
-                st.line,
-                format!(
-                    "unsupported element type {:?}",
-                    name.chars().next().unwrap_or_default()
-                ),
-            )
-        }
+    let letter = name.chars().next().unwrap_or_default();
+    let Some(layout) = layout::layout(letter) else {
+        return err(st.line, format!("unsupported element type {letter:?}"));
     };
-    Ok(Parsed::Element(Element {
+    let card = parse_element(&mut c, &layout, models)?;
+    Ok(Parsed::Element(Box::new(Element {
         name,
         line: st.line,
-        kind,
-    }))
+        card,
+    })))
+}
+
+/// The rest of an element line, after its name, as `layout` says.
+fn parse_element(
+    c: &mut Cursor,
+    layout: &layout::Layout,
+    models: &BTreeMap<String, Model>,
+) -> Result<Card, ParseError> {
+    let mut card = Card::default();
+    for what in layout.nodes {
+        card.nodes.push(c.node(what)?);
+    }
+    if let Some(what) = layout.optional_node {
+        // The extra node is there when the next word isn't a model but the
+        // one after it is (so a model can't be mistaken for a node).
+        let next_is_model = |k: usize| match c.toks.get(c.pos + k) {
+            Some(Tok::Word(w)) => models.contains_key(w),
+            _ => false,
+        };
+        if !next_is_model(0) && next_is_model(1) {
+            card.nodes.push(c.node(what)?);
+        }
+    }
+    for what in layout.refs {
+        card.refs.push(c.word(what)?.to_owned());
+    }
+    if layout.model {
+        card.model = Some(c.word("model name")?.to_owned());
+    }
+    if layout.source {
+        card.source = Some(parse_source_spec(c)?);
+        return Ok(card);
+    }
+    for what in layout.values {
+        card.values.push(c.value(what)?);
+    }
+    for what in layout.optional_values {
+        match c.peek_word() {
+            Some(w) if is_number(w) && c.toks.get(c.pos + 1) != Some(&Tok::Eq) => {
+                card.values.push(c.value(what)?);
+            }
+            _ => break,
+        }
+    }
+    let after = if !card.values.is_empty() {
+        "the values"
+    } else if card.model.is_some() {
+        "the model name"
+    } else {
+        "the nodes"
+    };
+    let mut seen = HashSet::new();
+    while let Some(tok) = c.peek() {
+        let Tok::Word(w) = tok else {
+            return err(
+                c.line,
+                format!(
+                    "unexpected {} after {after} (not supported)",
+                    describe(Some(tok))
+                ),
+            );
+        };
+        if c.toks.get(c.pos + 1) == Some(&Tok::Eq) {
+            c.pos += 2;
+            let v = c.value(w)?;
+            if !seen.insert(w.as_str()) {
+                return err(c.line, format!("parameter {w} given twice"));
+            }
+            card.params.push((w.clone(), v));
+        } else if is_number(w) {
+            return err(
+                c.line,
+                format!(
+                    "unexpected {} after {after} (not supported)",
+                    describe(Some(tok))
+                ),
+            );
+        } else {
+            c.pos += 1;
+            card.flags.push(w.clone());
+        }
+    }
+    Ok(card)
 }
 
 fn parse_source_spec(c: &mut Cursor) -> Result<SourceSpec, ParseError> {
@@ -653,19 +695,15 @@ fn parse_card(card: &str, c: &mut Cursor) -> Result<Parsed, ParseError> {
         }
         "model" => {
             let name = c.word("model name")?.to_owned();
-            let kind = c.word("model type")?;
-            if kind != "d" {
-                return err(
-                    line,
-                    format!("model type {kind:?} is not supported (only D)"),
-                );
+            let kind = c.word("model type")?.to_owned();
+            if !MODEL_TYPES.contains(&kind.as_str()) {
+                return err(line, format!("model type {kind:?} is not supported"));
             }
             let parens = c.peek() == Some(&Tok::Open);
             if parens {
                 c.pos += 1;
             }
-            let mut m = DiodeModel::default();
-            let mut seen = HashSet::new();
+            let mut params: Vec<(String, f64)> = Vec::new();
             loop {
                 match c.peek() {
                     Some(Tok::Close) if parens => {
@@ -679,25 +717,13 @@ fn parse_card(card: &str, c: &mut Cursor) -> Result<Parsed, ParseError> {
                 let p = c.word("model parameter")?;
                 c.expect(Tok::Eq)?;
                 let v = c.value(p)?;
-                if !seen.insert(p) {
+                if params.iter().any(|(q, _)| q == p) {
                     return err(line, format!("model parameter {p} given twice"));
                 }
-                match p {
-                    "is" if v > 0.0 => m.is = v,
-                    "n" if v > 0.0 => m.n = v,
-                    "rs" if v >= 0.0 => m.rs = v,
-                    "is" | "n" => return err(line, format!("{p} must be positive")),
-                    "rs" => return err(line, "rs must not be negative"),
-                    _ => {
-                        return err(
-                            line,
-                            format!("diode model parameter {p:?} is not supported (IS, N, RS)"),
-                        )
-                    }
-                }
+                params.push((p.to_owned(), v));
             }
             c.finish(".model")?;
-            Ok(Parsed::Model(name, m))
+            Ok(Parsed::Model(name, Model { kind, params, line }))
         }
         _ => err(line, format!("card .{card} is not supported")),
     }
@@ -739,32 +765,49 @@ fn statements(src: &str) -> Result<(String, Vec<Statement>), ParseError> {
 }
 
 /// Parse netlist text into a [`Netlist`].
+///
+/// Models are read first, so an element can be split knowing which words
+/// are model names (see [`layout::Layout::optional_node`]); then every
+/// statement in order.
 pub fn parse(src: &str) -> Result<Netlist, ParseError> {
     let (title, stmts) = statements(src)?;
 
-    let mut elements: Vec<Element> = Vec::new();
     let mut models = BTreeMap::new();
+    for st in &stmts {
+        let toks = tokenize(&st.text);
+        match toks.first() {
+            Some(Tok::Word(w)) if w == ".end" => break,
+            Some(Tok::Word(w)) if w == ".model" => {
+                let mut c = cursor(&toks, st.line);
+                c.pos = 1;
+                if let Parsed::Model(name, m) = parse_card("model", &mut c)? {
+                    if models.insert(name.clone(), m).is_some() {
+                        return err(st.line, format!("model {name} is defined twice"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut elements: Vec<Element> = Vec::new();
     let mut analyses = Vec::new();
     let mut names = HashSet::new();
     for st in &stmts {
-        match parse_statement(st)? {
+        match parse_statement(st, &models)? {
             Parsed::Element(e) => {
                 if !names.insert(e.name.clone()) {
                     return err(st.line, format!("element {} is defined twice", e.name));
                 }
-                elements.push(e);
+                elements.push(*e);
             }
-            Parsed::Model(name, m) => {
-                if models.insert(name.clone(), m).is_some() {
-                    return err(st.line, format!("model {name} is defined twice"));
-                }
-            }
+            Parsed::Model(..) => {}
             Parsed::Analysis(a) => analyses.push(a),
             Parsed::End => break,
         }
     }
     for e in &elements {
-        if let ElementKind::Diode { model, .. } = &e.kind {
+        if let Some(model) = &e.card.model {
             if !models.contains_key(model) {
                 return err(e.line, format!("{}: no .model named {model}", e.name));
             }
@@ -817,8 +860,13 @@ mod tests {
         }
     }
 
+    fn card(src_body: &str) -> Card {
+        let mut n = one(src_body).unwrap();
+        n.elements.remove(0).card
+    }
+
     #[test]
-    fn parses_every_element_kind() {
+    fn parses_every_supported_element_into_a_card() {
         let n = parse(
             "t\nR1 A gnd 1k\nC1 a 0 1u\nL1 a b 1m\nV1 in 0 DC 2 AC 1 45\n\
              I1 0 a AC 1m\nVp p 0 PULSE(0 5 10u 1u 1u 100u 250u)\n\
@@ -827,17 +875,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(n.elements.len(), 8);
+        assert_eq!(n.elements[0].letter(), 'r');
         assert_eq!(
-            n.elements[0].kind,
-            ElementKind::Resistor {
-                a: "a".into(),
-                b: "0".into(),
-                ohms: 1e3
+            n.elements[0].card,
+            Card {
+                nodes: vec!["a".into(), "0".into()],
+                values: vec![1e3],
+                ..Card::default()
             }
         );
-        let ElementKind::VoltageSource { spec, .. } = &n.elements[3].kind else {
-            panic!()
-        };
+        let spec = n.elements[3].card.source.as_ref().unwrap();
         assert_eq!(spec.dc, Some(2.0));
         assert_eq!(
             spec.ac,
@@ -846,16 +893,11 @@ mod tests {
                 phase_degrees: 45.0
             })
         );
-        let ElementKind::CurrentSource { spec, .. } = &n.elements[4].kind else {
-            panic!()
-        };
+        let spec = n.elements[4].card.source.as_ref().unwrap();
         assert_eq!(spec.dc, None);
         assert_eq!(spec.ac.unwrap().magnitude, 1e-3);
-        let ElementKind::VoltageSource { spec, .. } = &n.elements[5].kind else {
-            panic!()
-        };
         assert_eq!(
-            spec.tran,
+            n.elements[5].card.source.as_ref().unwrap().tran,
             Some(TranFunction::Pulse {
                 v1: 0.0,
                 v2: 5.0,
@@ -867,11 +909,23 @@ mod tests {
             })
         );
         assert_eq!(
+            n.elements[7].card,
+            Card {
+                nodes: vec!["a".into(), "0".into()],
+                model: Some("dmod".into()),
+                ..Card::default()
+            }
+        );
+        assert_eq!(
             n.models["dmod"],
-            DiodeModel {
-                is: 2.52e-9,
-                n: 1.752,
-                rs: 0.568
+            Model {
+                kind: "d".into(),
+                params: vec![
+                    ("is".into(), 2.52e-9),
+                    ("rs".into(), 0.568),
+                    ("n".into(), 1.752)
+                ],
+                line: 10,
             }
         );
         assert_eq!(
@@ -894,33 +948,84 @@ mod tests {
     }
 
     #[test]
+    fn every_planned_letter_has_a_layout() {
+        // Cards for the devices that aren't implemented yet parse, so the
+        // devices can refuse them with their own errors.
+        let c = card("E1 out 0 in 0 -2");
+        assert_eq!((c.nodes.len(), c.values.as_slice()), (4, &[-2.0][..]));
+        let c = card("F1 a 0 Vsense 3\nVsense b 0 0");
+        assert_eq!(
+            (c.nodes.len(), c.refs.as_slice()),
+            (2, &["vsense".to_owned()][..])
+        );
+        let c = card("K1 L1 L2 0.99");
+        assert_eq!((c.refs.len(), c.values.as_slice()), (2, &[0.99][..]));
+        let c = card("S1 a 0 c 0 smod OFF\n.model smod SW(VT=1)");
+        assert_eq!(c.flags, ["off"]);
+        let c = card("W1 a 0 vc wmod\n.model wmod CSW");
+        assert_eq!((c.refs.len(), c.model.as_deref()), (1, Some("wmod")));
+        let c = card("M1 d g s b nm L=2u W=10u\n.model nm NMOS");
+        assert_eq!(c.params, [("l".to_owned(), 2e-6), ("w".to_owned(), 10e-6)]);
+        let c = card("J1 d g s jm 2\n.model jm NJF");
+        assert_eq!(c.values, [2.0]);
+        for letter in "rclvidefghkswjmq".chars() {
+            assert!(layout::layout(letter).is_some(), "{letter}");
+        }
+        assert!(layout::layout('b').is_none() && layout::layout('t').is_none());
+    }
+
+    #[test]
+    fn a_bjt_substrate_node_is_told_from_its_model_name() {
+        let c = card("Q1 c b e qm\n.model qm NPN");
+        assert_eq!((c.nodes.len(), c.model.as_deref()), (3, Some("qm")));
+        let c = card("Q1 c b e s qm 2\n.model qm NPN");
+        assert_eq!((c.nodes.len(), c.model.as_deref()), (4, Some("qm")));
+        assert_eq!(c.values, [2.0]);
+        // A node named like the model is still the model.
+        let c = card("Q1 c b e qm qm\n.model qm NPN");
+        assert_eq!(
+            (c.nodes.len(), c.flags.as_slice()),
+            (3, &["qm".to_owned()][..])
+        );
+    }
+
+    #[test]
+    fn parameters_and_flags_are_kept_for_the_device_to_judge() {
+        let c = card("R1 a 0 1k tc=1 off");
+        assert_eq!(c.params, [("tc".to_owned(), 1.0)]);
+        assert_eq!(c.flags, ["off"]);
+        let c = card("D1 a 0 dm 2\n.model dm D(CJO=1p)");
+        assert_eq!(c.values, [2.0]);
+    }
+
+    #[test]
     fn bare_value_is_dc_and_continuations_join() {
         let n = one("V1 a 0\n+ 5\nR1 a 0 1k").unwrap();
-        let ElementKind::VoltageSource { spec, .. } = &n.elements[0].kind else {
-            panic!()
-        };
-        assert_eq!(spec.dc, Some(5.0));
+        assert_eq!(n.elements[0].card.source.as_ref().unwrap().dc, Some(5.0));
         assert_eq!(n.elements[0].line, 2);
     }
 
     #[test]
-    fn rejects_unsupported_or_ambiguous_input() {
+    fn rejects_malformed_input() {
         let cases = [
-            "R1 a 0",                   // missing value
-            "R1 a 0 1k tc=1",           // ignored parameter
-            "R1 a 0 0",                 // zero resistance
-            "R1 a 0 1k\nR1 b 0 1k",     // duplicate name
-            "Q1 a b c qmod",            // unsupported element
-            "V1 a 0 DC 1 DC 2",         // twice
-            "V1 a 0 1 2",               // stray number
-            "V1 a 0 PULSE(0)",          // too few params
-            "V1 a 0 PULSE(0 1",         // unclosed
-            "V1 a 0 EXP(0 1 1n)",       // unsupported function
-            "D1 a 0 nomodel",           // missing model
-            "D1 a 0 dm 2\n.model dm D", // area not supported
-            ".model dm D(CJO=1p)",      // unsupported parameter
-            ".model dm D(IS=0)",        // invalid parameter
-            ".model q1 NPN",            // unsupported model type
+            "R1 a 0",                     // missing value
+            "R1 a 0 1k 2k",               // stray number
+            "R1 a 0 1k tc=",              // parameter without a value
+            "R1 a 0 1k tc=1 tc=2",        // parameter twice
+            "R1 a 0 1k (",                // stray punctuation
+            "R1 a 0 1k\nR1 b 0 1k",       // duplicate name
+            "B1 a 0 v=1",                 // unknown element letter
+            "V1 a 0 DC 1 DC 2",           // twice
+            "V1 a 0 1 2",                 // stray number
+            "V1 a 0 PULSE(0)",            // too few params
+            "V1 a 0 PULSE(0 1",           // unclosed
+            "V1 a 0 EXP(0 1 1n)",         // unsupported function
+            "D1 a 0 nomodel",             // missing model
+            "D1 a 0 dm 2 3\n.model dm D", // two areas
+            ".model dm D(IS=1 IS=2)",     // parameter twice
+            ".model dm D(IS=1",           // unclosed
+            ".model q1 XYZ",              // unknown model type
+            ".model dm D\n.model dm D",   // model twice
             ".options reltol=1e-6",
             ".tran 0 1m",
             ".tran 1u 1m 2m",
@@ -932,6 +1037,12 @@ mod tests {
         for body in cases {
             assert!(one(body).is_err(), "accepted:\n{body}");
         }
+    }
+
+    #[test]
+    fn models_after_end_are_not_read() {
+        let e = parse("t\nD1 a 0 dm\n.end\n.model dm D\n").unwrap_err();
+        assert_eq!(e.line, 2, "{e}");
     }
 
     #[test]

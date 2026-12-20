@@ -7,3 +7,4 @@ publish.workspace = true
 
 [dependencies]
 spice-mna = { version = "0.1.0", path = "../mna" }
+spice-netlist = { version = "0.1.0", path = "../netlist" }

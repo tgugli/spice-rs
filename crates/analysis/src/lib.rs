@@ -9,8 +9,6 @@
 //!   lowercase element name. Positive current flows into the element's first
 //!   (+) node and through the element to its second node. A source delivering
 //!   power therefore shows a negative current, as `i(v1)` does in ngspice.
-//! - The diode model includes a conductance of `gmin` = 1e-12 S across each
-//!   junction, as ngspice does by default.
 //!
 //! Errors are reported, never papered over: a Newton iteration that does not
 //! converge, or a singular matrix, is an `Err`, not a best-effort answer.
@@ -18,32 +16,28 @@
 //! wrong, and so is any analysis or device that isn't implemented yet: a
 //! netlist is never simulated with part of it ignored.
 //!
-//! Implemented so far:
-//! - the DC operating point (R, C as an open circuit, L as a short,
-//!   independent V and I sources, diodes with `IS`, `N` and `RS`), by one
-//!   linear solve for linear circuits and Newton-Raphson otherwise (see the
-//!   `newton` module for damping, limiting and the convergence test). A
-//!   diode's series resistance adds an internal node, which is not reported;
+//! The analyses know no device by name: each element is a
+//! [`spice_devices::Device`], and what each device supports in each
+//! analysis is documented in its module in `spice-devices`. Implemented so
+//! far:
+//! - the DC operating point, by one linear solve for linear circuits and
+//!   Newton-Raphson otherwise (see the `newton` module for damping,
+//!   limiting and the convergence test). Internal nodes that devices add
+//!   are not reported;
 //! - small-signal AC (`.ac dec`), linearized at the operating point;
-//! - transient (`.tran`, from t = 0), with PULSE and SIN sources, backward
-//!   Euler after each breakpoint and trapezoidal otherwise, under local
-//!   truncation error and interpolation error step control (see the `tran`
-//!   module).
-//!
-//! A source with no DC value takes its time function's value at t = 0 in
-//! the operating point, as in ngspice. A transient run's own operating point
-//! uses each source's time function at t = 0 even when it has a DC value,
-//! also as in ngspice, so the run starts where its sources start.
+//! - transient (`.tran`, from t = 0), backward Euler after each breakpoint
+//!   and trapezoidal otherwise, under local truncation error and
+//!   interpolation error step control (see the `tran` module).
 
 mod ac;
 mod circuit;
 mod newton;
-mod sources;
 mod tran;
 
 use circuit::Circuit;
 use newton::NewtonError;
-use spice_netlist::{Analysis, Netlist, SourceSpec};
+use spice_devices::{DcMode, DeviceError};
+use spice_netlist::{Analysis, Netlist};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -102,6 +96,21 @@ pub enum SimError {
         detail: String,
     },
     Unsupported(String),
+    /// A device refused its netlist line: an invalid or unsupported value,
+    /// parameter, model or device.
+    Netlist {
+        line: usize,
+        message: String,
+    },
+}
+
+impl From<DeviceError> for SimError {
+    fn from(e: DeviceError) -> SimError {
+        match e {
+            DeviceError::Netlist { line, message } => SimError::Netlist { line, message },
+            DeviceError::Unsupported(what) => SimError::Unsupported(what),
+        }
+    }
 }
 
 impl fmt::Display for SimError {
@@ -114,6 +123,7 @@ impl fmt::Display for SimError {
             SimError::SingularMatrix { detail } => write!(f, "singular matrix: {detail}"),
             SimError::IllConditioned { detail } => write!(f, "ill-conditioned matrix: {detail}"),
             SimError::Unsupported(what) => write!(f, "unsupported: {what}"),
+            SimError::Netlist { line, message } => write!(f, "line {line}: {message}"),
         }
     }
 }
@@ -157,7 +167,7 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
         .iter()
         .map(|a| match *a {
             Analysis::Op => {
-                let x = dc_solution(&circuit, options, sources::dc_value)?;
+                let x = dc_solution(&circuit, options, DcMode::Op)?;
                 Ok(AnalysisResult::Op(op_point(&circuit, &x)))
             }
             Analysis::Tran {
@@ -171,7 +181,7 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
                         ".tran with tstart = {tstart:e} s: only tstart = 0 is supported"
                     )));
                 }
-                let x = dc_solution(&circuit, options, sources::tran_op_value)?;
+                let x = dc_solution(&circuit, options, DcMode::TranOp)?;
                 tran::run(&circuit, &x, tstep, tstop, tmax, options).map(AnalysisResult::Tran)
             }
             Analysis::AcDec {
@@ -179,7 +189,7 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
                 fstart,
                 fstop,
             } => {
-                let x = dc_solution(&circuit, options, sources::dc_value)?;
+                let x = dc_solution(&circuit, options, DcMode::Op)?;
                 let freqs = ac::decade_points(points_per_decade, fstart, fstop);
                 ac::sweep(&circuit, &x, freqs).map(AnalysisResult::Ac)
             }
@@ -188,27 +198,32 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
 }
 
 /// The DC operating point, as a vector of every unknown (internal nodes
-/// included). Linear circuits take one linear solve; circuits with diodes
-/// use Newton-Raphson, starting every junction at `vcrit` as SPICE does.
+/// included), in DC mode `mode`. Linear circuits take one linear solve;
+/// circuits with nonlinear devices use Newton-Raphson, starting from each
+/// device's own starting evaluation points (`vcrit` for a pn junction, as
+/// SPICE does).
 pub(crate) fn dc_solution(
     c: &Circuit,
     options: &Options,
-    value: impl Fn(&str, &SourceSpec) -> Result<f64, SimError>,
+    mode: DcMode,
 ) -> Result<Vec<f64>, SimError> {
     let n = c.u.len();
     if n == 0 {
         return Ok(Vec::new());
     }
-    let lin = c.dc_stamps(value)?;
+    let lin = c.dc_stamps(mode)?;
     let mut x = vec![0.0; n];
-    let mut vj: Vec<f64> = c.diodes.iter().map(|d| d.model.vcrit()).collect();
+    let mut eval = vec![0.0; c.eval_len];
+    for (d, slot, _) in c.nonlinear() {
+        d.dc_start(&mut eval[slot]);
+    }
     let params = newton::Params {
         max_iterations: options.dc_max_iterations,
         context: "in the DC operating point",
         dc_hint: true,
         damping: true,
     };
-    match newton::solve(c, &lin, &mut x, &mut vj, &params) {
+    match newton::solve(c, &lin, &mut x, &mut eval, &params) {
         Ok(_) => Ok(x),
         Err(NewtonError::Solve(e)) => Err(e),
         Err(NewtonError::NoConvergence { iterations, detail }) => Err(SimError::NoConvergence {
@@ -322,6 +337,39 @@ mod tests {
         // A negative delay.
         let e = run_src("t\nV1 a 0 PULSE(0 1 -1u)\nR1 a 0 1k\n.op\n.end\n").unwrap_err();
         assert!(matches!(e, SimError::Unsupported(_)), "{e}");
+    }
+
+    #[test]
+    fn device_refusals_are_line_numbered_errors() {
+        // Lines the parser can split but the devices refuse: never
+        // simulated with the offending part ignored.
+        for (body, line) in [
+            ("R1 a 0 0", 2),                          // zero resistance
+            ("R1 a 0 1k tc=1", 2),                    // unsupported parameter
+            ("R1 a 0 1k off", 2),                     // unsupported flag
+            ("D1 a 0 dm 2\n.model dm D", 2),          // area
+            ("D1 a 0 dm\n.model dm D(CJO=1p)", 3),    // unsupported model parameter
+            ("D1 a 0 dm\n.model dm D(IS=0)", 3),      // invalid model parameter
+            ("D1 a 0 qm\n.model qm NPN", 3),          // unimplemented model type
+            ("R2 a 0 1k\n.model unused D(RS=-1)", 3), // unused but invalid model
+            ("E1 a 0 b 0 2\nR2 b 0 1k", 2),           // unimplemented devices
+            ("G1 a 0 b 0 1m\nR2 b 0 1k", 2),
+            ("F1 a 0 v1 2", 2),
+            ("H1 a 0 v1 2", 2),
+            ("L1 a 0 1m\nL2 a 0 1m\nK1 L1 L2 0.5", 4),
+            ("S1 a 0 a 0 sm\n.model sm SW", 3),
+            ("W1 a 0 v1 wm\n.model wm CSW", 3),
+            ("J1 a a 0 jm\n.model jm NJF", 3),
+            ("M1 a a 0 0 mm\n.model mm NMOS", 3),
+            ("Q1 a a 0 qm\n.model qm NPN", 3),
+        ] {
+            let src = format!("t\n{body}\nV1 a 0 1\nR9 a 0 1k\n.op\n.end\n");
+            let n = spice_netlist::parse(&src).unwrap_or_else(|e| panic!("{body}: {e}"));
+            match run(&n) {
+                Err(SimError::Netlist { line: l, .. }) if l == line => {}
+                other => panic!("{body}: {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -671,17 +719,19 @@ mod tests {
             &Options::default(),
         )
         .unwrap();
-        let wave = crate::sources::Wave::Pulse {
-            v1: 0.0,
-            v2: 5.0,
-            td: 10e-6,
-            tr: 1e-9,
-            tf: 1e-9,
-            pw: 1e-3,
-            per: 1e-3,
+        // PULSE(0 5 10u 1n 1n 1m) over 1 ms: 0, a 1 ns ramp at 10 us, then 5.
+        let wave = |t: f64| {
+            let time = t - 10e-6;
+            if time <= 0.0 {
+                0.0
+            } else if time < 1e-9 {
+                5.0 * time / 1e-9
+            } else {
+                5.0
+            }
         };
         for (t, v) in w.time.iter().zip(&w.voltages["in"]) {
-            assert!((v - wave.value(*t)).abs() < 1e-12, "t={t:e}");
+            assert!((v - wave(*t)).abs() < 1e-12, "t={t:e}");
         }
         // The source supplies the capacitor's current on the 1 ns ramp:
         // C dv/dt = 5 A, plus the resistor's.
