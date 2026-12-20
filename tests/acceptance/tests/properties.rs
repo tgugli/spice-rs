@@ -163,7 +163,6 @@ proptest! {
 
     /// KCL at every node, and each voltage source holds its value (KVL).
     #[test]
-    #[ignore = "stage 1: parser and linear DC not implemented yet"]
     fn kirchhoff_laws_hold(seed in any::<u64>()) {
         let tol = tolerances().properties;
         let net = Network::random(seed);
@@ -204,7 +203,6 @@ proptest! {
     /// The response to all sources is the sum of the responses to each
     /// source alone, and doubling every source doubles every voltage.
     #[test]
-    #[ignore = "stage 1: parser and linear DC not implemented yet"]
     fn superposition_holds(seed in any::<u64>()) {
         let tol = tolerances().properties;
         let net = Network::random(seed);
@@ -233,7 +231,6 @@ proptest! {
 
     /// Tellegen's theorem: power absorbed summed over all branches is zero.
     #[test]
-    #[ignore = "stage 1: parser and linear DC not implemented yet"]
     fn tellegen_power_balance(seed in any::<u64>()) {
         let tol = tolerances().properties;
         let net = Network::random(seed);

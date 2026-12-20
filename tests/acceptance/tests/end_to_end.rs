@@ -192,7 +192,6 @@ fn golden_diodes_match_shockley() {
 // ------------------------------------------------- simulator acceptance
 
 #[test]
-#[ignore = "stage 1: parser and linear DC not implemented yet"]
 fn sim_divider() {
     let r = simulate(&netlist_text("dc_divider"));
     let op = only_op(&r);

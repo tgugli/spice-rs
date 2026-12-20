@@ -7,23 +7,22 @@
 use spice_acceptance::check_against_golden;
 
 macro_rules! golden {
-    ($($name:ident: $reason:literal,)*) => {$(
+    ($($name:ident $(: $reason:literal)?,)*) => {$(
         #[test]
-        #[ignore = $reason]
+        $(#[ignore = $reason])?
         fn $name() {
             check_against_golden(stringify!($name));
         }
     )*};
 }
-
 golden! {
-    dc_divider: "stage 1: parser and linear DC not implemented yet",
-    dc_bridge: "stage 1: parser and linear DC not implemented yet",
-    dc_ladder: "stage 1: parser and linear DC not implemented yet",
-    dc_isource: "stage 1: parser and linear DC not implemented yet",
-    dc_two_sources: "stage 1: parser and linear DC not implemented yet",
-    dc_suffixes: "stage 1: parser and linear DC not implemented yet",
-    dc_lc_op: "stage 1: parser and linear DC not implemented yet",
+    dc_divider,
+    dc_bridge,
+    dc_ladder,
+    dc_isource,
+    dc_two_sources,
+    dc_suffixes,
+    dc_lc_op,
     diode_forward: "stage 2: Newton-Raphson and diode not implemented yet",
     diode_reverse: "stage 2: Newton-Raphson and diode not implemented yet",
     diode_params: "stage 2: Newton-Raphson and diode not implemented yet",
@@ -52,8 +51,8 @@ fn every_netlist_has_a_differential_test() {
         let file = entry.unwrap().file_name().into_string().unwrap();
         if let Some(name) = file.strip_suffix(".cir") {
             assert!(
-                source.contains(&format!("    {name}: \"")),
-                "{name}.cir has no test in differential.rs"
+                source.contains(&format!("    {name}: \""))
+                    || source.contains(&format!("    {name},")),
             );
         }
     }
