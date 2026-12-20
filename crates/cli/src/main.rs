@@ -22,7 +22,7 @@
 
 use spice_analysis::{AcSweep, AnalysisResult, Complex64, OpPoint, Waveform};
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 /// `x` as ngspice's `wrdata` writes it with 15 digits: `1.000000000000000e+01`.
@@ -38,16 +38,6 @@ fn format_value(x: f64) -> String {
     format!("{mantissa}e{sign}{:02}", exp.abs())
 }
 
-/// [`format_value`], refusing NaN and infinities: the simulator should never
-/// produce one, and printing it would hand the reader a broken result.
-fn checked_value(x: f64, what: impl FnOnce() -> String) -> Result<String, String> {
-    if x.is_finite() {
-        Ok(format_value(x))
-    } else {
-        Err(format!("{} is {x}, not a finite number", what()))
-    }
-}
-
 /// The signals of a result in output order: voltages, then currents, each
 /// sorted by name (the maps are `BTreeMap`s).
 fn signals<'a, T>(
@@ -61,17 +51,60 @@ fn signals<'a, T>(
         .collect()
 }
 
-fn op_csv(op: &OpPoint) -> Result<String, String> {
+/// Where CSV goes: a dry run, which only checks that every value can be
+/// written, or a writer. Every block is written twice over the same code:
+/// once dry, so that an error is found before anything reaches stdout, and
+/// once for real, so the output is streamed instead of being built up in
+/// memory as one string.
+struct Csv<W: Write> {
+    out: W,
+    dry: bool,
+    /// The first write error, reported once the block is done.
+    io: io::Result<()>,
+}
+
+impl<W: Write> Csv<W> {
+    fn new(out: W, dry: bool) -> Csv<W> {
+        Csv {
+            out,
+            dry,
+            io: Ok(()),
+        }
+    }
+
+    fn text(&mut self, s: &str) {
+        if !self.dry && self.io.is_ok() {
+            self.io = self.out.write_all(s.as_bytes());
+        }
+    }
+
+    /// [`format_value`], refusing NaN and infinities: the simulator should
+    /// never produce one, and printing it would hand the reader a broken
+    /// result.
+    fn value(&mut self, x: f64, what: impl FnOnce() -> String) -> Result<(), String> {
+        if !x.is_finite() {
+            return Err(format!("{} is {x}, not a finite number", what()));
+        }
+        if !self.dry {
+            self.text(&format_value(x));
+        }
+        Ok(())
+    }
+}
+
+fn op_csv<W: Write>(op: &OpPoint, out: &mut Csv<W>) -> Result<(), String> {
     let columns = signals(&op.voltages, &op.currents);
     let header: Vec<&str> = columns.iter().map(|(n, _)| n.as_str()).collect();
-    let values = columns
-        .iter()
-        .map(|(n, v)| checked_value(**v, || format!(".op: {n}")))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut out = String::new();
-    let _ = writeln!(out, "{}", header.join(","));
-    let _ = writeln!(out, "{}", values.join(","));
-    Ok(out)
+    out.text(&header.join(","));
+    out.text("\n");
+    for (k, (n, v)) in columns.iter().enumerate() {
+        if k > 0 {
+            out.text(",");
+        }
+        out.value(**v, || format!(".op: {n}"))?;
+    }
+    out.text("\n");
+    Ok(())
 }
 
 /// Checks that every signal has exactly one sample per axis point.
@@ -95,7 +128,7 @@ fn check_lengths<T>(
     Ok(())
 }
 
-fn tran_csv(w: &Waveform) -> Result<String, String> {
+fn tran_csv<W: Write>(w: &Waveform, out: &mut Csv<W>) -> Result<(), String> {
     let columns = signals(&w.voltages, &w.currents);
     check_lengths(".tran", "time", w.time.len(), &columns)?;
     if let Some(k) = w.time.windows(2).position(|p| p[1] < p[0]) {
@@ -106,70 +139,81 @@ fn tran_csv(w: &Waveform) -> Result<String, String> {
             w.time[k + 1]
         ));
     }
-    let mut out = String::from("time");
+    out.text("time");
     for (name, _) in &columns {
-        out.push(',');
-        out.push_str(name);
+        out.text(",");
+        out.text(name);
     }
-    out.push('\n');
+    out.text("\n");
     for (k, &t) in w.time.iter().enumerate() {
-        out.push_str(&checked_value(t, || format!(".tran: time point {k}"))?);
+        out.value(t, || format!(".tran: time point {k}"))?;
         for (name, ys) in &columns {
-            out.push(',');
-            out.push_str(&checked_value(ys[k], || {
-                format!(".tran: {name} at t={t:e}")
-            })?);
+            out.text(",");
+            out.value(ys[k], || format!(".tran: {name} at t={t:e}"))?;
         }
-        out.push('\n');
+        out.text("\n");
     }
-    Ok(out)
+    Ok(())
 }
 
-fn ac_csv(s: &AcSweep) -> Result<String, String> {
+fn ac_csv<W: Write>(s: &AcSweep, out: &mut Csv<W>) -> Result<(), String> {
     let columns = signals(&s.voltages, &s.currents);
     check_lengths(".ac", "frequency", s.freq.len(), &columns)?;
-    let mut out = String::from("frequency");
+    out.text("frequency");
     for (name, _) in &columns {
-        let _ = write!(out, ",{name}.re,{name}.im");
+        out.text(&format!(",{name}.re,{name}.im"));
     }
-    out.push('\n');
+    out.text("\n");
     for (k, &f) in s.freq.iter().enumerate() {
-        out.push_str(&checked_value(f, || format!(".ac: frequency point {k}"))?);
+        out.value(f, || format!(".ac: frequency point {k}"))?;
         for (name, zs) in &columns {
             let z: Complex64 = zs[k];
             let at = |part: &str| format!(".ac: {name}.{part} at f={f:e}");
-            out.push(',');
-            out.push_str(&checked_value(z.re, || at("re"))?);
-            out.push(',');
-            out.push_str(&checked_value(z.im, || at("im"))?);
+            out.text(",");
+            out.value(z.re, || at("re"))?;
+            out.text(",");
+            out.value(z.im, || at("im"))?;
         }
-        out.push('\n');
+        out.text("\n");
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The CSV for `results`: one block per analysis, separated by blank lines.
-/// Any block that can't be written fails the whole output.
-fn results_csv(results: &[AnalysisResult]) -> Result<String, String> {
-    let blocks = results
-        .iter()
-        .map(|r| match r {
-            AnalysisResult::Op(op) => op_csv(op),
-            AnalysisResult::Tran(w) => tran_csv(w),
-            AnalysisResult::Ac(s) => ac_csv(s),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(blocks.join("\n"))
+fn results_csv<W: Write>(results: &[AnalysisResult], out: &mut Csv<W>) -> Result<(), String> {
+    for (k, r) in results.iter().enumerate() {
+        if k > 0 {
+            out.text("\n");
+        }
+        match r {
+            AnalysisResult::Op(op) => op_csv(op, out),
+            AnalysisResult::Tran(w) => tran_csv(w, out),
+            AnalysisResult::Ac(s) => ac_csv(s, out),
+        }?;
+    }
+    Ok(())
 }
 
-fn run(path: &str) -> Result<String, String> {
+/// Write the CSV for `results` to `out`. Any block that can't be written
+/// fails the whole output, and then nothing is written: every value is
+/// checked before the first byte goes out.
+fn write_results(results: &[AnalysisResult], out: impl Write) -> Result<(), String> {
+    results_csv(results, &mut Csv::new(io::sink(), true))?;
+    let mut csv = Csv::new(io::BufWriter::new(out), false);
+    results_csv(results, &mut csv)?;
+    csv.io
+        .and_then(|()| csv.out.flush())
+        .map_err(|e| format!("writing the output: {e}"))
+}
+
+fn run(path: &str) -> Result<(), String> {
     let src = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let netlist = spice_netlist::parse(&src).map_err(|e| format!("{path}:{e}"))?;
     if netlist.analyses.is_empty() {
         eprintln!("spice-rs: {path}: no analysis cards (.op, .tran, .ac); nothing to do");
     }
     let results = spice_analysis::run(&netlist).map_err(|e| format!("{path}: {e}"))?;
-    results_csv(&results).map_err(|e| format!("{path}: {e}"))
+    write_results(&results, io::stdout().lock()).map_err(|e| format!("{path}: {e}"))
 }
 
 fn main() -> ExitCode {
@@ -179,10 +223,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     match run(path) {
-        Ok(csv) => {
-            print!("{csv}");
-            ExitCode::SUCCESS
-        }
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("spice-rs: {e}");
             ExitCode::FAILURE
@@ -193,6 +234,37 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A block's CSV as a string, through both passes, as `main` writes it.
+    fn render<T: ?Sized>(
+        x: &T,
+        dry: fn(&T, &mut Csv<io::Sink>) -> Result<(), String>,
+        write: fn(&T, &mut Csv<Vec<u8>>) -> Result<(), String>,
+    ) -> Result<String, String> {
+        dry(x, &mut Csv::new(io::sink(), true))?;
+        let mut csv = Csv::new(Vec::new(), false);
+        write(x, &mut csv).expect("the dry run passed");
+        csv.io.expect("writing to a Vec");
+        Ok(String::from_utf8(csv.out).expect("CSV is UTF-8"))
+    }
+
+    fn op_csv(op: &OpPoint) -> Result<String, String> {
+        render(op, super::op_csv::<io::Sink>, super::op_csv::<Vec<u8>>)
+    }
+
+    fn tran_csv(w: &Waveform) -> Result<String, String> {
+        render(w, super::tran_csv::<io::Sink>, super::tran_csv::<Vec<u8>>)
+    }
+
+    fn ac_csv(s: &AcSweep) -> Result<String, String> {
+        render(s, super::ac_csv::<io::Sink>, super::ac_csv::<Vec<u8>>)
+    }
+
+    fn results_csv(results: &[AnalysisResult]) -> Result<String, String> {
+        let mut bytes = Vec::new();
+        write_results(results, &mut bytes)?;
+        Ok(String::from_utf8(bytes).expect("CSV is UTF-8"))
+    }
 
     fn c(re: f64, im: f64) -> Complex64 {
         Complex64::new(re, im)
