@@ -199,7 +199,6 @@ fn sim_divider() {
 }
 
 #[test]
-#[ignore = "stage 3: transient not implemented yet"]
 fn sim_rc_step() {
     let r = simulate(&netlist_text("tran_rc_step"));
     let w = only_tran(&r);
@@ -207,7 +206,6 @@ fn sim_rc_step() {
 }
 
 #[test]
-#[ignore = "stage 3: transient not implemented yet"]
 fn sim_rlc_steps() {
     let r = simulate(&netlist_text("tran_rlc_under"));
     let w = only_tran(&r);
@@ -219,7 +217,6 @@ fn sim_rlc_steps() {
 }
 
 #[test]
-#[ignore = "stage 4: AC not implemented yet"]
 fn sim_rlc_ac_resonance() {
     let r = simulate(&netlist_text("ac_rlc_series"));
     let s = only_ac(&r);
@@ -227,7 +224,6 @@ fn sim_rlc_ac_resonance() {
 }
 
 #[test]
-#[ignore = "stage 2: Newton-Raphson and diode not implemented yet"]
 fn sim_diodes() {
     for (name, vs) in [("diode_forward", 5.0), ("diode_reverse", -5.0)] {
         let r = simulate(&netlist_text(name));
