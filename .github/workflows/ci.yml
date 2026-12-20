@@ -19,10 +19,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      # Reference data defines "correct". A PR that changes it must carry a label
-      # that only the owner applies, so a loosened tolerance or rewritten golden
-      # file can't slip through looking like a passing build.
-      - name: Guard reference data
+      # The acceptance tests, golden data and tolerances define "correct", and
+      # scripts/check.sh and .claude/ decide what counts as passing. A PR that
+      # changes any of them must carry a label that only the owner applies, so a
+      # weakened test or loosened tolerance can't slip through as a passing build.
+      # (A PR that edits this workflow runs its own copy, so changes under
+      # .github/ rely on the owner's review and CODEOWNERS.)
+      - name: Guard owner-only files
         if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -30,14 +33,14 @@ jobs:
           APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'approved-reference-change') }}
         run: |
           changed=$(git diff --name-only "$BASE_SHA...$HEAD_SHA" -- \
-            'tests/golden/' 'tests/acceptance/tolerances.toml')
+            'tests/golden/' 'tests/acceptance/' 'scripts/check.sh' '.claude/')
           if [ -z "$changed" ]; then
-            echo "No reference data changed."
+            echo "No owner-only files changed."
           elif [ "$APPROVED" = "true" ]; then
-            echo "Reference data changed, approved by label:"
+            echo "Owner-only files changed, approved by label:"
             echo "$changed"
           else
-            echo "::error::This PR changes reference data without the 'approved-reference-change' label:"
+            echo "::error::This PR changes owner-only files without the 'approved-reference-change' label:"
             echo "$changed"
             exit 1
           fi
