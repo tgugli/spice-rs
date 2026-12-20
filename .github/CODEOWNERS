@@ -1,0 +1,16 @@
+# Sensitive files: the guardrails and the definition of "correct".
+# Replace @OWNER-PLACEHOLDER with the repository owner's GitHub handle.
+/.github/              @OWNER-PLACEHOLDER
+/.claude/              @OWNER-PLACEHOLDER
+/scripts/check.sh      @OWNER-PLACEHOLDER
+/tests/acceptance/     @OWNER-PLACEHOLDER
+/tests/golden/         @OWNER-PLACEHOLDER
+/Cargo.toml            @OWNER-PLACEHOLDER
+
+# Files that also decide what passes: toolchain and lint versions, dependency
+# versions, and the instructions and review rules agents follow.
+/rust-toolchain.toml   @OWNER-PLACEHOLDER
+/Cargo.lock            @OWNER-PLACEHOLDER
+/crates/*/Cargo.toml   @OWNER-PLACEHOLDER
+/CLAUDE.md             @OWNER-PLACEHOLDER
+/REVIEW.md             @OWNER-PLACEHOLDER

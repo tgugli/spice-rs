@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  pull_request:
+    # labeled/unlabeled re-run the job when the reference-change label is added or removed.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # Reference data defines "correct". A PR that changes it must carry a label
+      # that only the owner applies, so a loosened tolerance or rewritten golden
+      # file can't slip through looking like a passing build.
+      - name: Guard reference data
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'approved-reference-change') }}
+        run: |
+          changed=$(git diff --name-only "$BASE_SHA...$HEAD_SHA" -- \
+            'tests/golden/' 'tests/acceptance/tolerances.toml')
+          if [ -z "$changed" ]; then
+            echo "No reference data changed."
+          elif [ "$APPROVED" = "true" ]; then
+            echo "Reference data changed, approved by label:"
+            echo "$changed"
+          else
+            echo "::error::This PR changes reference data without the 'approved-reference-change' label:"
+            echo "$changed"
+            exit 1
+          fi
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: scripts/check.sh
+        run: scripts/check.sh
