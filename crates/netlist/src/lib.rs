@@ -12,8 +12,10 @@
 //!   [`layout`];
 //! - each `.model name TYPE(k=v ...)` becomes a generic [`Model`] (type,
 //!   parameters, line), for the types [`MODEL_TYPES`] lists;
-//! - the analysis cards are `.op`, `.tran tstep tstop [tstart [tmax]]` and
-//!   `.ac dec n fstart fstop`, and `.end` ends the netlist.
+//! - the analysis cards are `.op`, `.dc srcname start stop incr` (one swept
+//!   independent `V` or `I` source; see [`DcSweep`]), `.tran tstep tstop
+//!   [tstart [tmax]]` and `.ac dec n fstart fstop`, and `.end` ends the
+//!   netlist.
 //!
 //! Which letters, parameters and values each device accepts, and what they
 //! mean, is up to the device's own module in `spice-devices`: it rejects
@@ -157,10 +159,12 @@ pub enum TranFunction {
 }
 
 /// An analysis card.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Analysis {
     /// `.op`
     Op,
+    /// `.dc srcname start stop incr`
+    Dc(DcSweep),
     /// `.tran tstep tstop [tstart [tmax]]`; `0 <= tstart < tstop`.
     Tran {
         tstep: f64,
@@ -174,6 +178,95 @@ pub enum Analysis {
         fstart: f64,
         fstop: f64,
     },
+}
+
+/// `.dc srcname start stop incr`: a DC transfer curve, sweeping the DC
+/// value of one independent voltage or current source.
+///
+/// After [`parse`], `source` names a `V` or `I` element of the netlist and
+/// [`DcSweep::points`] succeeds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DcSweep {
+    /// Lowercase element name of the swept source.
+    pub source: String,
+    pub start: f64,
+    pub stop: f64,
+    /// Nonzero, with the sign that goes from `start` towards `stop`.
+    pub incr: f64,
+    /// The 1-based line of the `.dc` card.
+    pub line: usize,
+}
+
+/// How far past `stop` ngspice still counts a sweep value as reaching it:
+/// an absolute `1e3 * DBL_EPSILON`, in the swept source's units, as in its
+/// `dctrcurv.c`.
+pub const DC_SWEEP_END_SLACK: f64 = 1e3 * f64::EPSILON;
+
+/// The most points a `.dc` sweep may have.
+pub const MAX_DC_SWEEP_POINTS: usize = 1_000_000;
+
+impl DcSweep {
+    /// The swept values, exactly as ngspice 42 computes them: `start`, then
+    /// `incr` added once per point (so `.dc v1 0 1 0.1` has
+    /// `0.30000000000000004` and ends at `0.9999999999999999`), for as long
+    /// as the value is within [`DC_SWEEP_END_SLACK`] of `stop` or short of
+    /// it.
+    ///
+    /// Errors (as messages for the `.dc` card's line): a zero `incr`, one
+    /// whose sign moves away from `stop`, more than [`MAX_DC_SWEEP_POINTS`]
+    /// points, and a sweep whose `incr` is so small that ngspice's absolute
+    /// slack would carry it past `stop` by more than rounding (more than a
+    /// thousandth of `incr`): `.dc i1 0 1p 10f` would run to 1.22 pA in
+    /// ngspice. That sweep is refused rather than either going past the
+    /// requested `stop` or disagreeing with ngspice.
+    pub fn points(&self) -> Result<Vec<f64>, String> {
+        let DcSweep {
+            start, stop, incr, ..
+        } = *self;
+        if !start.is_finite() || !stop.is_finite() || !incr.is_finite() {
+            return Err(".dc start, stop and incr must be finite".into());
+        }
+        if incr == 0.0 {
+            return Err(".dc incr must not be zero".into());
+        }
+        if (stop - start) * incr < 0.0 {
+            return Err(format!(
+                ".dc incr {incr:e} can't reach stop {stop:e} from start {start:e}: \
+                 use a{} incr",
+                if incr > 0.0 { " negative" } else { " positive" }
+            ));
+        }
+        let too_many = || {
+            format!(
+                ".dc sweep from {start:e} to {stop:e} by {incr:e} has more than \
+                 {MAX_DC_SWEEP_POINTS} points"
+            )
+        };
+        // Checked first, so a huge sweep is refused without being built.
+        // Finite, with incr nonzero, so the quotient is a number.
+        if (stop - start) / incr >= MAX_DC_SWEEP_POINTS as f64 {
+            return Err(too_many());
+        }
+        let dir = incr.signum();
+        let mut points = Vec::new();
+        let mut v = start;
+        while dir * (v - stop) <= DC_SWEEP_END_SLACK {
+            if points.len() == MAX_DC_SWEEP_POINTS {
+                return Err(too_many());
+            }
+            points.push(v);
+            v += incr;
+        }
+        let last = *points.last().expect("start is always a point");
+        if dir * (last - stop) > 1e-3 * incr.abs() {
+            return Err(format!(
+                ".dc incr {incr:e} is too small: ngspice treats any value within \
+                 {DC_SWEEP_END_SLACK:e} of stop as reaching it, so it would continue \
+                 this sweep past stop {stop:e} to {last:e}. Use a larger incr"
+            ));
+        }
+        Ok(points)
+    }
 }
 
 /// A parse failure, with the 1-based line it occurred on (0 when the error
@@ -666,6 +759,31 @@ fn parse_card(card: &str, c: &mut Cursor) -> Result<Parsed, ParseError> {
                 tmax,
             }))
         }
+        "dc" => {
+            let source = c.word("swept source name")?.to_owned();
+            let start = c.value("start")?;
+            let stop = c.value("stop")?;
+            let incr = c.value("incr")?;
+            if !c.at_end() {
+                return err(
+                    line,
+                    format!(
+                        "unexpected {} after .dc srcname start stop incr: a second \
+                         (nested) sweep is not supported",
+                        describe(c.peek())
+                    ),
+                );
+            }
+            let sweep = DcSweep {
+                source,
+                start,
+                stop,
+                incr,
+                line,
+            };
+            sweep.points().or_else(|m| err(line, m))?;
+            Ok(Parsed::Analysis(Analysis::Dc(sweep)))
+        }
         "ac" => {
             let kind = c.word("sweep type")?;
             if kind != "dec" {
@@ -810,6 +928,24 @@ pub fn parse(src: &str) -> Result<Netlist, ParseError> {
         if let Some(model) = &e.card.model {
             if !models.contains_key(model) {
                 return err(e.line, format!("{}: no .model named {model}", e.name));
+            }
+        }
+    }
+    for a in &analyses {
+        if let Analysis::Dc(sweep) = a {
+            let name = &sweep.source;
+            match elements.iter().find(|e| &e.name == name) {
+                None => return err(sweep.line, format!(".dc: no element named {name}")),
+                Some(e) if !matches!(e.letter(), 'v' | 'i') => {
+                    return err(
+                        sweep.line,
+                        format!(
+                            ".dc: {name} is not an independent voltage or current source; \
+                             only V and I sources can be swept"
+                        ),
+                    )
+                }
+                Some(_) => {}
             }
         }
     }
@@ -1037,6 +1173,103 @@ mod tests {
         for body in cases {
             assert!(one(body).is_err(), "accepted:\n{body}");
         }
+    }
+
+    fn sweep(start: f64, stop: f64, incr: f64) -> Result<Vec<f64>, String> {
+        DcSweep {
+            source: "v1".into(),
+            start,
+            stop,
+            incr,
+            line: 1,
+        }
+        .points()
+    }
+
+    #[test]
+    fn dc_sweep_card() {
+        let n = parse("t\n.dc V1 -1 1 0.5\nV1 a 0 DC 3\nR1 a 0 1k\n.end\n").unwrap();
+        assert_eq!(
+            n.analyses,
+            vec![Analysis::Dc(DcSweep {
+                source: "v1".into(),
+                start: -1.0,
+                stop: 1.0,
+                incr: 0.5,
+                line: 2,
+            })]
+        );
+        // Suffixes are converted, and a reverse sweep is fine.
+        let n = parse("t\nI1 0 a 1m\nR1 a 0 1k\n.dc i1 1m -1m -500u\n").unwrap();
+        match &n.analyses[..] {
+            [Analysis::Dc(s)] => {
+                assert_eq!((s.start, s.stop, s.incr), (1e-3, -1e-3, -500e-6));
+                assert_eq!(s.points().unwrap().len(), 5);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn dc_sweep_errors_are_line_numbered() {
+        let base = "V1 a 0 1\nR1 a 0 1k\nI1 0 a 1m";
+        for card in [
+            ".dc v9 0 1 0.1",            // no such element
+            ".dc r1 0 1 0.1",            // not a source
+            ".dc temp 0 100 10",         // temperature sweeps aren't supported
+            ".dc v1 0 1 0",              // zero incr
+            ".dc v1 0 1 -0.1",           // can't reach stop
+            ".dc v1 1 0 0.1",            // nor in reverse
+            ".dc v1 0 1",                // missing incr
+            ".dc v1 0 1 0.1 i1 0 1m 1u", // nested sweep
+            ".dc v1 0 1 0.1 extra",
+            ".dc v1 0 1 0.1.2", // bad value
+            ".dc v1 0 1meg 1u", // too many points
+            ".dc i1 0 1p 10f",  // ngspice would run past stop
+        ] {
+            let e = parse(&format!("t\n{base}\n{card}\n.end\n")).unwrap_err();
+            assert_eq!(e.line, 5, "{card}: {e}");
+        }
+    }
+
+    #[test]
+    fn dc_sweep_points_are_ngspices() {
+        // Each checked against ngspice-42's own sweep values (wrdata, 16
+        // digits): the value is accumulated, one incr per point.
+        let p = sweep(-1.0, 1.0, 0.1).unwrap();
+        assert_eq!(p.len(), 21);
+        assert_eq!(p[0], -1.0);
+        let mut v = -1.0;
+        for x in &p {
+            assert_eq!(*x, v, "accumulated, not start + k * incr");
+            v += 0.1;
+        }
+        assert_eq!(format!("{:.15e}", p[20]), "9.999999999999998e-1");
+        // A sweep that overshoots stop by rounding keeps its last point:
+        // 0.1 + 0.1 + 0.1 = 0.30000000000000004.
+        assert_eq!(sweep(0.0, 0.3, 0.1).unwrap().len(), 4);
+        assert_eq!(sweep(0.0, 0.3, 0.1).unwrap()[3], 0.1 + 0.1 + 0.1);
+        // Reverse sweeps mirror forward ones.
+        let r = sweep(1.0, -1.0, -0.1).unwrap();
+        assert_eq!(r.len(), 21);
+        assert!(r.iter().zip(&p).all(|(a, b)| *a == -b), "{r:?}");
+        // A single point, and a stop that isn't on the grid.
+        assert_eq!(sweep(2.0, 2.0, 0.5).unwrap(), [2.0]);
+        assert_eq!(sweep(2.0, 2.0, -0.5).unwrap(), [2.0]);
+        assert_eq!(sweep(0.0, 1.0, 0.4).unwrap(), [0.0, 0.4, 0.8]);
+    }
+
+    #[test]
+    fn dc_sweep_refuses_what_ngspice_would_run_past_stop() {
+        // ngspice runs `.dc i1 0 1p 10f` to 1.22e-12 (123 points), because
+        // its end-of-sweep slack is an absolute 2.2e-13.
+        let e = sweep(0.0, 1e-12, 1e-14).unwrap_err();
+        assert!(e.contains("to 1.21999") && e.contains("larger incr"), "{e}");
+        // Where the slack is only rounding, the sweep is fine.
+        assert_eq!(sweep(0.0, 1e-6, 1e-8).unwrap().len(), 101);
+        let e = sweep(0.0, 1.0, 1e-7).unwrap_err();
+        assert!(e.contains("more than 1000000 points"), "{e}");
+        assert!(sweep(0.0, 1.0, f64::NAN).is_err());
     }
 
     #[test]
