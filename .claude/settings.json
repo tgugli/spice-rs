@@ -12,6 +12,8 @@
       "Edit(/scripts/check.sh)",
       "Edit(/.claude/hooks/**)",
       "Edit(/.claude/settings*.json)",
+      "Edit(/tests/acceptance/**)",
+      "Edit(/tests/golden/**)",
       "Bash(git push --force*)",
       "Bash(git push -f*)",
       "Bash(git push * --force*)",
