@@ -5,5 +5,5 @@ D1 in out dmod
 R1 out 0 1k
 C1 out 0 10u
 .model dmod D(IS=1e-14 N=1)
-.tran 2u 5m
+.tran 2u 5m 0 0.5u
 .end
