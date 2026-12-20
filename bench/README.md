@@ -1,20 +1,23 @@
 # Benchmarks: spice-rs vs ngspice
 
-`bench/bench.py` compares spice-rs with ngspice for runtime and peak memory
-on generated circuits that scale from tens to thousands of nodes.
+`spice-bench` (`crates/bench`) compares spice-rs with ngspice for runtime
+and peak memory on generated circuits that scale from tens to thousands of
+nodes.
 
 ```sh
-sudo apt install ngspice        # or your platform's package
-bench/bench.py                  # default sizes, a few minutes
-bench/bench.py --quick          # small sizes, under a minute
-bench/bench.py --large          # adds a larger size per family
-bench/bench.py --filter tran    # only cases whose name contains "tran"
+sudo apt install ngspice                              # or your platform's package
+cargo run --release -p spice-bench                    # default sizes, a few minutes
+cargo run --release -p spice-bench -- --quick         # small sizes, under a minute
+cargo run --release -p spice-bench -- --large         # adds a larger size per family
+cargo run --release -p spice-bench -- --filter tran   # only cases whose name contains "tran"
 ```
 
-It builds `spice-rs` and the `spice-measure` launcher (`crates/bench`) in
-release mode, then writes `bench/results/<date>.md` (the report) and
-`<date>.json` (every measurement). Python 3.8+ standard library only;
-Linux or macOS.
+It builds `spice-rs` in release mode (or takes `--spice-rs PATH`), then
+writes `bench/results/<date>.md` (the report) and `<date>.json` (every
+measurement). Other options: `--repeat`, `--budget`, `--timeout`,
+`--ngspice PATH`, `--out DIR`. Linux or macOS. Its unit tests (circuit
+generators, result parsers, the comparison, the measurement) run in
+`scripts/check.sh`; the benchmark itself doesn't, since it needs ngspice.
 
 ## What it measures
 
@@ -24,11 +27,12 @@ Linux or macOS.
   so both simulators pay their start-up, parsing and output costs, as a user
   would. The `startup` case (`tests/netlists/dc_divider.cir`) is that fixed
   cost on its own.
-- **Memory:** peak resident set size (`ru_maxrss` from `wait4(2)`), taken by
-  `spice-measure`, a small launcher. Linux carries a process's high-water
-  mark across `exec`, so a child started straight from Python would report
-  at least the interpreter's size; the report gives the launcher's floor
-  (a do-nothing `true`).
+- **Memory:** peak resident set size (`ru_maxrss` from `wait4(2)`). Linux
+  carries a process's high-water mark across `exec`, so a child reports at
+  least the size of the process that spawned it. The driver holds whole
+  results in memory, so it never spawns a measured program itself: it
+  re-executes its own binary in a small `measure` mode, which does. The
+  report gives the floor this leaves (a do-nothing `true`).
 - **Transient time points:** how many points each simulator accepted, since
   step control, not per-step cost alone, decides transient runtime.
 
@@ -61,7 +65,7 @@ reported as **FAILED**, never as a number (ngspice can exit 0 after an
 aborted analysis, so its output is checked too), and every case is first run
 once, untimed, through both simulators: the last point of every signal
 spice-rs prints must match ngspice at golden tolerances within 1e-3 relative
-plus 1e-6 of full scale. That catches an unsolved or wrong circuit; it is not
+plus 1e-6 of full scale plus 1e-15 absolute. That catches an unsolved or wrong circuit; it is not
 an accuracy test (that is `tests/acceptance`). A mismatch is flagged in the
 report.
 

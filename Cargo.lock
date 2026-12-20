@@ -715,6 +715,7 @@ name = "spice-bench"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "spice-netlist",
 ]
 
 [[package]]
