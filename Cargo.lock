@@ -377,6 +377,10 @@ dependencies = [
 [[package]]
 name = "spice-cli"
 version = "0.1.0"
+dependencies = [
+ "spice-analysis",
+ "spice-netlist",
+]
 
 [[package]]
 name = "spice-devices"

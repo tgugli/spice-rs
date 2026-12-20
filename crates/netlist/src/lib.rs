@@ -15,9 +15,8 @@
 //!
 //! Anything outside that subset is a [`ParseError`], never skipped: an
 //! ignored parameter or card would give a plausible circuit that isn't the
-//! one the netlist describes. For the same reason, a first line that would
-//! parse as an element or analysis card is an error, because SPICE treats it
-//! as the title and would silently drop it.
+//! one the netlist describes. The first line is always the title, whatever
+//! it says, as in SPICE.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -487,7 +486,10 @@ fn parse_statement(st: &Statement) -> Result<Parsed, ParseError> {
         _ => {
             return err(
                 st.line,
-                format!("unsupported element type {:?}", &name[..1]),
+                format!(
+                    "unsupported element type {:?}",
+                    name.chars().next().unwrap_or_default()
+                ),
             )
         }
     };
@@ -737,27 +739,6 @@ fn statements(src: &str) -> Result<(String, Vec<Statement>), ParseError> {
 pub fn parse(src: &str) -> Result<Netlist, ParseError> {
     let (title, stmts) = statements(src)?;
 
-    // SPICE always reads line 1 as the title. If it parses as an element or
-    // analysis card, the netlist probably lacks a title and that statement
-    // would be silently dropped.
-    let title_stmt = Statement {
-        line: 1,
-        text: title.clone(),
-    };
-    if !title.starts_with('*') {
-        if let Ok(Parsed::Element(_) | Parsed::Analysis(_) | Parsed::Model(..)) =
-            parse_statement(&title_stmt)
-        {
-            return err(
-                1,
-                format!(
-                    "the first line is the title, but {title:?} reads like a netlist \
-                     statement and would be ignored; add a title line above it"
-                ),
-            );
-        }
-    }
-
     let mut elements: Vec<Element> = Vec::new();
     let mut models = BTreeMap::new();
     let mut analyses = Vec::new();
@@ -957,20 +938,29 @@ mod tests {
     }
 
     #[test]
-    fn missing_title_is_an_error() {
-        assert!(parse("V1 in 0 DC 10\nR1 in 0 1k\n.op\n.end\n").is_err());
-        assert!(parse(".op\nV1 in 0 DC 10\nR1 in 0 1k\n.end\n").is_err());
-        // Ordinary titles that start with an element letter are fine.
+    fn the_first_line_is_always_the_title() {
+        // Titles that read like elements or cards are still just titles.
         for t in [
-            "Resistive voltage divider",
-            "random resistor network",
-            "Diode bridge rectifier with a DC input",
-            "Value suffixes, including M meaning milli",
-            "Inductor is a short and capacitor is open at DC",
-            "Current source and voltage source driving a resistor network",
+            "Voltage divider circuit",
+            "Diode forward bias test",
+            "R1 a 0 1k",
+            ".op",
+            "µA current source test",
+            "",
         ] {
-            parse(&format!("{t}\nR1 a 0 1k\n.op\n.end\n")).unwrap();
+            let n = parse(&format!("{t}\nR1 a 0 1k\n.op\n.end\n")).unwrap();
+            assert_eq!(n.title, t);
+            assert_eq!(n.elements.len(), 1, "{t:?}");
         }
+    }
+
+    #[test]
+    fn non_ascii_names_are_errors_not_panics() {
+        for body in ["Ω1 a 0 1k", "µ1 a 0 1k", "R1 a 0 1µ", "R1 a 0 1kΩ"] {
+            assert!(one(body).is_err(), "accepted: {body}");
+        }
+        // Non-ASCII node names are just names.
+        assert!(one("R1 µ 0 1k").is_ok());
     }
 
     #[test]

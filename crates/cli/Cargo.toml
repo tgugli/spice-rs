@@ -10,3 +10,5 @@ name = "spice-rs"
 path = "src/main.rs"
 
 [dependencies]
+spice-analysis = { version = "0.1.0", path = "../analysis" }
+spice-netlist = { version = "0.1.0", path = "../netlist" }
