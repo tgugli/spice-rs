@@ -299,9 +299,9 @@ fn every_tran_and_ac_netlist_has_a_cli_test() {
 }
 
 macro_rules! cli_golden {
-    ($($test:ident => $name:literal : $reason:literal,)*) => {$(
+    ($($test:ident => $name:literal $(: $reason:literal)?,)*) => {$(
         #[test]
-        #[ignore = $reason]
+        $(#[ignore = $reason])?
         fn $test() {
             check_cli_against_golden($name);
         }
