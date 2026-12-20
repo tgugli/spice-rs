@@ -1,0 +1,9 @@
+Reverse current sweep into a diode clamp
+* golden: v(a) v(b) i(v1)
+I1 0 a DC 0
+R1 a 0 10k
+D1 a b dm
+V1 b 0 DC 1
+.model dm D(IS=1e-14 N=1)
+.dc I1 2m -2m -0.1m
+.end

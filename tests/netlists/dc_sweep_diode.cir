@@ -1,0 +1,8 @@
+Diode I-V curve swept through reverse bias, the knee and forward bias
+* golden: v(a) i(v1)
+V1 in 0 DC 0
+R1 in a 100
+D1 a 0 dx
+.model dx D(IS=2.52n RS=0.568 N=1.752)
+.dc V1 -2 5 0.05
+.end

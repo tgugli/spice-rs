@@ -7,7 +7,7 @@
 //! test pass, so those tests check that it rejects bad data.
 
 use serde::Deserialize;
-use spice_analysis::{AcSweep, AnalysisResult, Complex64, OpPoint, Waveform};
+use spice_analysis::{AcSweep, AnalysisResult, Complex64, DcSweep, OpPoint, Waveform};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
@@ -60,6 +60,19 @@ pub fn only_op(results: &[AnalysisResult]) -> &OpPoint {
     ops[0]
 }
 
+/// The single DC sweep result in `results`.
+pub fn only_dc(results: &[AnalysisResult]) -> &DcSweep {
+    let s: Vec<_> = results
+        .iter()
+        .filter_map(|r| match r {
+            AnalysisResult::Dc(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(s.len(), 1, "expected exactly one .dc result");
+    s[0]
+}
+
 /// The single transient result in `results`.
 pub fn only_tran(results: &[AnalysisResult]) -> &Waveform {
     let w: Vec<_> = results
@@ -105,6 +118,7 @@ pub struct DcTol {
     pub rel: f64,
     pub abs_v: f64,
     pub abs_i: f64,
+    pub sweep_rel: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -167,6 +181,8 @@ pub struct Golden {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoldenKind {
     Op,
+    /// A `.dc` sweep: first column `v-sweep` or `i-sweep`.
+    DcSweep,
     Tran,
     Ac,
 }
@@ -210,6 +226,7 @@ impl Golden {
 
     pub fn kind(&self) -> GoldenKind {
         match self.columns[0].as_str() {
+            "v-sweep" | "i-sweep" => GoldenKind::DcSweep,
             "time" => GoldenKind::Tran,
             "frequency" => GoldenKind::Ac,
             _ => GoldenKind::Op,
@@ -349,6 +366,60 @@ pub fn compare_op(op: &OpPoint, golden: &Golden, tol: &DcTol) -> Result<(), Stri
     bad.finish("operating point")
 }
 
+/// Every point of a DC sweep against [`compare_op`]'s bounds, after
+/// checking that the sweep values are ngspice's: the same count, the same
+/// scale (`v-sweep` or `i-sweep`), and each value within `sweep_rel` of the
+/// sweep's largest magnitude.
+pub fn compare_dc_sweep(s: &DcSweep, golden: &Golden, tol: &DcTol) -> Result<(), String> {
+    let scale = &golden.columns[0];
+    if &s.scale_name() != scale {
+        return Err(format!(
+            "simulator swept {} ({}), ngspice's scale is {scale}",
+            s.source,
+            s.scale_name()
+        ));
+    }
+    let gv = golden.column(scale);
+    if s.values.len() != gv.len() {
+        return Err(format!(
+            "simulator used {} sweep values, ngspice used {}",
+            s.values.len(),
+            gv.len()
+        ));
+    }
+    let full_scale = gv.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    for (i, (&a, &e)) in s.values.iter().zip(&gv).enumerate() {
+        if !within(a, e, 0.0, tol.sweep_rel, full_scale) {
+            return Err(format!("sweep value {i} is {a:e}, ngspice used {e:e}"));
+        }
+    }
+    let mut bad = Mismatches::default();
+    for name in golden.signals() {
+        let ys = lookup(&s.voltages, &s.currents, &name)?;
+        if ys.len() != gv.len() {
+            return Err(format!(
+                "{name} has {} points, sweep has {}",
+                ys.len(),
+                gv.len()
+            ));
+        }
+        let abs = match parse_signal(&name)? {
+            Signal::V(_) => tol.abs_v,
+            Signal::I(_) => tol.abs_i,
+        };
+        for ((&v, &a), &e) in gv.iter().zip(ys).zip(&golden.column(&name)) {
+            if !within(a, e, abs, tol.rel, e) {
+                let excess = (a - e).abs() / (abs + tol.rel * e.abs());
+                bad.add(
+                    excess,
+                    format!("{name} at {scale}={v:e}: got {a:e}, expected {e:e}"),
+                );
+            }
+        }
+    }
+    bad.finish("DC sweep")
+}
+
 pub fn compare_tran(w: &Waveform, golden: &Golden, tol: &TranTol) -> Result<(), String> {
     let t = &w.time;
     if t.is_empty() {
@@ -452,6 +523,7 @@ pub fn check_against_golden(name: &str) {
     let results = simulate(&src);
     let outcome = match golden.kind() {
         GoldenKind::Op => compare_op(only_op(&results), &golden, &tol.dc),
+        GoldenKind::DcSweep => compare_dc_sweep(only_dc(&results), &golden, &tol.dc),
         GoldenKind::Tran => compare_tran(only_tran(&results), &golden, &tol.tran),
         GoldenKind::Ac => compare_ac(only_ac(&results), &golden, &tol.ac),
     };
@@ -559,14 +631,73 @@ mod tests {
         assert!(compare_tran(&w, &sine_golden(11, 0.0), &tran_tol()).is_err());
     }
 
-    #[test]
-    fn op_checks_sign_and_presence() {
-        let golden = Golden::parse("v(mid),i(v1)\n7.5,-2.5e-3\n").unwrap();
-        let tol = DcTol {
+    fn dc_tol() -> DcTol {
+        DcTol {
             rel: 1e-6,
             abs_v: 1e-9,
             abs_i: 1e-12,
+            sweep_rel: 1e-9,
+        }
+    }
+
+    #[test]
+    fn dc_sweep_checks_values_scale_and_signals() {
+        let golden =
+            Golden::parse("v-sweep,v(mid),i(v1)\n-1,-0.75,2.5e-4\n0,0,0\n1,0.75,-2.5e-4\n")
+                .unwrap();
+        assert_eq!(golden.kind(), GoldenKind::DcSweep);
+        assert_eq!(golden.signals(), ["v(mid)", "i(v1)"]);
+        let good = DcSweep {
+            source: "v1".into(),
+            values: vec![-1.0, 0.0, 1.0],
+            voltages: BTreeMap::from([("mid".to_owned(), vec![-0.75, 0.0, 0.75])]),
+            currents: BTreeMap::from([("v1".to_owned(), vec![2.5e-4, 0.0, -2.5e-4])]),
         };
+        compare_dc_sweep(&good, &golden, &dc_tol()).unwrap();
+        // Rounding in the last printed digit of a sweep value is fine.
+        let mut s = good.clone();
+        s.values[1] = 1e-17;
+        compare_dc_sweep(&s, &golden, &dc_tol()).unwrap();
+
+        let mut s = good.clone();
+        s.values[2] = 1.001;
+        assert!(
+            compare_dc_sweep(&s, &golden, &dc_tol()).is_err(),
+            "shifted value"
+        );
+        let mut s = good.clone();
+        s.values.pop();
+        s.voltages.get_mut("mid").unwrap().pop();
+        s.currents.get_mut("v1").unwrap().pop();
+        assert!(
+            compare_dc_sweep(&s, &golden, &dc_tol()).is_err(),
+            "short sweep"
+        );
+        let mut s = good.clone();
+        s.source = "i1".into();
+        assert!(
+            compare_dc_sweep(&s, &golden, &dc_tol()).is_err(),
+            "wrong scale"
+        );
+        let mut s = good.clone();
+        s.currents.get_mut("v1").unwrap()[0] = -2.5e-4;
+        let err = compare_dc_sweep(&s, &golden, &dc_tol()).unwrap_err();
+        assert!(err.contains("i(v1) at v-sweep=-1e0"), "{err}");
+        let mut s = good.clone();
+        s.voltages.get_mut("mid").unwrap()[1] = f64::NAN;
+        assert!(compare_dc_sweep(&s, &golden, &dc_tol()).is_err(), "NaN");
+        let mut s = good;
+        s.voltages.get_mut("mid").unwrap().pop();
+        assert!(
+            compare_dc_sweep(&s, &golden, &dc_tol()).is_err(),
+            "short signal"
+        );
+    }
+
+    #[test]
+    fn op_checks_sign_and_presence() {
+        let golden = Golden::parse("v(mid),i(v1)\n7.5,-2.5e-3\n").unwrap();
+        let tol = dc_tol();
         let mut op = OpPoint {
             voltages: BTreeMap::from([("mid".to_owned(), 7.5)]),
             currents: BTreeMap::from([("v1".to_owned(), -2.5e-3)]),
@@ -627,6 +758,7 @@ mod tests {
             ("dc.rel", t.dc.rel, 1e-5),
             ("dc.abs_v", t.dc.abs_v, 1e-8),
             ("dc.abs_i", t.dc.abs_i, 1e-11),
+            ("dc.sweep_rel", t.dc.sweep_rel, 1e-8),
             ("ac.rel", t.ac.rel, 1e-5),
             ("ac.abs", t.ac.abs, 1e-11),
             ("ac.freq_rel", t.ac.freq_rel, 1e-8),

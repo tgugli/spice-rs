@@ -2,12 +2,14 @@
 # Regenerate tests/golden/*.csv from tests/netlists/*.cir with ngspice.
 #
 # Each netlist names the vectors to record on a "* golden: ..." line and has
-# exactly one analysis card (.op, .tran or .ac). The netlist is run unchanged
+# exactly one analysis card (.op, .dc, .tran or .ac). The netlist is run unchanged
 # except for tighter solver tolerances, so the reference is more accurate than
 # the tolerances the simulator is held to.
 #
 # Output CSV columns:
 #   .op    one row, one column per vector
+#   .dc    v-sweep (or i-sweep for a current source), then one column per
+#          vector, one row per sweep value
 #   .tran  time, then one column per vector
 #   .ac    frequency, then <vec>.re and <vec>.im per vector
 #
@@ -30,9 +32,13 @@ for name in "${names[@]}"; do
   vecs=$(sed -n 's/^\* golden: *//p' "$src")
   [ -n "$vecs" ] || { echo "$name: no '* golden:' line" >&2; exit 1; }
   if grep -qi '^\.op' "$src"; then kind=op
+  elif grep -qi '^\.dc' "$src"; then
+    kind=dc
+    src_letter=$(sed -n 's/^\.[dD][cC][[:space:]]\{1,\}\([vViI]\).*/\1/p' "$src" | tr 'VI' 'vi')
+    [ -n "$src_letter" ] || { echo "$name: .dc must sweep a V or I source" >&2; exit 1; }
   elif grep -qi '^\.tran' "$src"; then kind=tran
   elif grep -qi '^\.ac' "$src"; then kind=ac
-  else echo "$name: no .op/.tran/.ac card" >&2; exit 1; fi
+  else echo "$name: no .op/.dc/.tran/.ac card" >&2; exit 1; fi
 
   deck="$work/$name.cir"
   {
@@ -55,11 +61,12 @@ for name in "${names[@]}"; do
     echo "$name: ngspice reported problems (above)" >&2; exit 1
   fi
 
-  awk -v kind="$kind" -v vecs="$vecs" '
+  awk -v kind="$kind" -v vecs="$vecs" -v sweep="${src_letter:-v}-sweep" '
     BEGIN { n = split(vecs, v, " ") }
     NR == 1 {
       if (kind == "op") { h = v[1]; for (i = 2; i <= n; i++) h = h "," v[i] }
       else if (kind == "tran") { h = "time"; for (i = 1; i <= n; i++) h = h "," v[i] }
+      else if (kind == "dc") { h = sweep; for (i = 1; i <= n; i++) h = h "," v[i] }
       else { h = "frequency"; for (i = 1; i <= n; i++) h = h "," v[i] ".re," v[i] ".im" }
       print h
       want = (kind == "ac") ? 1 + 2 * n : 1 + n

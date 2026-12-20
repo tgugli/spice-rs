@@ -1,6 +1,6 @@
 //! Generates the CLI's golden tests from the golden files in `tests/golden/`
 //! (owner-only, so they decide which tests exist): one `cli_<name>` test
-//! per transient or AC golden, and the lists the other tests walk. A golden
+//! per DC sweep, transient or AC golden, and the lists the other tests walk. A golden
 //! whose netlist is missing fails the build. Tests listed in
 //! `tests/acceptance/ignored.txt` are generated as ignored and left out of
 //! the lists, as in the acceptance suite.
@@ -37,6 +37,7 @@ fn main() {
         let kind = match text.split([',', '\n']).next().map(str::trim) {
             Some("time") => "tran",
             Some("frequency") => "ac",
+            Some("v-sweep" | "i-sweep") => "dc",
             _ => "op",
         };
         // ignored.txt is checked in full by the acceptance suite's build.
@@ -58,8 +59,8 @@ fn main() {
     let mut out = String::new();
     writeln!(
         out,
-        "const TRAN_AND_AC: &[&str] = &[{}];",
-        list(&["tran", "ac"])
+        "const DC_TRAN_AND_AC: &[&str] = &[{}];",
+        list(&["dc", "tran", "ac"])
     )
     .unwrap();
     writeln!(out, "const OP: &[&str] = &[{}];", list(&["op"])).unwrap();

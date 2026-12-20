@@ -3,3 +3,4 @@
 # #[ignore = "<reason>"] (and the CLI's cli_<name> too), and runs with
 # `cargo test -- --ignored <name>`. This file is owner-only, so only the
 # owner adds or removes entries.
+dc_sweep_diode: the diode model differs from ngspice-42 in reverse bias between -3 N vt and breakdown, and in the thermal voltage's constants (ngspice uses CODATA 2014)

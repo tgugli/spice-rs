@@ -9,10 +9,12 @@
 # over the run) for transient.
 
 [dc]
-# Operating points against ngspice golden data.
+# Operating points against ngspice golden data, and each point of a DC
+# sweep (.dc) the same way.
 rel = 1e-6
 abs_v = 1e-9   # volts
 abs_i = 1e-12  # amps
+sweep_rel = 1e-9  # sweep values must be ngspice's, relative to the largest
 
 [ac]
 rel = 1e-6
