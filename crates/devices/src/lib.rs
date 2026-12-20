@@ -7,6 +7,9 @@
 //! Branch currents follow the ngspice convention: positive current flows
 //! into the element's first (+) node, through the element, and out of its
 //! second node.
+//!
+//! The [`ac`] module stamps small-signal (complex) models into a real system
+//! of twice the size; see there.
 
 use spice_mna::System;
 
@@ -43,6 +46,221 @@ pub fn inductor_dc(sys: &mut System, a: Option<usize>, b: Option<usize>, branch:
 /// A capacitor at DC: an open circuit, so it stamps nothing. It exists so
 /// the DC treatment of every element is stated in one place.
 pub fn capacitor_dc(_sys: &mut System, _a: Option<usize>, _b: Option<usize>) {}
+
+/// A conductance of `siemens` between `a` and `b`.
+pub fn conductance(sys: &mut System, a: Option<usize>, b: Option<usize>, siemens: f64) {
+    sys.conductance(a, b, siemens);
+}
+
+/// A branch from `pos` to `neg` with current unknown `branch`, obeying
+/// `v(pos) - v(neg) - ohms * i = volts`: a voltage source in series with a
+/// resistance (a Thevenin source). With `ohms == 0` it is exactly
+/// [`voltage_source`].
+pub fn thevenin_branch(
+    sys: &mut System,
+    pos: Option<usize>,
+    neg: Option<usize>,
+    branch: usize,
+    ohms: f64,
+    volts: f64,
+) {
+    voltage_source(sys, pos, neg, branch, volts);
+    if ohms != 0.0 {
+        sys.add(Some(branch), Some(branch), -ohms);
+    }
+}
+
+// ------------------------------------------------------------------ diode
+
+/// Boltzmann constant, J/K (CODATA 2018, exact).
+pub const BOLTZMANN: f64 = 1.380_649e-23;
+/// Elementary charge, C (CODATA 2018, exact).
+pub const CHARGE: f64 = 1.602_176_634e-19;
+/// The simulation temperature, 27 °C, as ngspice uses by default.
+pub const T_NOMINAL: f64 = 300.15;
+/// The conductance ngspice puts across every junction by default, S. It is
+/// part of the diode model: it is in the reported currents.
+pub const GMIN: f64 = 1e-12;
+
+/// Thermal voltage kT/q at [`T_NOMINAL`], V.
+pub fn thermal_voltage() -> f64 {
+    BOLTZMANN * T_NOMINAL / CHARGE
+}
+
+/// The junction of a diode: `i = IS (exp(v / (N vt)) - 1) + GMIN v`, with
+/// `v` the voltage from anode to cathode across the junction. A series
+/// resistance `RS` is a separate resistor, stamped by the caller.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Diode {
+    /// Saturation current, A (positive).
+    pub is: f64,
+    /// Emission coefficient (positive).
+    pub n: f64,
+}
+
+impl Diode {
+    /// `N vt`, V.
+    pub fn vte(&self) -> f64 {
+        self.n * thermal_voltage()
+    }
+
+    /// The voltage above which the junction current's curvature makes an
+    /// undamped Newton step overshoot (SPICE's `vcrit`): `vte ln(vte / (sqrt
+    /// 2 IS))`. Also the starting junction voltage for a DC operating point,
+    /// as in SPICE.
+    pub fn vcrit(&self) -> f64 {
+        let vte = self.vte();
+        vte * (vte / (std::f64::consts::SQRT_2 * self.is)).ln()
+    }
+
+    /// Junction current and its derivative (the small-signal conductance),
+    /// both including [`GMIN`], at junction voltage `v`. Either is infinite
+    /// if `exp` overflows; callers keep `v` bounded with [`Diode::limit`].
+    pub fn eval(&self, v: f64) -> (f64, f64) {
+        let vte = self.vte();
+        let arg = v / vte;
+        let i = self.is * arg.exp_m1() + GMIN * v;
+        let g = self.is * arg.exp() / vte + GMIN;
+        (i, g)
+    }
+
+    /// SPICE's junction voltage limiting (`pnjlim`): a new junction voltage
+    /// `vnew` proposed by a Newton step is pulled back towards the previous
+    /// evaluation point `vold` when it is above `vcrit` and more than `2 N vt`
+    /// away, so the exponential is followed logarithmically instead of
+    /// overshooting. Returns the voltage to evaluate the junction at, and
+    /// whether it was limited (an iteration that limits has not converged).
+    pub fn limit(&self, vnew: f64, vold: f64) -> (f64, bool) {
+        let vte = self.vte();
+        let vcrit = self.vcrit();
+        if vnew > vcrit && (vnew - vold).abs() > 2.0 * vte {
+            let limited = if vold > 0.0 {
+                let arg = 1.0 + (vnew - vold) / vte;
+                if arg > 0.0 {
+                    vold + vte * arg.ln()
+                } else {
+                    vcrit
+                }
+            } else {
+                vte * (vnew / vte).ln()
+            };
+            (limited, true)
+        } else {
+            (vnew, false)
+        }
+    }
+
+    /// Stamp the junction from `anode` to `cathode`, linearized at junction
+    /// voltage `v`: a conductance `g` in parallel with a current source of
+    /// `i - g v`, so the stamped current is exact at `v` and tangent there.
+    pub fn stamp(&self, sys: &mut System, anode: Option<usize>, cathode: Option<usize>, v: f64) {
+        let (i, g) = self.eval(v);
+        sys.conductance(anode, cathode, g);
+        sys.current(anode, cathode, i - g * v);
+    }
+}
+
+// ----------------------------------------------------------------------- AC
+
+/// Small-signal (AC) stamps.
+///
+/// The complex system `(G + jB)(xr + j xi) = br + j bi` of `n` unknowns is
+/// stamped as the real system `[[G, -B], [B, G]] [xr; xi] = [br; bi]` of
+/// `2 n` unknowns: unknown `k` is the real part of complex unknown `k`, and
+/// unknown `k + n` its imaginary part. Each function takes that `n`.
+pub mod ac {
+    use spice_mna::System;
+
+    fn im(n: usize, x: Option<usize>) -> Option<usize> {
+        x.map(|i| i + n)
+    }
+
+    /// A real conductance `g` between `a` and `b`.
+    pub fn conductance(sys: &mut System, n: usize, a: Option<usize>, b: Option<usize>, g: f64) {
+        sys.conductance(a, b, g);
+        sys.conductance(im(n, a), im(n, b), g);
+    }
+
+    /// A susceptance `jB` between `a` and `b`: the current from `a` to `b` is
+    /// `jB (v(a) - v(b))`.
+    pub fn susceptance(sys: &mut System, n: usize, a: Option<usize>, b: Option<usize>, b_: f64) {
+        let (ai, bi) = (im(n, a), im(n, b));
+        // Real KCL rows: Re(jB v) = -B Im(v).
+        sys.add_group(a, &[(ai, -b_), (bi, b_)]);
+        sys.add_group(b, &[(bi, -b_), (ai, b_)]);
+        // Imaginary KCL rows: Im(jB v) = B Re(v).
+        sys.add_group(ai, &[(a, b_), (b, -b_)]);
+        sys.add_group(bi, &[(b, b_), (a, -b_)]);
+    }
+
+    /// A capacitor of `farads` at angular frequency `omega`: `jωC`.
+    pub fn capacitor(
+        sys: &mut System,
+        n: usize,
+        a: Option<usize>,
+        b: Option<usize>,
+        omega: f64,
+        farads: f64,
+    ) {
+        susceptance(sys, n, a, b, omega * farads);
+    }
+
+    /// An inductor of `henries` at angular frequency `omega`, with branch
+    /// current unknown `branch`: `v(a) - v(b) - jωL i = 0`.
+    pub fn inductor(
+        sys: &mut System,
+        n: usize,
+        a: Option<usize>,
+        b: Option<usize>,
+        branch: usize,
+        omega: f64,
+        henries: f64,
+    ) {
+        let wl = omega * henries;
+        sys.branch(a, b, branch);
+        sys.branch(im(n, a), im(n, b), branch + n);
+        // Re: vr(a) - vr(b) + ωL ii = 0;  Im: vi(a) - vi(b) - ωL ir = 0.
+        sys.add(Some(branch), Some(branch + n), wl);
+        sys.add(Some(branch + n), Some(branch), -wl);
+    }
+
+    /// An independent voltage source with phasor `re + j im`, branch current
+    /// unknown `branch`.
+    pub fn voltage_source(
+        sys: &mut System,
+        n: usize,
+        pos: Option<usize>,
+        neg: Option<usize>,
+        branch: usize,
+        (re, im_): (f64, f64),
+    ) {
+        sys.branch(pos, neg, branch);
+        sys.branch(im(n, pos), im(n, neg), branch + n);
+        if re != 0.0 {
+            sys.add_rhs(Some(branch), re);
+        }
+        if im_ != 0.0 {
+            sys.add_rhs(Some(branch + n), im_);
+        }
+    }
+
+    /// An independent current source with phasor `re + j im`, driving it
+    /// from `pos`, through the source, to `neg`.
+    pub fn current_source(
+        sys: &mut System,
+        n: usize,
+        pos: Option<usize>,
+        neg: Option<usize>,
+        (re, im_): (f64, f64),
+    ) {
+        if re != 0.0 {
+            sys.current(pos, neg, re);
+        }
+        if im_ != 0.0 {
+            sys.current(im(n, pos), im(n, neg), im_);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
