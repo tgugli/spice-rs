@@ -369,16 +369,25 @@ name = "spice-analysis"
 version = "0.1.0"
 dependencies = [
  "num-complex",
+ "spice-devices",
+ "spice-mna",
  "spice-netlist",
 ]
 
 [[package]]
 name = "spice-cli"
 version = "0.1.0"
+dependencies = [
+ "spice-analysis",
+ "spice-netlist",
+]
 
 [[package]]
 name = "spice-devices"
 version = "0.1.0"
+dependencies = [
+ "spice-mna",
+]
 
 [[package]]
 name = "spice-mna"

@@ -8,3 +8,5 @@ publish.workspace = true
 [dependencies]
 num-complex = "0.4.6"
 spice-netlist = { version = "0.1.0", path = "../netlist" }
+spice-mna = { version = "0.1.0", path = "../mna" }
+spice-devices = { version = "0.1.0", path = "../devices" }

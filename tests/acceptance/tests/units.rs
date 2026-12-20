@@ -5,7 +5,6 @@ use spice_acceptance::tolerances;
 use spice_netlist::parse_value;
 
 #[test]
-#[ignore = "stage 1: parser and linear DC not implemented yet"]
 fn suffixes_convert_to_si() {
     let rel = tolerances().parser.value_rel;
     let cases = [
@@ -46,7 +45,6 @@ fn suffixes_convert_to_si() {
 }
 
 #[test]
-#[ignore = "stage 1: parser and linear DC not implemented yet"]
 fn malformed_values_are_errors() {
     for text in ["", "k", "abc", "1.2.3", "--1", "e3"] {
         assert!(
