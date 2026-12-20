@@ -704,9 +704,12 @@ fn parse_card(card: &str, c: &mut Cursor) -> Result<Parsed, ParseError> {
 }
 
 /// Split source text into the title and logical statements, dropping
-/// comments and blank lines and joining `+` continuations.
+/// comments and blank lines and joining `+` continuations. Lines end at
+/// `\r\n`, `\n` or a lone `\r` (classic Mac), so no line ending can hide
+/// the circuit inside the title.
 fn statements(src: &str) -> Result<(String, Vec<Statement>), ParseError> {
-    let mut lines = src.lines().enumerate().map(|(i, l)| (i + 1, l));
+    let normalized = src.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = normalized.lines().enumerate().map(|(i, l)| (i + 1, l));
     let title = match lines.next() {
         Some((_, t)) => t.trim().to_owned(),
         None => return err(0, "empty netlist"),
@@ -969,6 +972,23 @@ mod tests {
         assert_eq!(n.elements.len(), 1);
         let n = parse("t\nR1 a 0 1k\n.op\n").unwrap();
         assert_eq!(n.analyses, vec![Analysis::Op]);
+    }
+
+    #[test]
+    fn every_line_ending_splits_lines() {
+        for eol in ["\n", "\r\n", "\r"] {
+            let src = ["title", "R1 a 0 1k", "V1 a 0 DC 1", ".op", ".end", ""].join(eol);
+            let n = parse(&src).unwrap();
+            assert_eq!(n.title, "title", "{eol:?}");
+            assert_eq!(n.elements.len(), 2, "{eol:?}");
+            assert_eq!(n.analyses, vec![Analysis::Op], "{eol:?}");
+        }
+        // Line numbers count lone CRs too.
+        let e = parse("t\rR1 a 0 1k\rR2 a 0 1q%\r").unwrap_err();
+        assert_eq!(e.line, 3, "{e}");
+        // Mixed endings.
+        let n = parse("t\r\nR1 a 0 1k\rR2 a 0 2k\n.op\r").unwrap();
+        assert_eq!(n.elements.len(), 2);
     }
 
     #[test]

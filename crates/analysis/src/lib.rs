@@ -246,15 +246,20 @@ fn operating_point(netlist: &Netlist) -> Result<OpPoint, SimError> {
                 u.describe(index)
             ),
         },
-        SolveError::IllConditioned { .. } | SolveError::Inaccurate { .. } => {
-            SimError::IllConditioned {
-                detail: format!(
-                    "in the DC operating point: {err}; the answer could have fewer than \
-                     six correct digits, so none is given. Check for extreme component \
-                     values or a nearly floating node"
-                ),
-            }
-        }
+        SolveError::IllConditioned { .. } => SimError::IllConditioned {
+            detail: format!(
+                "in the DC operating point: {err}, so the solver can't correct its own \
+                 rounding error and no answer is given. Check for extreme component \
+                 values or a nearly floating node"
+            ),
+        },
+        SolveError::Inaccurate { .. } => SimError::IllConditioned {
+            detail: format!(
+                "in the DC operating point: {err}. The answer is too sensitive to \
+                 rounding in the component values to be trusted, so none is given. \
+                 Check for components whose effects nearly cancel"
+            ),
+        },
         SolveError::NonFinite { row } => SimError::Unsupported(format!(
             "a component value is too extreme to represent (in the equation for {})",
             u.describe(row)
@@ -315,17 +320,38 @@ mod tests {
     }
 
     #[test]
-    fn ill_conditioned_circuit_is_an_error() {
-        // Two 1k resistors to ground joined by 1 nOhm: the diagonal is
-        // 1e9 + 1e-3 S, so the 1e-3 S that sets the voltages keeps only
-        // about four significant digits.
-        let e = op("t\nI1 0 a 1m\nR1 a 0 1k\nR2 b 0 1k\nR3 a b 1n\n.op\n.end\n").unwrap_err();
+    fn low_value_shunt_between_high_impedance_nodes_is_answered() {
+        // Normwise condition about 2e11, but the answer is insensitive to
+        // rounding: v(a) = v(b) = 1 uA * 50 MOhm = 50 V (ngspice agrees).
+        let r = op("t\nI1 0 a 1u\nR1 a b 1m\nR2 a 0 100meg\nR3 b 0 100meg\n.op\n.end\n").unwrap();
+        // Exact: v(a) = I (R2 (R1 + R3)) / (R1 + R2 + R3), v(b) = v(a) R3 / (R1 + R3).
+        let (i, r1, r2, r3) = (1e-6, 1e-3, 1e8, 1e8);
+        let va = i * r2 * (r1 + r3) / (r1 + r2 + r3);
+        let vb = va * r3 / (r1 + r3);
+        assert!((r.voltages["a"] - va).abs() <= 1e-14 * va, "{r:?}");
+        assert!((r.voltages["b"] - vb).abs() <= 1e-14 * vb, "{r:?}");
+        // Two 1k resistors to ground joined by 1 nOhm: a 1e12 conductance
+        // ratio, answered to full precision.
+        let r = op("t\nI1 0 a 1m\nR1 a 0 1k\nR2 b 0 1k\nR3 a b 1n\n.op\n.end\n").unwrap();
+        let (r1, r2, r3) = (1e3, 1e3, 1e-9);
+        let va = 1e-3 * r1 * (r2 + r3) / (r1 + r2 + r3);
+        assert!((r.voltages["a"] - va).abs() <= 1e-14 * va, "{r:?}");
+    }
+
+    #[test]
+    fn rounding_sensitive_circuit_is_an_error() {
+        // 1k in parallel with -1k(1 + 1e-12): the net conductance is 1e-15 S,
+        // set by the 13th digit of R2, so rounding either value moves v(a)
+        // by about 1e-4 relative. Refused rather than answered.
+        let e = op("t\nI1 0 a 1n\nR1 a 0 1k\nR2 a 0 -1.000000000001k\n.op\n.end\n").unwrap_err();
+        assert!(matches!(e, SimError::IllConditioned { .. }), "{e}");
+        // The same circuit with a 1e-6 margin is answered: rounding moves
+        // v(a) by about 1e-10 relative.
+        let r = op("t\nI1 0 a 1n\nR1 a 0 1k\nR2 a 0 -1.000001k\n.op\n.end\n").unwrap();
+        let g = 1.0 / 1e3 - 1.0 / 1.000001e3;
         assert!(
-            matches!(
-                e,
-                SimError::IllConditioned { .. } | SimError::SingularMatrix { .. }
-            ),
-            "{e}"
+            (r.voltages["a"] - 1e-9 / g).abs() <= 1e-8 * (1e-9 / g),
+            "{r:?}"
         );
     }
 
