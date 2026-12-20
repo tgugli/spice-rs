@@ -15,7 +15,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-OPTIONS='.options reltol=1e-6 vntol=1e-9 abstol=1e-15'
+OPTIONS='.options reltol=1e-6 vntol=1e-9 abstol=1e-15 trtol=1'
 command -v ngspice >/dev/null || { echo "ngspice not found" >&2; exit 1; }
 
 work=$(mktemp -d)
