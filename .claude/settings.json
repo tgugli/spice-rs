@@ -7,10 +7,23 @@
       "Bash(git clean *)",
       "Bash(git restore *)",
       "Bash(gh pr merge *)",
-      "Bash(gh api *merge*)",
+      "Bash(gh api *pulls/*/merge*)",
+      "Bash(gh api *merges*)",
       "Edit(/scripts/check.sh)",
       "Edit(/.claude/hooks/**)",
-      "Edit(/.claude/settings*.json)"
+      "Edit(/.claude/settings*.json)",
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
+      "Bash(git push * --force*)",
+      "Bash(git push * -f*)",
+      "Bash(cargo publish*)",
+      "Bash(gh release *)",
+      "Bash(gh repo delete*)",
+      "Bash(gh pr edit *--add-label*)",
+      "Bash(gh issue edit *--add-label*)",
+      "Bash(gh api *labels*)",
+      "Read(**/.env)",
+      "Read(**/.env.*)"
     ]
   },
   "hooks": {
