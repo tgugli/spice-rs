@@ -309,15 +309,15 @@ macro_rules! cli_golden {
 }
 
 cli_golden! {
-    cli_tran_rc_step => "tran_rc_step": "stage 3",
-    cli_tran_rl_step => "tran_rl_step": "stage 3",
-    cli_tran_rlc_under => "tran_rlc_under": "stage 3",
-    cli_tran_rlc_over => "tran_rlc_over": "stage 3",
-    cli_tran_rc_sine => "tran_rc_sine": "stage 3",
-    cli_tran_halfwave => "tran_halfwave": "stage 3",
-    cli_tran_pulse_train => "tran_pulse_train": "stage 3",
-    cli_ac_rc_lowpass => "ac_rc_lowpass": "stage 4",
-    cli_ac_rlc_series => "ac_rlc_series": "stage 4",
-    cli_ac_rlc_parallel => "ac_rlc_parallel": "stage 4",
-    cli_ac_diode_bias => "ac_diode_bias": "stage 4",
+    cli_tran_rc_step => "tran_rc_step",
+    cli_tran_rl_step => "tran_rl_step",
+    cli_tran_rlc_under => "tran_rlc_under",
+    cli_tran_rlc_over => "tran_rlc_over",
+    cli_tran_rc_sine => "tran_rc_sine",
+    cli_tran_halfwave => "tran_halfwave",
+    cli_tran_pulse_train => "tran_pulse_train",
+    cli_ac_rc_lowpass => "ac_rc_lowpass",
+    cli_ac_rlc_series => "ac_rlc_series",
+    cli_ac_rlc_parallel => "ac_rlc_parallel",
+    cli_ac_diode_bias => "ac_diode_bias",
 }
