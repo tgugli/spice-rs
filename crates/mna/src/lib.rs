@@ -29,13 +29,15 @@
 //! The dense [`Lu`] is kept as a reference: the tests run the same checks
 //! on top of it and compare the two factorizations.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::sync::OnceLock;
 
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::perm::PermRef;
+use faer::reborrow::ReborrowMut;
 use faer::sparse::linalg::lu::simplicial::{self, SimplicialLu};
-use faer::sparse::linalg::{colamd, LuError};
+use faer::sparse::linalg::{colamd, triangular_solve, LuError};
 use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
 use faer::{Conj, MatMut, Par};
 
@@ -166,25 +168,40 @@ impl Csc {
 pub struct System {
     n: usize,
     rhs: Vec<f64>,
-    /// Per row, the terms as stamped, grouped by the stamp they came from:
-    /// one group is one device's contribution to that equation, such as
-    /// `g * (x[a] - x[b])` for a conductance.
-    groups: Vec<Vec<Vec<(usize, f64)>>>,
-    /// Per row, every right-hand-side term as stamped.
-    rhs_terms: Vec<Vec<f64>>,
+    /// Every matrix term as stamped, in stamping order, grouped by the
+    /// stamp it came from: one group is one device's contribution to one
+    /// equation, such as `g * (x[a] - x[b])` for a conductance. Kept in
+    /// flat arrays, as stamping happens on every Newton iteration and a
+    /// small allocation per stamp would cost more than the stamp.
+    terms: Vec<Term>,
+    /// Per group, in stamping order, its row and the end of its terms in
+    /// `terms` (it starts where the previous group ends).
+    groups: Vec<(usize, usize)>,
+    /// Every right-hand-side term as stamped, `(row, value)`, in order.
+    rhs_terms: Vec<(usize, f64)>,
     /// The dense assembled matrix, built on the first call to
     /// [`System::matrix`] and reset by every stamp.
     dense: OnceLock<Matrix>,
 }
 
+/// One stamped matrix term: `val * x[col]` in equation `row`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Term {
+    row: usize,
+    col: usize,
+    val: f64,
+}
+
+/// A system's stamped terms row by row: per row, its groups' terms in
+/// stamping order, and its right-hand-side terms in stamping order.
+type Rows = (Vec<Vec<Vec<(usize, f64)>>>, Vec<Vec<f64>>);
+
 impl PartialEq for System {
     fn eq(&self, other: &System) -> bool {
-        // The stamped terms determine everything else, including the
-        // assembled matrix; whether it has been built doesn't matter.
-        self.n == other.n
-            && self.rhs == other.rhs
-            && self.groups == other.groups
-            && self.rhs_terms == other.rhs_terms
+        // The stamped terms of each equation determine everything else,
+        // including the assembled matrix; whether it has been built, or how
+        // stamps to different equations interleave, doesn't matter.
+        self.n == other.n && self.rhs == other.rhs && self.rows() == other.rows()
     }
 }
 
@@ -193,8 +210,9 @@ impl System {
         System {
             n,
             rhs: vec![0.0; n],
-            groups: vec![Vec::new(); n],
-            rhs_terms: vec![Vec::new(); n],
+            terms: Vec::new(),
+            groups: Vec::new(),
+            rhs_terms: Vec::new(),
             dense: OnceLock::new(),
         }
     }
@@ -221,20 +239,22 @@ impl System {
         self.add_group(r, &[(c, v)]);
     }
 
-    /// Add one device's terms to row `r` as a group (see `groups`); terms
+    /// Add one device's terms to row `r` as a group (see `terms`); terms
     /// in a ground column, or a ground row, are dropped.
     pub fn add_group(&mut self, r: Option<usize>, terms: &[(Option<usize>, f64)]) {
-        let Some(r) = r else { return };
-        let group: Vec<(usize, f64)> = terms
-            .iter()
-            .filter_map(|&(c, v)| c.map(|c| (c, v)))
-            .collect();
-        if let Some(&(c, _)) = group.iter().find(|&&(c, _)| c >= self.n) {
+        let Some(row) = r else { return };
+        if let Some(c) = terms.iter().filter_map(|&(c, _)| c).find(|&c| c >= self.n) {
             panic!("index out of bounds: column {c} in a system of {}", self.n);
         }
-        if !group.is_empty() {
+        let start = self.terms.len();
+        self.terms.extend(
+            terms
+                .iter()
+                .filter_map(|&(c, val)| c.map(|col| Term { row, col, val })),
+        );
+        if self.terms.len() > start {
             self.dense.take();
-            self.groups[r].push(group);
+            self.groups.push((row, self.terms.len()));
         }
     }
 
@@ -242,7 +262,7 @@ impl System {
     pub fn add_rhs(&mut self, r: Option<usize>, v: f64) {
         if let Some(r) = r {
             self.rhs[r] += v;
-            self.rhs_terms[r].push(v);
+            self.rhs_terms.push((r, v));
         }
     }
 
@@ -269,19 +289,37 @@ impl System {
         self.add_group(Some(k), &[(pos, 1.0), (neg, -1.0)]);
     }
 
+    /// The groups in stamping order, as (row, terms).
+    fn group_terms(&self) -> impl Iterator<Item = (usize, &[Term])> + '_ {
+        let starts = std::iter::once(0).chain(self.groups.iter().map(|&(_, end)| end));
+        self.groups
+            .iter()
+            .zip(starts)
+            .map(|(&(row, end), start)| (row, &self.terms[start..end]))
+    }
+
+    /// The stamped terms row by row (see [`Rows`]).
+    fn rows(&self) -> Rows {
+        let mut groups = vec![Vec::new(); self.n];
+        for (r, terms) in self.group_terms() {
+            groups[r].push(terms.iter().map(|t| (t.col, t.val)).collect::<Vec<_>>());
+        }
+        let mut rhs = vec![Vec::new(); self.n];
+        for &(r, v) in &self.rhs_terms {
+            rhs[r].push(v);
+        }
+        (groups, rhs)
+    }
+
     /// The assembled matrix in sparse form. Each entry is the sum of its
     /// stamped terms, added in stamping order starting from 0.0, exactly as
     /// accumulating them into a dense matrix one stamp at a time would.
     fn assemble(&self) -> Csc {
         let n = self.n;
-        // (column, row, value), in stamping order within each row; a stable
-        // sort by (column, row) keeps that order among an entry's terms.
-        let mut terms: Vec<(usize, usize, f64)> = Vec::new();
-        for (r, groups) in self.groups.iter().enumerate() {
-            for &(c, v) in groups.iter().flatten() {
-                terms.push((c, r, v));
-            }
-        }
+        // (column, row, value), in stamping order; a stable sort by
+        // (column, row) keeps that order among an entry's terms.
+        let mut terms: Vec<(usize, usize, f64)> =
+            self.terms.iter().map(|t| (t.col, t.row, t.val)).collect();
         terms.sort_by_key(|&(c, r, _)| (c, r));
         let mut col_ptr = vec![0; n + 1];
         let mut row_idx = Vec::new();
@@ -309,23 +347,21 @@ impl System {
     }
 
     /// `b - A x` from the stamped terms, accumulated in double-double
-    /// (error-free products and sums) and rounded once at the end.
+    /// (error-free products and sums) and rounded once at the end. Each
+    /// row adds its right-hand-side terms, then its matrix terms, each in
+    /// stamping order.
     fn residual(&self, x: &[f64]) -> Vec<f64> {
-        (0..self.n())
-            .map(|r| {
-                let mut acc = TwoSum::default();
-                for &v in &self.rhs_terms[r] {
-                    acc.add(v, 0.0);
-                }
-                for &(c, v) in self.groups[r].iter().flatten() {
-                    // p + pe == -v * x[c] exactly.
-                    let p = -v * x[c];
-                    let pe = (-v).mul_add(x[c], -p);
-                    acc.add(p, pe);
-                }
-                acc.value()
-            })
-            .collect()
+        let mut acc: Vec<TwoSum> = (0..self.n).map(|_| TwoSum::default()).collect();
+        for &(r, v) in &self.rhs_terms {
+            acc[r].add(v, 0.0);
+        }
+        for t in &self.terms {
+            // p + pe == -v * x[c] exactly.
+            let p = -t.val * x[t.col];
+            let pe = (-t.val).mul_add(x[t.col], -p);
+            acc[t.row].add(p, pe);
+        }
+        acc.iter().map(TwoSum::value).collect()
     }
 
     /// Per row, how much the equation's residual moves when every stamped
@@ -333,16 +369,95 @@ impl System {
     /// `|group(x)|`, plus the right-hand-side terms. A group moves as one,
     /// as rounding a device's value moves all of its stamps together.
     fn value_sensitivity(&self, x: &[f64]) -> Vec<f64> {
-        (0..self.n())
-            .map(|r| {
-                let groups: f64 = self.groups[r]
-                    .iter()
-                    .map(|g| g.iter().map(|&(c, v)| v * x[c]).sum::<f64>().abs())
-                    .sum();
-                groups + self.rhs_terms[r].iter().map(|v| v.abs()).sum::<f64>()
-            })
-            .collect()
+        // Each row's group magnitudes, then its right-hand-side magnitudes,
+        // each added in stamping order.
+        let mut groups = vec![0.0; self.n];
+        for (r, terms) in self.group_terms() {
+            groups[r] += terms.iter().map(|t| t.val * x[t.col]).sum::<f64>().abs();
+        }
+        let mut rhs = vec![0.0; self.n];
+        for &(r, v) in &self.rhs_terms {
+            rhs[r] += v.abs();
+        }
+        groups.iter().zip(&rhs).map(|(g, b)| g + b).collect()
     }
+}
+
+/// The structure of a [`System`]: where each stamped term lands in the
+/// assembled matrix, and the column ordering for that matrix. Newton
+/// iterations and time steps restamp the same devices in the same order,
+/// so consecutive systems almost always share a pattern; reusing it skips
+/// the sort in [`System::assemble`] and the COLAMD ordering, and gives
+/// exactly the same matrix and ordering (see [`Pattern::assemble`]).
+#[derive(Debug, Clone, PartialEq)]
+struct Pattern {
+    n: usize,
+    /// The `(row, column)` of every stamped term, in stamping order: what a
+    /// system has to match, along with `n`, to use the pattern.
+    positions: Vec<(usize, usize)>,
+    /// For every term, the index of its entry in the assembled `val`.
+    slots: Vec<usize>,
+    col_ptr: Vec<usize>,
+    row_idx: Vec<usize>,
+    order: Ordering,
+}
+
+impl Pattern {
+    fn of(sys: &System) -> Pattern {
+        let a = sys.assemble();
+        let positions: Vec<(usize, usize)> = sys.terms.iter().map(|t| (t.row, t.col)).collect();
+        let slots = positions
+            .iter()
+            .map(|&(r, c)| {
+                let start = a.col_ptr[c];
+                let k = a.row_idx[start..a.col_ptr[c + 1]]
+                    .binary_search(&r)
+                    .expect("every stamped term has an entry");
+                start + k
+            })
+            .collect();
+        Pattern {
+            n: sys.n,
+            positions,
+            slots,
+            order: Ordering::of(&a),
+            col_ptr: a.col_ptr,
+            row_idx: a.row_idx,
+        }
+    }
+
+    /// Whether `sys` has exactly this structure: the same size, and terms
+    /// stamped at the same positions in the same order.
+    fn matches(&self, sys: &System) -> bool {
+        sys.n == self.n
+            && sys.terms.len() == self.positions.len()
+            && sys
+                .terms
+                .iter()
+                .zip(&self.positions)
+                .all(|(t, &(r, c))| t.row == r && t.col == c)
+    }
+
+    /// The assembled matrix of `sys`, which must [`Pattern::matches`] it.
+    /// It is bit-for-bit what [`System::assemble`] gives: every entry
+    /// starts at 0.0 and gets its terms added in stamping order.
+    fn assemble(&self, sys: &System) -> Csc {
+        let mut val = vec![0.0; self.row_idx.len()];
+        for (&slot, t) in self.slots.iter().zip(&sys.terms) {
+            val[slot] += t.val;
+        }
+        Csc {
+            n: self.n,
+            col_ptr: self.col_ptr.clone(),
+            row_idx: self.row_idx.clone(),
+            val,
+        }
+    }
+}
+
+thread_local! {
+    /// The pattern of the last system [`solve`] factored on this thread.
+    static LAST_PATTERN: RefCell<Option<Pattern>> = const { RefCell::new(None) };
 }
 
 /// A double-double accumulator.
@@ -514,40 +629,58 @@ impl Factorization for Lu {
     }
 }
 
-/// A sparse LU factorization `P A Q = L U`: `Q` is a COLAMD fill-reducing
-/// column ordering and `P` comes from partial pivoting, as in the dense
-/// [`Lu`]. Step `j` eliminates unknown `col_perm[j]`.
-struct SparseLu {
-    lu: SimplicialLu<usize, f64>,
-    row_perm: Vec<usize>,
-    row_perm_inv: Vec<usize>,
-    col_perm: Vec<usize>,
-    col_perm_inv: Vec<usize>,
+/// A COLAMD fill-reducing column ordering. It depends only on where a
+/// matrix has entries, not on their values, so a system with the same
+/// structure as an earlier one reuses its ordering (see [`Pattern`]).
+#[derive(Debug, Clone, PartialEq)]
+struct Ordering {
+    perm: Vec<usize>,
+    perm_inv: Vec<usize>,
 }
 
-impl SparseLu {
-    /// Factor with partial pivoting. A pivot at or below
-    /// `SINGULAR_PIVOT * (largest entry of that column of A)` is singular,
-    /// exactly as in [`Lu::factor`]; the error names the unknown whose
-    /// column it is.
-    fn factor(a: &Csc) -> Result<SparseLu, SolveError> {
+impl Ordering {
+    fn of(a: &Csc) -> Ordering {
         let n = a.n;
-        let af = a.as_faer();
-        let mut col_perm = vec![0usize; n];
-        let mut col_perm_inv = vec![0usize; n];
+        let mut perm = vec![0usize; n];
+        let mut perm_inv = vec![0usize; n];
         let nnz = a.row_idx.len();
-        let mut mem = MemBuffer::new(colamd::order_scratch::<usize>(n, n, nnz).or(
-            simplicial::factorize_simplicial_numeric_lu_scratch::<usize, f64>(n, n),
-        ));
+        let mut mem = MemBuffer::new(colamd::order_scratch::<usize>(n, n, nnz));
         colamd::order(
-            &mut col_perm,
-            &mut col_perm_inv,
-            af.symbolic(),
+            &mut perm,
+            &mut perm_inv,
+            a.as_faer().symbolic(),
             colamd::Control::default(),
             MemStack::new(&mut mem),
         )
         .unwrap_or_else(|e| panic!("sparse LU ordering failed: {e:?}"));
+        Ordering { perm, perm_inv }
+    }
+}
 
+/// A sparse LU factorization `P A Q = L U`: `Q` is a COLAMD fill-reducing
+/// column ordering and `P` comes from partial pivoting, as in the dense
+/// [`Lu`]. Step `j` eliminates unknown `col_perm[j]`.
+struct SparseLu<'o> {
+    lu: SimplicialLu<usize, f64>,
+    row_perm: Vec<usize>,
+    row_perm_inv: Vec<usize>,
+    order: &'o Ordering,
+}
+
+impl<'o> SparseLu<'o> {
+    /// Factor with partial pivoting, eliminating columns in `order`, which
+    /// must be [`Ordering::of`] a matrix with the structure of `a`. A pivot
+    /// at or below `SINGULAR_PIVOT * (largest entry of that column of A)`
+    /// is singular, exactly as in [`Lu::factor`]; the error names the
+    /// unknown whose column it is.
+    fn factor(a: &Csc, order: &'o Ordering) -> Result<SparseLu<'o>, SolveError> {
+        let n = a.n;
+        let af = a.as_faer();
+        let col_perm = &order.perm;
+        let mut mem = MemBuffer::new(simplicial::factorize_simplicial_numeric_lu_scratch::<
+            usize,
+            f64,
+        >(n, n));
         let mut lu = SimplicialLu::new();
         let mut row_perm = vec![0usize; n];
         let mut row_perm_inv = vec![0usize; n];
@@ -556,7 +689,7 @@ impl SparseLu {
             &mut row_perm_inv,
             &mut lu,
             af,
-            PermRef::new_checked(&col_perm, &col_perm_inv, n),
+            PermRef::new_checked(col_perm, &order.perm_inv, n),
             MemStack::new(&mut mem),
         ) {
             Ok(()) => {}
@@ -592,59 +725,54 @@ impl SparseLu {
             lu,
             row_perm,
             row_perm_inv,
-            col_perm,
-            col_perm_inv,
+            order,
         })
-    }
-
-    fn perms(&self) -> (PermRef<'_, usize>, PermRef<'_, usize>) {
-        let n = self.row_perm.len();
-        (
-            PermRef::new_checked(&self.row_perm, &self.row_perm_inv, n),
-            PermRef::new_checked(&self.col_perm, &self.col_perm_inv, n),
-        )
     }
 }
 
-impl Factorization for SparseLu {
+impl Factorization for SparseLu<'_> {
+    // These are faer's `SimplicialLu::solve_in_place_with_conj` and
+    // `solve_transpose_in_place_with_conj`, step for step: the same
+    // triangular solves, on the same factors, in the same order, so the
+    // same floating-point operations. Only the row permutations, which copy
+    // values exactly, are done here, without the scratch matrix and generic
+    // dispatch faer's take (a large share of a solve on small circuits).
     fn solve(&self, b: &[f64]) -> Vec<f64> {
         let n = b.len();
-        let mut x = b.to_vec();
-        let mut mem = MemBuffer::new(simplicial::solve_in_place_scratch::<usize, f64>(
-            n,
-            1,
-            Par::Seq,
-        ));
-        let (row_perm, col_perm) = self.perms();
-        self.lu.solve_in_place_with_conj(
-            row_perm,
-            col_perm,
+        let mut x: Vec<f64> = self.row_perm.iter().map(|&p| b[p]).collect();
+        let mut xm = MatMut::from_column_major_slice_mut(&mut x, n, 1);
+        triangular_solve::solve_unit_lower_triangular_in_place(
+            self.lu.l_factor_unsorted(),
             Conj::No,
-            MatMut::from_column_major_slice_mut(&mut x, n, 1),
+            xm.rb_mut(),
             Par::Seq,
-            MemStack::new(&mut mem),
         );
-        x
+        triangular_solve::solve_upper_triangular_in_place(
+            self.lu.u_factor_unsorted(),
+            Conj::No,
+            xm,
+            Par::Seq,
+        );
+        self.order.perm_inv.iter().map(|&p| x[p]).collect()
     }
 
     fn solve_transpose(&self, b: &[f64]) -> Vec<f64> {
         let n = b.len();
-        let mut x = b.to_vec();
-        let mut mem = MemBuffer::new(simplicial::solve_transpose_in_place_scratch::<usize, f64>(
-            n,
-            1,
-            Par::Seq,
-        ));
-        let (row_perm, col_perm) = self.perms();
-        self.lu.solve_transpose_in_place_with_conj(
-            row_perm,
-            col_perm,
+        let mut x: Vec<f64> = self.order.perm.iter().map(|&p| b[p]).collect();
+        let mut xm = MatMut::from_column_major_slice_mut(&mut x, n, 1);
+        triangular_solve::solve_upper_triangular_transpose_in_place(
+            self.lu.u_factor_unsorted(),
             Conj::No,
-            MatMut::from_column_major_slice_mut(&mut x, n, 1),
+            xm.rb_mut(),
             Par::Seq,
-            MemStack::new(&mut mem),
         );
-        x
+        triangular_solve::solve_unit_lower_triangular_transpose_in_place(
+            self.lu.l_factor_unsorted(),
+            Conj::No,
+            xm,
+            Par::Seq,
+        );
+        self.row_perm_inv.iter().map(|&p| x[p]).collect()
     }
 }
 
@@ -722,15 +850,35 @@ fn pow2_recip(m: f64) -> f64 {
 
 /// Solve `A x = b`, or say why the answer can't be trusted. See the module
 /// documentation for the checks.
+///
+/// The matrix structure and column ordering of the last system solved on
+/// this thread are kept, and reused when the next system was stamped with
+/// exactly the same structure (checked term by term), as Newton iterations
+/// and transient time steps are. The result is the same, bit for bit, as
+/// assembling and ordering from scratch: only work that depends on the
+/// structure alone is skipped. Every check above still runs on every call.
 pub fn solve(sys: &System) -> Result<Solution, SolveError> {
-    solve_with(sys, SparseLu::factor).map(|(solution, _)| solution)
+    if sys.n == 0 {
+        return Err(SolveError::Empty);
+    }
+    let pattern = LAST_PATTERN
+        .with(|last| last.borrow_mut().take())
+        .filter(|p| p.matches(sys))
+        .unwrap_or_else(|| Pattern::of(sys));
+    let result = solve_with(sys, pattern.assemble(sys), |a: &Csc| {
+        SparseLu::factor(a, &pattern.order)
+    });
+    LAST_PATTERN.with(|last| *last.borrow_mut() = Some(pattern));
+    result.map(|(solution, _)| solution)
 }
 
 /// The checks of [`solve`] around a given factorization of the
-/// equilibrated matrix. Also returns the column scales, which turn the
-/// answer into the equilibrated units the error bound is relative to.
+/// equilibrated matrix. `a` is the assembled matrix of `sys`. Also returns
+/// the column scales, which turn the answer into the equilibrated units the
+/// error bound is relative to.
 fn solve_with<F: Factorization>(
     sys: &System,
+    a: Csc,
     factor: impl FnOnce(&Csc) -> Result<F, SolveError>,
 ) -> Result<(Solution, Vec<f64>), SolveError> {
     let n = sys.n;
@@ -738,7 +886,6 @@ fn solve_with<F: Factorization>(
     if n == 0 {
         return Err(SolveError::Empty);
     }
-    let a = sys.assemble();
 
     // The first row with a non-finite entry, in the matrix or the
     // right-hand side.
@@ -1113,11 +1260,17 @@ mod sparse_tests {
     /// [`solve`] with the dense LU in place of the sparse one; every other
     /// step is shared.
     fn solve_with_dense_lu(sys: &System) -> Result<(Solution, Vec<f64>), SolveError> {
-        solve_with(sys, |a: &Csc| Lu::factor(&a.to_dense()))
+        solve_with(sys, sys.assemble(), |a: &Csc| Lu::factor(&a.to_dense()))
     }
 
+    /// The sparse path of [`solve`], from scratch: no pattern is reused.
     fn solve_with_sparse_lu(sys: &System) -> Result<(Solution, Vec<f64>), SolveError> {
-        solve_with(sys, SparseLu::factor)
+        if sys.n == 0 {
+            return Err(SolveError::Empty);
+        }
+        let a = sys.assemble();
+        let order = Ordering::of(&a);
+        solve_with(sys, a, |a: &Csc| SparseLu::factor(a, &order))
     }
 
     /// One stamp, on unknowns below `n` (`None` is ground).
@@ -1278,12 +1431,10 @@ mod sparse_tests {
             let mut reference = Matrix::zeros(n);
             let mut probe = System::new(n);
             for st in &stamps {
-                let before = probe.groups.clone();
+                let before = probe.terms.len();
                 apply(&mut probe, st);
-                for (r, groups) in probe.groups.iter().enumerate() {
-                    for &(c, v) in groups[before[r].len()..].iter().flatten() {
-                        reference.add(r, c, v);
-                    }
+                for t in &probe.terms[before..] {
+                    reference.add(t.row, t.col, t.val);
                 }
             }
             prop_assert_eq!(sys.matrix(), &reference);
@@ -1430,6 +1581,162 @@ mod sparse_tests {
             Err(SolveError::Singular { index }) => assert!(index < 2, "{index}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// `stamps` with every value multiplied by `k`: the same structure.
+    fn rescaled(stamps: &[Stamp], k: f64) -> Vec<Stamp> {
+        stamps
+            .iter()
+            .map(|s| match *s {
+                Stamp::Conductance(a, b, g) => Stamp::Conductance(a, b, g * k),
+                Stamp::Entry(r, c, v) => Stamp::Entry(r, c, v * k),
+                Stamp::Branch(p, m, i, v) => Stamp::Branch(p, m, i, v * k),
+                Stamp::Current(f, t, i) => Stamp::Current(f, t, i * k),
+            })
+            .collect()
+    }
+
+    fn bits(a: &Csc) -> (Vec<usize>, Vec<usize>, Vec<u64>) {
+        let val = a.val.iter().map(|v| v.to_bits()).collect();
+        (a.col_ptr.clone(), a.row_idx.clone(), val)
+    }
+
+    /// A result as text: `{:?}` prints every `f64` so that it reads back
+    /// exactly (signed zeros included), so equal text is equal bits.
+    fn exact(r: &Result<Solution, SolveError>) -> String {
+        format!("{r:?}")
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1000))]
+
+        /// A pattern taken from one system assembles another with the same
+        /// structure into exactly the matrix assembling from scratch gives.
+        #[test]
+        fn pattern_assembly_is_exact(
+            (n, stamps) in system(),
+            k in magnitude(-6.0, 6.0, true),
+        ) {
+            let first = build(n, &stamps);
+            let second = build(n, &rescaled(&stamps, k));
+            let pattern = Pattern::of(&first);
+            prop_assert!(pattern.matches(&first));
+            prop_assert!(pattern.matches(&second));
+            prop_assert_eq!(bits(&pattern.assemble(&first)), bits(&first.assemble()));
+            prop_assert_eq!(bits(&pattern.assemble(&second)), bits(&second.assemble()));
+            prop_assert_eq!(&pattern.order, &Ordering::of(&second.assemble()));
+        }
+
+        /// `solve`, reusing the last pattern whenever the structure allows,
+        /// gives bit for bit the answer (or error) of solving from scratch,
+        /// through changes of values and of structure.
+        #[test]
+        fn solve_reusing_patterns_is_exact(
+            (n, stamps) in system(),
+            k in magnitude(-6.0, 6.0, true),
+            extra in (0usize..14, 0usize..14, magnitude(-3.0, 3.0, true)),
+        ) {
+            let (r, c, v) = extra;
+            let mut more = stamps.clone();
+            more.push(Stamp::Entry(r % n, c % n, v));
+            let systems = [
+                build(n, &stamps),
+                build(n, &rescaled(&stamps, k)),
+                build(n, &more),
+                build(n, &stamps),
+                build(n, &rescaled(&stamps, k)),
+            ];
+            for sys in &systems {
+                let reused = solve(sys);
+                let fresh = solve_with_sparse_lu(sys).map(|(s, _)| s);
+                prop_assert_eq!(exact(&reused), exact(&fresh));
+            }
+        }
+
+        /// The sparse solves give bit for bit what faer's own solves give.
+        #[test]
+        fn sparse_solves_match_faer((n, stamps) in grounded_network()) {
+            let a = build(n, &stamps).assemble();
+            let order = Ordering::of(&a);
+            let lu = SparseLu::factor(&a, &order).unwrap();
+            let b: Vec<f64> = (0..n).map(|i| 1.0 + i as f64 / 7.0).collect();
+            let row_perm = PermRef::new_checked(&lu.row_perm, &lu.row_perm_inv, n);
+            let col_perm = PermRef::new_checked(&order.perm, &order.perm_inv, n);
+            let mut mem = MemBuffer::new(
+                simplicial::solve_in_place_scratch::<usize, f64>(n, 1, Par::Seq).or(
+                    simplicial::solve_transpose_in_place_scratch::<usize, f64>(n, 1, Par::Seq),
+                ),
+            );
+            let mut want = b.clone();
+            lu.lu.solve_in_place_with_conj(
+                row_perm,
+                col_perm,
+                Conj::No,
+                MatMut::from_column_major_slice_mut(&mut want, n, 1),
+                Par::Seq,
+                MemStack::new(&mut mem),
+            );
+            let mut want_t = b.clone();
+            lu.lu.solve_transpose_in_place_with_conj(
+                row_perm,
+                col_perm,
+                Conj::No,
+                MatMut::from_column_major_slice_mut(&mut want_t, n, 1),
+                Par::Seq,
+                MemStack::new(&mut mem),
+            );
+            let to_bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            prop_assert_eq!(to_bits(&lu.solve(&b)), to_bits(&want));
+            prop_assert_eq!(to_bits(&lu.solve_transpose(&b)), to_bits(&want_t));
+        }
+    }
+
+    #[test]
+    fn a_pattern_only_matches_the_same_structure() {
+        let mut s = System::new(2);
+        s.conductance(Some(0), Some(1), 1.0);
+        s.conductance(Some(1), None, 2.0);
+        let pattern = Pattern::of(&s);
+        // The same stamps with other values match.
+        let mut t = System::new(2);
+        t.conductance(Some(0), Some(1), 5.0);
+        t.conductance(Some(1), None, 7.0);
+        assert!(pattern.matches(&t));
+        // So does adding to the right-hand side, which isn't structure.
+        t.current(None, Some(0), 1.0);
+        assert!(pattern.matches(&t));
+        // One more term, the same terms in another order, or another size
+        // don't.
+        t.add(Some(0), Some(0), 1.0);
+        assert!(!pattern.matches(&t));
+        let mut u = System::new(2);
+        u.conductance(Some(1), None, 2.0);
+        u.conductance(Some(0), Some(1), 1.0);
+        assert!(!pattern.matches(&u));
+        let mut w = System::new(3);
+        w.conductance(Some(0), Some(1), 1.0);
+        w.conductance(Some(1), None, 2.0);
+        assert!(!pattern.matches(&w));
+    }
+
+    #[test]
+    fn equality_is_per_equation() {
+        // The same stamps, interleaved differently across equations, make
+        // the same system; a different order within an equation doesn't.
+        let mut a = System::new(2);
+        a.add(Some(0), Some(0), 1.0);
+        a.add(Some(1), Some(1), 2.0);
+        a.add(Some(0), Some(1), 3.0);
+        let mut b = System::new(2);
+        b.add(Some(1), Some(1), 2.0);
+        b.add(Some(0), Some(0), 1.0);
+        b.add(Some(0), Some(1), 3.0);
+        assert_eq!(a, b);
+        let mut c = System::new(2);
+        c.add(Some(0), Some(1), 3.0);
+        c.add(Some(0), Some(0), 1.0);
+        c.add(Some(1), Some(1), 2.0);
+        assert_ne!(a, c);
     }
 
     #[test]
