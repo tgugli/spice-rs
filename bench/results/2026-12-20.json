@@ -1,0 +1,833 @@
+{
+ "env": {
+  "date": "2026-12-20 21:52 UTC",
+  "commit": "96dc3ae",
+  "dirty": true,
+  "spice_rs": "/home/user/spice-rs/target/release/spice-rs",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "ngspice": "ngspice-42 : Circuit level simulation program",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "cores": 4,
+  "os": "Linux 6.18.44-fc-v3140",
+  "python": "3.13.18",
+  "floor_rss": 2445312
+ },
+ "results": [
+  {
+   "name": "startup",
+   "nodes": null,
+   "elements": null,
+   "configs": {
+    "spice-rs": {
+     "runs": 5,
+     "wall_median": 0.001302685,
+     "wall_min": 0.001224484,
+     "wall_max": 0.001320699,
+     "cpu_median": 0.001212,
+     "rss_max": 3342336,
+     "ngspice_rows": null
+    },
+    "ng-sparse": {
+     "runs": 5,
+     "wall_median": 0.00490066,
+     "wall_min": 0.004736608,
+     "wall_max": 0.005034732,
+     "cpu_median": 0.004646,
+     "rss_max": 12972032,
+     "ngspice_rows": 1
+    },
+    "ng-klu": {
+     "runs": 5,
+     "wall_median": 0.004451645,
+     "wall_min": 0.004412215,
+     "wall_max": 0.004601666,
+     "cpu_median": 0.004225,
+     "rss_max": 12926976,
+     "ngspice_rows": 1
+    },
+    "ng-klu-tight": {
+     "runs": 5,
+     "wall_median": 0.00484344,
+     "wall_min": 0.004504277,
+     "wall_max": 0.006164923,
+     "cpu_median": 0.004503,
+     "rss_max": 12902400,
+     "ngspice_rows": 1
+    }
+   },
+   "check": {
+    "ok": true,
+    "worst": 0.0,
+    "worst_signal": null,
+    "spice_rs_points": 1,
+    "reference_points": 1,
+    "detail": ""
+   }
+  },
+  {
+   "name": "op_resistor_grid_10",
+   "nodes": 101,
+   "elements": 183,
+   "configs": {
+    "spice-rs": {
+     "runs": 5,
+     "wall_median": 0.001927039,
+     "wall_min": 0.001751062,
+     "wall_max": 0.002610041,
+     "cpu_median": 0.00181,
+     "rss_max": 3588096,
+     "ngspice_rows": null
+    },
+    "ng-sparse": {
+     "runs": 5,
+     "wall_median": 0.005692531,
+     "wall_min": 0.005341765,
+     "wall_max": 0.006163653,
+     "cpu_median": 0.005462,
+     "rss_max": 13221888,
+     "ngspice_rows": 1
+    },
+    "ng-klu": {
+     "runs": 5,
+     "wall_median": 0.005968673,
+     "wall_min": 0.00577205,
+     "wall_max": 0.007887949,
+     "cpu_median": 0.0056819999999999996,
+     "rss_max": 13086720,
+     "ngspice_rows": 1
+    },
+    "ng-klu-tight": {
+     "runs": 5,
+     "wall_median": 0.006009776,
+     "wall_min": 0.005637579,
+     "wall_max": 0.006387449,
+     "cpu_median": 0.0059359999999999994,
+     "rss_max": 13172736,
+     "ngspice_rows": 1
+    }
+   },
+   "check": {
+    "ok": true,
+    "worst": 2.4493851958748995e-12,
+    "worst_signal": "i(v1)",
+    "spice_rs_points": 1,
+    "reference_points": 1,
+    "detail": ""
+   }
+  },
+  {
+   "name": "op_resistor_grid_30",
+   "nodes": 901,
+   "elements": 1743,
+   "configs": {
+    "spice-rs": {
+     "runs": 5,
+     "wall_median": 0.007904592,
+     "wall_min": 0.007870494,
+     "wall_max": 0.00881213,
+     "cpu_median": 0.007826,
+     "rss_max": 5660672,
+     "ngspice_rows": null
+    },
+    "ng-sparse": {
+     "runs": 5,
+     "wall_median": 0.027605762,
+     "wall_min": 0.027446945,
+     "wall_max": 0.029946302,
+     "cpu_median": 0.027373,
+     "rss_max": 15581184,
+     "ngspice_rows": 1
+    },
+    "ng-klu": {
+     "runs": 5,
+     "wall_median": 0.01455258,
+     "wall_min": 0.014408146,
+     "wall_max": 0.015660313,
+     "cpu_median": 0.014409,
+     "rss_max": 15388672,
+     "ngspice_rows": 1
+    },
+    "ng-klu-tight": {
+     "runs": 5,
+     "wall_median": 0.015414321,
+     "wall_min": 0.014925933,
+     "wall_max": 0.015798542,
+     "cpu_median": 0.015347999999999999,
+     "rss_max": 15380480,
+     "ngspice_rows": 1
+    }
+   },
+   "check": {
+    "ok": true,
+    "worst": 5.995815221571614e-11,
+    "worst_signal": "i(v1)",
+    "spice_rs_points": 1,
+    "reference_points": 1,
+    "detail": ""
+   }
+  },
+  {
+   "name": "op_resistor_grid_100",
+   "nodes": 10001,
+   "elements": 19803,
+   "configs": {
+    "spice-rs": {
+     "runs": 5,
+     "wall_median": 0.137477224,
+     "wall_min": 0.1288878,
+     "wall_max": 0.143443001,
+     "cpu_median": 0.134004,
+     "rss_max": 37548032,
+     "ngspice_rows": null
+    },
+    "ng-sparse": {
+     "runs": 5,
+     "wall_median": 3.149555229,
+     "wall_min": 3.082272426,
+     "wall_max": 3.184792967,
+     "cpu_median": 3.140637,
+     "rss_max": 50790400,
+     "ngspice_rows": 1
+    },
+    "ng-klu": {
+     "runs": 5,
+     "wall_median": 0.14805815,
+     "wall_min": 0.145294947,
+     "wall_max": 0.15080663,
+     "cpu_median": 0.146386,
+     "rss_max": 43507712,
+     "ngspice_rows": 1
+    },
+    "ng-klu-tight": {
+     "runs": 5,
+     "wall_median": 0.156790577,
+     "wall_min": 0.15239295,
+     "wall_max": 0.158553113,
+     "cpu_median": 0.154006,
+     "rss_max": 43593728,
+     "ngspice_rows": 1
+    }
+   },
+   "check": {
+    "ok": true,
+    "worst": 1.394805895133864e-09,
+    "worst_signal": "i(v1)",
+    "spice_rs_points": 1,
+    "reference_points": 1,
+    "detail": ""
+   }
+  },
+  {
+   "name": "op_diode_chain_10",
+   "nodes": 21,
+   "elements": 21,
+   "configs": {
+    "spice-rs": {
+     "runs": 5,
+     "wall_median": 0.001562843,
+     "wall_min": 0.001544331,
+     "wall_max": 0.001692045,
+     "cpu_median": 0.001503,
+     "rss_max": 3321856,
+     "ngspice_rows": null
+    },
+    "ng-sparse": {
+     "runs": 5,
+     "wall_median": 0.004753194,
+     "wall_min": 0.00439414,
+     "wall_max": 0.004965616,
+     "cpu_median": 0.004495,
+     "rss_max": 13156352,
+     "ngspice_rows": 1
+    },
+    "ng-klu": {
+     "runs": 5,
+     "wall_median": 0.004913867,
+     "wall_min": 0.004510929,
+     "wall_max": 0.005146992,
+     "cpu_median": 0.004672,
+     "rss_max": 13062144,
+     "ngspice_rows": 1
+    },
+    "ng-klu-tight": {
+     "runs": 5,
+     "wall_median": 0.005026007,
+     "wall_min": 0.004638557,
+     "wall_max": 0.005884302,
+     "cpu_median": 0.00469,
+     "rss_max": 12890112,
+     "ngspice_rows": 1
+    }
+   },
+   "check": {
+    "ok": true,
+    "worst": 0.0003523808144874698,
+    "worst_signal": "v(n10)",
+    "spice_rs_points": 1,
+    "reference_points": 1,
+    "detail": ""
+   }
+  },
+  {
+   "name": "op_diode_chain_100",
+   "nodes": 201,
+   "elements": 201,
+   "configs": {
+    "spice-rs": {
+     "runs": 5,
+     "wall_median": 0.005045422,
+     "wall_min": 0.004787318,
+     "wall_max": 0.005165669,
+     "cpu_median": 0.004972,
+     "rss_max": 3760128,
+     "ngspice_rows": null
+    },
+    "ng-sparse": {
+     "runs": 5,
+     "wall_median": 0.00551875,
+     "wall_min": 0.005505923,
+     "wall_max": 0.005719689,
+     "cpu_median": 0.005391,
+     "rss_max": 13414400,
+     "ngspice_rows": 1
+    },
+    "ng-klu": {
+     "runs": 5,
+     "wall_median": 0.006283909,
+     "wall_min": 0.006053839,
+     "wall_max": 0.006848337,
+     "cpu_median": 0.006124,
+     "rss_max": 13418496,
+     "ngspice_rows": 1
+    },
+    "ng-klu-tight": {
+     "runs": 5,
+     "wall_median": 0.006484223,
+     "wall_min": 0.005755224,
+     "wall_max": 0.0087982,
+     "cpu_median": 0.0061719999999999995,
+     "rss_max": 13328384,
+     "ngspice_rows": 1
+    }
+   },
+   "check": {
+    "ok": true,
+    "worst": 0.0003569634340981183,
+    "worst_signal": "v(n100)",
+    "spice_rs_points": 1,
+    "reference_points": 1,
+    "detail": ""
+   }
+  },
+  {
+   "name": "op_diode_chain_1000",
+   "nodes": 2001,
+   "elements": 2001,
+   "configs": {
+    "spice-rs": {
+     "runs": 5,
+     "wall_median": 0.051840728,
+     "wall_min": 0.049697713,
+     "wall_max": 0.054095107,
+     "cpu_median": 0.051755999999999996,
+     "rss_max": 5943296,
+     "ngspice_rows": null
+    },
+    "ng-sparse": {
+     "runs": 5,
+     "wall_median": 0.014763258,
+     "wall_min": 0.014379314,
+     "wall_max": 0.017327613,
+     "cpu_median": 0.014463,
+     "rss_max": 16343040,
+     "ngspice_rows": 1
+    },
+    "ng-klu": {
+     "runs": 5,
+     "wall_median": 0.018368939,
+     "wall_min": 0.017152473,
+     "wall_max": 0.019465385,
+     "cpu_median": 0.018154999999999998,
+     "rss_max": 16879616,
+     "ngspice_rows": 1
+    },
+    "ng-klu-tight": {
+     "runs": 5,
+     "wall_median": 0.017554125,
+     "wall_min": 0.017349543,
+     "wall_max": 0.019244726,
+     "cpu_median": 0.017474999999999997,
+     "rss_max": 16863232,
+     "ngspice_rows": 1
+    }
+   },
+   "check": {
+    "ok": true,
+    "worst": 0.0003618784837075681,
+    "worst_signal": "v(n822)",
+    "spice_rs_points": 1,
+    "reference_points": 1,
+    "detail": ""
+   }
+  },
+  {
+   "name": "tran_rc_ladder_10",
+   "nodes": 11,
+   "elements": 21,
+   "configs": {
+    "spice-rs": {
+     "runs": 5,
+     "wall_median": 0.064819559,
+     "wall_min": 0.063453151,
+     "wall_max": 0.066667522,
+     "cpu_median": 0.06472,
+     "rss_max": 5197824,
+     "ngspice_rows": null
+    },
+    "ng-sparse": {
+     "runs": 5,
+     "wall_median": 0.008608075,
+     "wall_min": 0.008463772,
+     "wall_max": 0.00873036,
+     "cpu_median": 0.008378,
+     "rss_max": 13049856,
+     "ngspice_rows": 1108
+    },
+    "ng-klu": {
+     "runs": 5,
+     "wall_median": 0.008796056,
+     "wall_min": 0.008508817,
+     "wall_max": 0.009404593,
+     "cpu_median": 0.008502,
+     "rss_max": 12922880,
+     "ngspice_rows": 1108
+    },
+    "ng-klu-tight": {
+     "runs": 5,
+     "wall_median": 0.01300095,
+     "wall_min": 0.012872004,
+     "wall_max": 0.013736873,
+     "cpu_median": 0.012648,
+     "rss_max": 12890112,
+     "ngspice_rows": 2662
+    }
+   },
+   "check": {
+    "ok": true,
+    "worst": 2.531616743136144e-06,
+    "worst_signal": "v(n8)",
+    "spice_rs_points": 2434,
+    "reference_points": 2662,
+    "detail": ""
+   }
+  },
+  {
+   "name": "tran_rc_ladder_100",
+   "nodes": 101,
+   "elements": 201,
+   "configs": {
+    "spice-rs": {
+     "runs": 5,
+     "wall_median": 0.558483723,
+     "wall_min": 0.530553509,
+     "wall_max": 0.562482875,
+     "cpu_median": 0.557852,
+     "rss_max": 21577728,
+     "ngspice_rows": null
+    },
+    "ng-sparse": {
+     "runs": 5,
+     "wall_median": 0.021305462,
+     "wall_min": 0.019216354,
+     "wall_max": 0.022626799,
+     "cpu_median": 0.020783,
+     "rss_max": 13275136,
+     "ngspice_rows": 1078
+    },
+    "ng-klu": {
+     "runs": 5,
+     "wall_median": 0.026523084,
+     "wall_min": 0.02331374,
+     "wall_max": 0.028745407,
+     "cpu_median": 0.024553,
+     "rss_max": 13193216,
+     "ngspice_rows": 1078
+    },
+    "ng-klu-tight": {
+     "runs": 5,
+     "wall_median": 0.052009202,
+     "wall_min": 0.0504153,
+     "wall_max": 0.053901864,
+     "cpu_median": 0.051670999999999995,
+     "rss_max": 13225984,
+     "ngspice_rows": 2868
+    }
+   },
+   "check": {
+    "ok": true,
+    "worst": 0.007592106025782054,
+    "worst_signal": "v(n100)",
+    "spice_rs_points": 3220,
+    "reference_points": 2868,
+    "detail": ""
+   }
+  },
+  {
+   "name": "tran_rc_ladder_1000",
+   "nodes": 1001,
+   "elements": 2001,
+   "configs": {
+    "spice-rs": {
+     "runs": 3,
+     "wall_median": 6.854782624,
+     "wall_min": 6.836500836,
+     "wall_max": 7.004992034,
+     "cpu_median": 6.837973,
+     "rss_max": 215654400,
+     "ngspice_rows": null
+    },
+    "ng-sparse": {
+     "runs": 5,
+     "wall_median": 0.133986355,
+     "wall_min": 0.132876586,
+     "wall_max": 0.157142153,
+     "cpu_median": 0.132042,
+     "rss_max": 15323136,
+     "ngspice_rows": 1074
+    },
+    "ng-klu": {
+     "runs": 5,
+     "wall_median": 0.163024735,
+     "wall_min": 0.15614537,
+     "wall_max": 0.173862814,
+     "cpu_median": 0.16144099999999997,
+     "rss_max": 15433728,
+     "ngspice_rows": 1074
+    },
+    "ng-klu-tight": {
+     "runs": 5,
+     "wall_median": 0.47605859,
+     "wall_min": 0.458626543,
+     "wall_max": 0.483046052,
+     "cpu_median": 0.47013099999999997,
+     "rss_max": 15314944,
+     "ngspice_rows": 3098
+    }
+   },
+   "check": {
+    "ok": true,
+    "worst": 0.0002140404378220063,
+    "worst_signal": "v(n897)",
+    "spice_rs_points": 3973,
+    "reference_points": 3098,
+    "detail": ""
+   }
+  },
+  {
+   "name": "tran_rectifiers_1",
+   "nodes": 4,
+   "elements": 5,
+   "configs": {
+    "spice-rs": {
+     "runs": 5,
+     "wall_median": 0.063811569,
+     "wall_min": 0.061127594,
+     "wall_max": 0.065917242,
+     "cpu_median": 0.06355,
+     "rss_max": 3768320,
+     "ngspice_rows": null
+    },
+    "ng-sparse": {
+     "runs": 5,
+     "wall_median": 0.006723684,
+     "wall_min": 0.00603754,
+     "wall_max": 0.00688023,
+     "cpu_median": 0.006436,
+     "rss_max": 13004800,
+     "ngspice_rows": 512
+    },
+    "ng-klu": {
+     "runs": 5,
+     "wall_median": 0.006443543,
+     "wall_min": 0.005881486,
+     "wall_max": 0.006560467,
+     "cpu_median": 0.006241999999999999,
+     "rss_max": 13000704,
+     "ngspice_rows": 512
+    },
+    "ng-klu-tight": {
+     "runs": 5,
+     "wall_median": 0.007929992,
+     "wall_min": 0.007369495,
+     "wall_max": 0.008034894,
+     "cpu_median": 0.007711,
+     "rss_max": 13012992,
+     "ngspice_rows": 1106
+    }
+   },
+   "check": {
+    "ok": true,
+    "worst": 0.028063069343050848,
+    "worst_signal": "v(o1)",
+    "spice_rs_points": 1969,
+    "reference_points": 1106,
+    "detail": ""
+   }
+  },
+  {
+   "name": "tran_rectifiers_10",
+   "nodes": 31,
+   "elements": 41,
+   "configs": {
+    "spice-rs": {
+     "runs": 5,
+     "wall_median": 0.324078262,
+     "wall_min": 0.298807028,
+     "wall_max": 0.337940428,
+     "cpu_median": 0.32212199999999996,
+     "rss_max": 6266880,
+     "ngspice_rows": null
+    },
+    "ng-sparse": {
+     "runs": 5,
+     "wall_median": 0.008337779,
+     "wall_min": 0.007837135,
+     "wall_max": 0.009142573,
+     "cpu_median": 0.008150000000000001,
+     "rss_max": 13115392,
+     "ngspice_rows": 512
+    },
+    "ng-klu": {
+     "runs": 5,
+     "wall_median": 0.008766854,
+     "wall_min": 0.007892604,
+     "wall_max": 0.009135427,
+     "cpu_median": 0.008426,
+     "rss_max": 13213696,
+     "ngspice_rows": 512
+    },
+    "ng-klu-tight": {
+     "runs": 5,
+     "wall_median": 0.015689935,
+     "wall_min": 0.015323372,
+     "wall_max": 0.016671526,
+     "cpu_median": 0.015359,
+     "rss_max": 13205504,
+     "ngspice_rows": 1269
+    }
+   },
+   "check": {
+    "ok": true,
+    "worst": 0.02252262229880199,
+    "worst_signal": "v(o1)",
+    "spice_rs_points": 2074,
+    "reference_points": 1269,
+    "detail": ""
+   }
+  },
+  {
+   "name": "tran_rectifiers_100",
+   "nodes": 301,
+   "elements": 401,
+   "configs": {
+    "spice-rs": {
+     "runs": 2,
+     "wall_median": 10.886580110499999,
+     "wall_min": 10.806928212999999,
+     "wall_max": 10.966232008,
+     "cpu_median": 10.858008,
+     "rss_max": 30007296,
+     "ngspice_rows": null
+    },
+    "ng-sparse": {
+     "runs": 5,
+     "wall_median": 0.027411395,
+     "wall_min": 0.026221225,
+     "wall_max": 0.029676068,
+     "cpu_median": 0.027261,
+     "rss_max": 13754368,
+     "ngspice_rows": 512
+    },
+    "ng-klu": {
+     "runs": 5,
+     "wall_median": 0.032922925,
+     "wall_min": 0.032206493,
+     "wall_max": 0.039040757,
+     "cpu_median": 0.032396999999999995,
+     "rss_max": 13586432,
+     "ngspice_rows": 512
+    },
+    "ng-klu-tight": {
+     "runs": 5,
+     "wall_median": 0.092481238,
+     "wall_min": 0.0880914,
+     "wall_max": 0.098208656,
+     "cpu_median": 0.088241,
+     "rss_max": 13742080,
+     "ngspice_rows": 1380
+    }
+   },
+   "check": {
+    "ok": true,
+    "worst": 0.02209472061521353,
+    "worst_signal": "v(o22)",
+    "spice_rs_points": 2238,
+    "reference_points": 1380,
+    "detail": ""
+   }
+  },
+  {
+   "name": "ac_lc_ladder_10",
+   "nodes": 12,
+   "elements": 33,
+   "configs": {
+    "spice-rs": {
+     "runs": 5,
+     "wall_median": 0.01156571,
+     "wall_min": 0.010772156,
+     "wall_max": 0.012514773,
+     "cpu_median": 0.011151999999999999,
+     "rss_max": 3850240,
+     "ngspice_rows": null
+    },
+    "ng-sparse": {
+     "runs": 5,
+     "wall_median": 0.005652227,
+     "wall_min": 0.005337012,
+     "wall_max": 0.005944892,
+     "cpu_median": 0.005405,
+     "rss_max": 13111296,
+     "ngspice_rows": 121
+    },
+    "ng-klu": {
+     "runs": 5,
+     "wall_median": 0.005613347,
+     "wall_min": 0.005335704,
+     "wall_max": 0.005909096,
+     "cpu_median": 0.0053349999999999995,
+     "rss_max": 13123584,
+     "ngspice_rows": 121
+    },
+    "ng-klu-tight": {
+     "runs": 5,
+     "wall_median": 0.005729934,
+     "wall_min": 0.005493681,
+     "wall_max": 0.006181502,
+     "cpu_median": 0.005444,
+     "rss_max": 13127680,
+     "ngspice_rows": 121
+    }
+   },
+   "check": {
+    "ok": true,
+    "worst": 1.0645121965558678e-11,
+    "worst_signal": "i(v1)",
+    "spice_rs_points": 121,
+    "reference_points": 121,
+    "detail": ""
+   }
+  },
+  {
+   "name": "ac_lc_ladder_100",
+   "nodes": 102,
+   "elements": 303,
+   "configs": {
+    "spice-rs": {
+     "runs": 5,
+     "wall_median": 0.078359864,
+     "wall_min": 0.076231581,
+     "wall_max": 0.083096128,
+     "cpu_median": 0.077378,
+     "rss_max": 6348800,
+     "ngspice_rows": null
+    },
+    "ng-sparse": {
+     "runs": 5,
+     "wall_median": 0.008560035,
+     "wall_min": 0.007987726,
+     "wall_max": 0.008904348,
+     "cpu_median": 0.008095999999999999,
+     "rss_max": 13393920,
+     "ngspice_rows": 121
+    },
+    "ng-klu": {
+     "runs": 5,
+     "wall_median": 0.009003878,
+     "wall_min": 0.008956615,
+     "wall_max": 0.009122734,
+     "cpu_median": 0.008731,
+     "rss_max": 13504512,
+     "ngspice_rows": 121
+    },
+    "ng-klu-tight": {
+     "runs": 5,
+     "wall_median": 0.008989704,
+     "wall_min": 0.008652168,
+     "wall_max": 0.0104281,
+     "cpu_median": 0.008643,
+     "rss_max": 13512704,
+     "ngspice_rows": 121
+    }
+   },
+   "check": {
+    "ok": true,
+    "worst": 1.0645121965558678e-11,
+    "worst_signal": "i(v1)",
+    "spice_rs_points": 121,
+    "reference_points": 121,
+    "detail": ""
+   }
+  },
+  {
+   "name": "ac_lc_ladder_1000",
+   "nodes": 1002,
+   "elements": 3003,
+   "configs": {
+    "spice-rs": {
+     "runs": 5,
+     "wall_median": 0.798365652,
+     "wall_min": 0.769488508,
+     "wall_max": 0.808724946,
+     "cpu_median": 0.793897,
+     "rss_max": 34316288,
+     "ngspice_rows": null
+    },
+    "ng-sparse": {
+     "runs": 5,
+     "wall_median": 0.035088109,
+     "wall_min": 0.034189392,
+     "wall_max": 0.04258564,
+     "cpu_median": 0.033595,
+     "rss_max": 16596992,
+     "ngspice_rows": 121
+    },
+    "ng-klu": {
+     "runs": 5,
+     "wall_median": 0.047073302,
+     "wall_min": 0.043973223,
+     "wall_max": 0.051250819,
+     "cpu_median": 0.04358599999999999,
+     "rss_max": 17190912,
+     "ngspice_rows": 121
+    },
+    "ng-klu-tight": {
+     "runs": 5,
+     "wall_median": 0.04658086,
+     "wall_min": 0.04500149,
+     "wall_max": 0.047312407,
+     "cpu_median": 0.044959,
+     "rss_max": 17223680,
+     "ngspice_rows": 121
+    }
+   },
+   "check": {
+    "ok": true,
+    "worst": 1.0645121965558678e-11,
+    "worst_signal": "i(v1)",
+    "spice_rs_points": 121,
+    "reference_points": 121,
+    "detail": ""
+   }
+  }
+ ]
+}

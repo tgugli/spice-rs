@@ -711,6 +711,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "spice-bench"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "spice-cli"
 version = "0.1.0"
 dependencies = [
