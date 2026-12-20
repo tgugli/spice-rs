@@ -24,15 +24,24 @@
 //!   linear solve for linear circuits and Newton-Raphson otherwise (see the
 //!   `newton` module for damping, limiting and the convergence test). A
 //!   diode's series resistance adds an internal node, which is not reported;
-//! - small-signal AC (`.ac dec`), linearized at the operating point.
+//! - small-signal AC (`.ac dec`), linearized at the operating point;
+//! - transient (`.tran`, from t = 0), with PULSE and SIN sources, backward
+//!   Euler after each breakpoint and trapezoidal otherwise, under local
+//!   truncation error and interpolation error step control (see the `tran`
+//!   module).
+//!
+//! A source with no DC value takes its time function's value at t = 0 in
+//! the operating point, as in ngspice.
 
 mod ac;
 mod circuit;
 mod newton;
+mod sources;
+mod tran;
 
 use circuit::Circuit;
 use newton::NewtonError;
-use spice_netlist::{Analysis, Netlist, SourceSpec};
+use spice_netlist::{Analysis, Netlist};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -117,12 +126,17 @@ pub struct Options {
     /// Newton-Raphson iterations allowed for a DC operating point (ngspice's
     /// `itl1`).
     pub dc_max_iterations: usize,
+    /// Newton-Raphson iterations allowed at one transient time point before
+    /// the step is cut (ngspice's `itl4` is 10; the convergence test here is
+    /// much tighter).
+    pub tran_max_iterations: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Options {
             dc_max_iterations: 100,
+            tran_max_iterations: 20,
         }
     }
 }
@@ -144,7 +158,20 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
                 let x = dc_solution(&circuit, options)?;
                 Ok(AnalysisResult::Op(op_point(&circuit, &x)))
             }
-            Analysis::Tran { .. } => Err(SimError::NotImplemented("transient analysis (.tran)")),
+            Analysis::Tran {
+                tstep,
+                tstop,
+                tstart,
+                tmax,
+            } => {
+                if tstart != 0.0 {
+                    return Err(SimError::Unsupported(format!(
+                        ".tran with tstart = {tstart:e} s: only tstart = 0 is supported"
+                    )));
+                }
+                let x = dc_solution(&circuit, options)?;
+                tran::run(&circuit, &x, tstep, tstop, tmax, options).map(AnalysisResult::Tran)
+            }
             Analysis::AcDec {
                 points_per_decade,
                 fstart,
@@ -158,41 +185,24 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
         .collect()
 }
 
-/// The value a source takes in the DC operating point.
-fn dc_value(name: &str, spec: &SourceSpec) -> Result<f64, SimError> {
-    match (spec.dc, spec.tran) {
-        (Some(v), _) => Ok(v),
-        // AC-only (or bare) sources are 0 at DC, as in ngspice.
-        (None, None) => Ok(0.0),
-        // ngspice uses the function's value at t = 0. Not implemented yet,
-        // so refuse rather than guess.
-        (None, Some(_)) => Err(SimError::Unsupported(format!(
-            "{name}: the operating-point value of a PULSE or SIN source without a DC \
-             value is not implemented yet; give it a DC value"
-        ))),
-    }
-}
-
 /// The DC operating point, as a vector of every unknown (internal nodes
 /// included). Linear circuits take one linear solve; circuits with diodes
 /// use Newton-Raphson, starting every junction at `vcrit` as SPICE does.
-fn dc_solution(c: &Circuit, options: &Options) -> Result<Vec<f64>, SimError> {
+pub(crate) fn dc_solution(c: &Circuit, options: &Options) -> Result<Vec<f64>, SimError> {
     let n = c.u.len();
     if n == 0 {
         return Ok(Vec::new());
     }
-    let lin = c.dc_stamps(dc_value)?;
+    let lin = c.dc_stamps(sources::dc_value)?;
     let mut x = vec![0.0; n];
     let mut vj: Vec<f64> = c.diodes.iter().map(|d| d.model.vcrit()).collect();
-    match newton::solve(
-        c,
-        &lin,
-        &mut x,
-        &mut vj,
-        options.dc_max_iterations,
-        "in the DC operating point",
-        true,
-    ) {
+    let params = newton::Params {
+        max_iterations: options.dc_max_iterations,
+        context: "in the DC operating point",
+        dc_hint: true,
+        damping: true,
+    };
+    match newton::solve(c, &lin, &mut x, &mut vj, &params) {
         Ok(_) => Ok(x),
         Err(NewtonError::Solve(e)) => Err(e),
         Err(NewtonError::NoConvergence { iterations, detail }) => Err(SimError::NoConvergence {
@@ -298,11 +308,26 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_parts_are_errors_not_omissions() {
-        let pulse = "t\nV1 a 0 PULSE(1 2)\nR1 a 0 1k\n.op\n.end\n";
-        assert!(matches!(op(pulse), Err(SimError::Unsupported(_))));
-        let n = spice_netlist::parse("t\nV1 a 0 1\nR1 a 0 1k\n.op\n.tran 1u 1m\n.end\n").unwrap();
-        assert!(matches!(run(&n), Err(SimError::NotImplemented(_))));
+    fn unsupported_parts_are_errors_not_omissions() {
+        let run_src = |src: &str| run(&spice_netlist::parse(src).unwrap());
+        // A transient that would start reporting later than 0.
+        let e = run_src("t\nV1 a 0 1\nR1 a 0 1k\n.tran 1u 1m 0.5m\n.end\n").unwrap_err();
+        assert!(matches!(e, SimError::Unsupported(_)), "{e}");
+        // A negative delay.
+        let e = run_src("t\nV1 a 0 PULSE(0 1 -1u)\nR1 a 0 1k\n.op\n.end\n").unwrap_err();
+        assert!(matches!(e, SimError::Unsupported(_)), "{e}");
+    }
+
+    #[test]
+    fn source_without_dc_value_uses_its_value_at_zero() {
+        let r = op(
+            "t\nV1 a 0 SIN(1 2 1k 0 0 30)\nR1 a b 1k\nI1 0 b PULSE(1m 2m)\nR2 b 0 1k\n\
+                    .op\n.end\n",
+        )
+        .unwrap();
+        assert!((r.voltages["a"] - 2.0).abs() < 1e-15, "{r:?}");
+        // v(b) = (v(a)/R1 + 1 mA) / (1/R1 + 1/R2) = 1.5 V.
+        assert!((r.voltages["b"] - 1.5).abs() < 1e-12, "{r:?}");
     }
 
     /// `(vs - v) / r = is (exp(v / (n vt)) - 1) + GMIN v` by bisection, which
@@ -484,5 +509,122 @@ mod tests {
         let r = op("t\nV1 a 0 AC 1\nR1 a b 1k\nV2 b 0 DC 2 PULSE(0 5)\n.op\n.end\n").unwrap();
         assert_eq!(r.voltages["a"], 0.0);
         assert!((r.voltages["b"] - 2.0).abs() < 1e-15);
+    }
+
+    fn tran(src: &str, options: &Options) -> Result<Waveform, SimError> {
+        let n = spice_netlist::parse(src).expect("parse");
+        match run_with(&n, options)?.pop() {
+            Some(AnalysisResult::Tran(w)) => Ok(w),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tran_rc_step_hits_breakpoints_and_tstop() {
+        let w = tran(
+            "t\nV1 in 0 PULSE(0 1 0.1m 1u 1u 1m)\nR1 in out 1k\nC1 out 0 1u\n.tran 10u 3m\n.end\n",
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(w.time[0], 0.0);
+        assert_eq!(*w.time.last().unwrap(), 3e-3);
+        assert!(w.time.windows(2).all(|p| p[1] > p[0]));
+        for v in w.voltages.values().chain(w.currents.values()) {
+            assert_eq!(v.len(), w.time.len());
+        }
+        // Every corner is a time point, so the ramp is resolved exactly.
+        for corner in [0.1e-3, 0.101e-3, 1.101e-3, 1.102e-3] {
+            assert!(
+                w.time.iter().any(|&t| (t - corner).abs() <= 1e-18),
+                "no time point at {corner:e}"
+            );
+        }
+        // No step exceeds tmax = min(tstep, tstop / 50).
+        assert!(w
+            .time
+            .windows(2)
+            .all(|p| p[1] - p[0] <= 10e-6 * (1.0 + 1e-12)));
+        // The output follows the closed form within 1e-5 of full scale while
+        // the pulse is high, and before it (an RC charging from 0.1005 ms,
+        // the middle of the 1 us ramp).
+        for (t, v) in w.time.iter().zip(&w.voltages["out"]) {
+            let want = if *t <= 0.1e-3 {
+                0.0
+            } else if *t >= 0.102e-3 && *t <= 1.1e-3 {
+                1.0 - (-(t - 0.1005e-3) / 1e-3).exp()
+            } else {
+                continue;
+            };
+            assert!((v - want).abs() <= 1e-5, "t={t:e}: {v} vs {want}");
+        }
+    }
+
+    #[test]
+    fn tran_rl_current_and_source_current() {
+        // 1 V step into R = 10 in series with L = 1m: i = 0.1 (1 - exp(-t R/L)).
+        let w = tran(
+            "t\nV1 in 0 PULSE(0 1 0 1n)\nR1 in a 10\nL1 a 0 1m\n.tran 1u 500u\n.end\n",
+            &Options::default(),
+        )
+        .unwrap();
+        for k in 0..w.time.len() {
+            let t = w.time[k];
+            if t < 2e-9 {
+                continue;
+            }
+            let want = 0.1 * (1.0 - (-(t - 0.5e-9) * 1e4).exp());
+            assert!((w.currents["l1"][k] - want).abs() <= 1e-5 * 0.1, "t={t:e}");
+            // The source delivers the inductor's current.
+            assert!((w.currents["v1"][k] + w.currents["l1"][k]).abs() <= 1e-15);
+        }
+    }
+
+    #[test]
+    fn tran_lc_tank_keeps_its_amplitude() {
+        // A lossless LC tank started by a current step rings with constant
+        // amplitude; the trapezoidal rule conserves it, so 20 periods later
+        // the peak is unchanged to the step-control tolerance.
+        let w = tran(
+            "t\nI1 0 a PULSE(0 1m 0 1n)\nL1 a 0 1m\nC1 a 0 1u\n.tran 1u 4m\n.end\n",
+            &Options::default(),
+        )
+        .unwrap();
+        let v = &w.voltages["a"];
+        let early = v[..v.len() / 10].iter().cloned().fold(0.0, f64::max);
+        let late = v[v.len() * 9 / 10..].iter().cloned().fold(0.0, f64::max);
+        // Peak of 1 mA * sqrt(L/C) = 31.6 mV.
+        assert!((early - 31.62e-3).abs() < 0.2e-3, "{early}");
+        assert!((late - early).abs() < 1e-3 * early, "{early} -> {late}");
+    }
+
+    #[test]
+    fn tran_newton_failure_is_an_error_naming_the_time() {
+        let src = "t\nV1 in 0 SIN(0 5 1k)\nD1 in out dm\nR1 out 0 1k\nC1 out 0 10u\n\
+                   .model dm D\n.tran 2u 1m\n.end\n";
+        assert!(tran(src, &Options::default()).is_ok());
+        let o = Options {
+            tran_max_iterations: 1,
+            ..Options::default()
+        };
+        let e = tran(src, &o).unwrap_err();
+        match &e {
+            SimError::NoConvergence { analysis, detail } => {
+                assert!(analysis.starts_with("tran at t="), "{e}");
+                assert!(detail.contains("below the minimum"), "{e}");
+            }
+            _ => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn tran_starts_from_the_operating_point() {
+        // DC 2 holds at the operating point; the PULSE takes over after.
+        let w = tran(
+            "t\nV1 in 0 DC 2 PULSE(2 3 1u 1u)\nR1 in out 1k\nC1 out 0 1n\n.tran 1u 20u\n.end\n",
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(w.voltages["out"][0], 2.0);
+        assert!((w.voltages["out"].last().unwrap() - 3.0).abs() < 1e-6);
     }
 }

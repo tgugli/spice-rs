@@ -124,22 +124,37 @@ fn residual(c: &Circuit, lin: &[Lin], x: &[f64]) -> Residual {
     r
 }
 
+/// How to run one Newton solve.
+pub(crate) struct Params<'a> {
+    pub max_iterations: usize,
+    /// Where, for solver errors: "in the DC operating point".
+    pub context: &'a str,
+    /// Whether a singular matrix gets the DC hints (see `solve_error`).
+    pub dc_hint: bool,
+    /// Node damping, as ngspice applies it: in the DC operating point only.
+    pub damping: bool,
+}
+
 /// Solve the circuit with linear part `lin` and every diode junction.
 ///
 /// `x` is the starting guess and receives the answer; `vj` holds each
 /// junction's starting evaluation point (`vcrit` for a DC operating point,
-/// the previous time point's junction voltage in a transient). `context`
-/// names the analysis for solver errors. A circuit without diodes is solved
-/// with one linear solve.
+/// the previous time point's junction voltage in a transient). A circuit
+/// without diodes is solved with one linear solve. Returns the number of
+/// iterations taken.
 pub(crate) fn solve(
     c: &Circuit,
     lin: &[Lin],
     x: &mut [f64],
     vj: &mut [f64],
-    max_iterations: usize,
-    context: &str,
-    dc_hint: bool,
+    p: &Params,
 ) -> Result<usize, NewtonError> {
+    let Params {
+        max_iterations,
+        context,
+        dc_hint,
+        damping,
+    } = *p;
     let n = c.u.len();
     let linear_solve = |vj: &[f64]| -> Result<Vec<f64>, NewtonError> {
         let mut sys = System::new(n);
@@ -167,7 +182,7 @@ pub(crate) fn solve(
 
         let mut damped = false;
         let mut x_new = full.clone();
-        if iteration > 1 && !limited {
+        if damping && iteration > 1 && !limited {
             let max_move = (0..nodes)
                 .map(|i| (full[i] - x[i]).abs())
                 .fold(0.0, f64::max);

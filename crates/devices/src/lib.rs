@@ -262,6 +262,63 @@ pub mod ac {
     }
 }
 
+// ---------------------------------------------------------------- transient
+
+/// Companion models for one transient time step: each reactive element
+/// becomes a resistive one whose stamp depends on the step `h` and the
+/// element's state at the previous time point.
+pub mod tran {
+    /// The integration formula for a step.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Method {
+        /// Backward Euler: first order, L-stable. Used for the first step
+        /// and after every breakpoint, where trapezoidal would ring.
+        BackwardEuler,
+        /// Trapezoidal: second order, A-stable.
+        Trapezoidal,
+    }
+
+    /// A capacitor of `farads` over a step of `h`, from voltage `v_prev` and
+    /// current `i_prev` (from its first node to its second) at the previous
+    /// time point. Returns `(g, i0)`: the current at the new time point is
+    /// `g v + i0`, a conductance in parallel with a current source.
+    ///
+    /// Backward Euler: `i = C (v - v_prev) / h`.
+    /// Trapezoidal: `(i + i_prev) / 2 = C (v - v_prev) / h`.
+    pub fn capacitor(farads: f64, h: f64, method: Method, v_prev: f64, i_prev: f64) -> (f64, f64) {
+        match method {
+            Method::BackwardEuler => {
+                let g = farads / h;
+                (g, -g * v_prev)
+            }
+            Method::Trapezoidal => {
+                let g = 2.0 * farads / h;
+                (g, -g * v_prev - i_prev)
+            }
+        }
+    }
+
+    /// An inductor of `henries` over a step of `h`, from current `i_prev`
+    /// and voltage `v_prev` at the previous time point. Returns
+    /// `(ohms, volts)` with `v - ohms * i = volts` at the new time point, for
+    /// [`crate::thevenin_branch`].
+    ///
+    /// Backward Euler: `v = L (i - i_prev) / h`.
+    /// Trapezoidal: `(v + v_prev) / 2 = L (i - i_prev) / h`.
+    pub fn inductor(henries: f64, h: f64, method: Method, i_prev: f64, v_prev: f64) -> (f64, f64) {
+        match method {
+            Method::BackwardEuler => {
+                let r = henries / h;
+                (r, -r * i_prev)
+            }
+            Method::Trapezoidal => {
+                let r = 2.0 * henries / h;
+                (r, -r * i_prev - v_prev)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +350,77 @@ mod tests {
         resistor(&mut s, Some(0), None, 1e3);
         let x = solve(&s).unwrap().x;
         assert!((x[0] + 1.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn diode_conductance_is_the_derivative() {
+        let d = Diode { is: 1e-14, n: 1.5 };
+        for v in [-5.0, -0.1, 0.0, 0.3, 0.6, 0.9] {
+            let (_, g) = d.eval(v);
+            let dv = 1e-6;
+            let fd = (d.eval(v + dv).0 - d.eval(v - dv).0) / (2.0 * dv);
+            assert!((g - fd).abs() <= 1e-6 * g, "v={v}: {g} vs {fd}");
+        }
+        // gmin is part of the model: the reverse current is -IS + GMIN v.
+        let (i, g) = d.eval(-5.0);
+        assert!((i - (-1e-14 - 5.0 * GMIN)).abs() < 1e-27);
+        assert!((g - GMIN).abs() < 1e-24);
+    }
+
+    #[test]
+    fn junction_limiting() {
+        let d = Diode { is: 1e-14, n: 1.0 };
+        let (vte, vcrit) = (d.vte(), d.vcrit());
+        assert!((0.7..0.8).contains(&vcrit), "{vcrit}");
+        // Below vcrit, or a small step: unchanged.
+        assert_eq!(d.limit(0.5, 0.0), (0.5, false));
+        assert_eq!(d.limit(-50.0, 0.7), (-50.0, false));
+        assert_eq!(d.limit(vcrit + vte, vcrit), (vcrit + vte, false));
+        // A big forward step from a forward-biased junction: logarithmic.
+        let (v, limited) = d.limit(100.0, 0.8);
+        assert!(limited);
+        assert!((v - (0.8 + vte * (1.0 + 99.2 / vte).ln())).abs() < 1e-15);
+        assert!(v < 1.1);
+        // From reverse bias: vte ln(vnew / vte).
+        let (v, limited) = d.limit(100.0, -1.0);
+        assert!(limited && (v - vte * (100.0 / vte).ln()).abs() < 1e-15);
+    }
+
+    #[test]
+    fn companions_are_exact_for_their_order() {
+        use tran::{capacitor, inductor, Method};
+        // Backward Euler and trapezoidal are exact for a linear ramp:
+        // v = 2 t on C = 3 gives i = 6.
+        let (c, h) = (3.0, 0.5);
+        for m in [Method::BackwardEuler, Method::Trapezoidal] {
+            let (g, i0) = capacitor(c, h, m, 2.0 * 1.0, 6.0);
+            assert!((g * (2.0 * 1.5) + i0 - 6.0).abs() < 1e-14, "{m:?}");
+            // i = 2 t through L = 3 gives v = 6: v - ohms i = volts.
+            let (r, vv) = inductor(c, h, m, 2.0 * 1.0, 6.0);
+            assert!((6.0 - r * (2.0 * 1.5) - vv).abs() < 1e-14, "{m:?}");
+        }
+        // Trapezoidal is exact for a parabola, backward Euler isn't:
+        // v = t^2 on C = 1 gives i = 2 t; step from t = 1 to 1.5.
+        let (g, i0) = capacitor(1.0, h, Method::Trapezoidal, 1.0, 2.0);
+        assert!((g * 2.25 + i0 - 3.0).abs() < 1e-14);
+        let (g, i0) = capacitor(1.0, h, Method::BackwardEuler, 1.0, 2.0);
+        assert!((g * 2.25 + i0 - 3.0).abs() > 0.1);
+    }
+
+    #[test]
+    fn ac_rc_divider() {
+        // V1 = 1 at node 0 (branch 2), R = 1k from 0 to 1, C = 1u from 1 to 0.
+        let n = 3;
+        let w = 1e3;
+        let mut s = System::new(2 * n);
+        ac::voltage_source(&mut s, n, Some(0), None, 2, (1.0, 0.0));
+        ac::conductance(&mut s, n, Some(0), Some(1), 1e-3);
+        ac::capacitor(&mut s, n, Some(1), None, w, 1e-6);
+        let x = solve(&s).unwrap().x;
+        // 1 / (1 + jwRC) = 1 / (1 + j).
+        assert!(
+            (x[1] - 0.5).abs() < 1e-15 && (x[1 + n] + 0.5).abs() < 1e-15,
+            "{x:?}"
+        );
     }
 }
