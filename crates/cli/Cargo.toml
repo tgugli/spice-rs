@@ -12,3 +12,8 @@ path = "src/main.rs"
 [dependencies]
 spice-analysis = { version = "0.1.0", path = "../analysis" }
 spice-netlist = { version = "0.1.0", path = "../netlist" }
+
+[dev-dependencies]
+# The CLI's end-to-end tests read tolerances.toml and compare with the golden
+# data through the acceptance suite's own comparators, not a copy of them.
+spice-acceptance = { version = "0.1.0", path = "../../tests/acceptance" }

@@ -378,6 +378,7 @@ dependencies = [
 name = "spice-cli"
 version = "0.1.0"
 dependencies = [
+ "spice-acceptance",
  "spice-analysis",
  "spice-netlist",
 ]
