@@ -177,8 +177,22 @@ proptest! {
                 sum += leaving;
                 mag += leaving.abs();
             }
-            prop_assert!(sum.abs() <= tol.kcl_rel * mag + 1e-18,
-                "KCL at {}: net current {sum:e} of {mag:e}\n{src}", node(n));
+            // Resistor currents here are (v(a) - v(b)) / r from f64 node
+            // voltages, so even exact voltages, rounded once, can leave an
+            // error of an ulp of each end over r. A node carrying nanoamps
+            // at tens of volts has no more resolution than that, so allow
+            // a few ulps per resistor on top of the relative tolerance.
+            let representable: f64 = net
+                .resistors
+                .iter()
+                .filter(|&&(a, c, _)| a == n || c == n)
+                .map(|&(a, c, r)| {
+                    4.0 * f64::EPSILON * (volt(&op, a).abs() + volt(&op, c).abs()) / r
+                })
+                .sum();
+            prop_assert!(sum.abs() <= tol.kcl_rel * mag + representable + 1e-18,
+                "KCL at {}: net current {sum:e} of {mag:e} (resolution {representable:e})\n{src}",
+                node(n));
         }
         for (k, &(p, m, v)) in net.vsources.iter().enumerate() {
             let across = volt(&op, p) - volt(&op, m);
