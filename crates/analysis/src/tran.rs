@@ -1,28 +1,28 @@
 //! Transient analysis (`.tran`).
 //!
-//! The run starts from its own operating point, with every source at its
-//! time function's value at t = 0 (its DC value only if it has no time
-//! function), as ngspice's MODETRANOP does, and steps to `tstop`, which it
-//! hits exactly. Each step replaces capacitors and inductors with their
-//! companion models ([`spice_devices::tran`]) and solves the resulting
+//! The run starts from its own operating point, computed in DC mode
+//! [`spice_devices::DcMode::TranOp`] (ngspice's MODETRANOP: every input at
+//! its value at t = 0), and steps to `tstop`, which it hits exactly. Each
+//! step has every device stamp its companion model for the step
+//! ([`spice_devices::Device::tran_linear`]) and solves the resulting
 //! circuit with Newton-Raphson, as at the operating point but without node
 //! damping (as in ngspice).
 //!
 //! Step control:
-//! - Every source corner is a breakpoint, hit exactly. The first two steps
-//!   of the run and after each breakpoint use backward Euler, whose damping
-//!   keeps the trapezoidal rule from ringing on the corner; every other step
-//!   is trapezoidal.
-//! - After each step the local truncation error of every capacitor voltage
-//!   and inductor current is estimated from divided differences of the
-//!   accepted points since the last breakpoint (`h^2 |y[3 points]|` for
-//!   backward Euler, `h^3 / 2 |y[4 points]|` for trapezoidal, the leading
-//!   error terms). Nothing from before a breakpoint is used: a state's
-//!   derivative can jump at a corner (a capacitor across a PULSE source
-//!   follows the source's slope). The first step after a breakpoint has too
-//!   few points for an estimate of its own, so the second step checks it
-//!   too, with the same curvature estimate and the first step's length, and
-//!   if it was too long the run goes back to the breakpoint and retakes it
+//! - Every device's corner ([`spice_devices::Device::breakpoints`]) is a
+//!   breakpoint, hit exactly. The first two steps of the run and after each
+//!   breakpoint use backward Euler, whose damping keeps the trapezoidal rule
+//!   from ringing on the corner; every other step is trapezoidal.
+//! - After each step the local truncation error of every device state
+//!   variable ([`spice_devices::Reactive::states`]) is estimated from divided
+//!   differences of the accepted points since the last breakpoint
+//!   (`h^2 |y[3 points]|` for backward Euler, `h^3 / 2 |y[4 points]|` for
+//!   trapezoidal, the leading error terms). Nothing from before a
+//!   breakpoint is used: a state's derivative can jump at a corner (a state
+//!   pinned to a driven node follows that node's slope). The first step
+//!   after a breakpoint has too few points for an estimate of its own, so
+//!   the second step checks it too, with the same curvature estimate and the
+//!   first step's length, and if it was too long the run goes back to the breakpoint and retakes it
 //!   shorter. A step whose error exceeds `LTE_RELTOL` of the state's
 //!   magnitude (the largest seen so far, so the tolerance is relative to the
 //!   signal's scale), plus a small absolute floor, is rejected and retried
@@ -35,7 +35,7 @@
 //!   with `x''` from the last three points of the segment, must stay within
 //!   `INTERP_RELTOL` of the signal's scale. Integration error alone allows
 //!   coarse steps where a non-state signal bends sharply, such as a
-//!   rectifier's current as its diode turns on.
+//!   current that switches on abruptly.
 //! - Steps never exceed `tmax` (default `min(tstep, tstop / 50)`, as ngspice).
 //! - A time point where Newton-Raphson doesn't converge is retried with an
 //!   eighth of the step. A step that would fall below `1e-11 tmax` (ngspice's
@@ -43,11 +43,10 @@
 //!   [`SimError::NoConvergence`] naming the time: the tolerance is never
 //!   loosened to get past it.
 
-use crate::circuit::{Circuit, Elem, Lin};
+use crate::circuit::Circuit;
 use crate::newton::{self, NewtonError};
-use crate::sources::Wave;
 use crate::{Options, SimError, Waveform};
-use spice_devices::tran::{self as companion, Method};
+use spice_devices::{History, Method, Quantity, Step, Tran};
 use std::collections::BTreeMap;
 
 /// Allowed local truncation error per step, relative to the state's scale.
@@ -55,7 +54,7 @@ use std::collections::BTreeMap;
 /// errors from hundreds of steps add up, so each step gets far less.
 const LTE_RELTOL: f64 = 1e-5;
 /// Absolute floor of the allowed error, for states that stay near zero:
-/// volts for capacitors, amps for inductors.
+/// volts for voltage states, amps for current states.
 const LTE_ABSTOL_V: f64 = 1e-9;
 const LTE_ABSTOL_I: f64 = 1e-12;
 /// Allowed error of linear interpolation between two accepted points,
@@ -76,45 +75,11 @@ const SAFETY: f64 = 0.9;
 /// The step is cut by this factor when Newton-Raphson fails at a time point.
 const NEWTON_CUT: f64 = 8.0;
 
-/// A capacitor or inductor: its state `y` is the capacitor's voltage or the
-/// inductor's current, and `dy` its derivative's other half (the
-/// capacitor's current, the inductor's voltage), both at the last accepted
-/// time point.
-#[derive(Clone)]
-struct Reactive {
-    a: Option<usize>,
-    b: Option<usize>,
-    kind: Kind,
-    y: f64,
-    dy: f64,
-    /// The largest |y| so far.
-    peak: f64,
-}
-
-#[derive(Clone, Copy)]
-enum Kind {
-    C,
-    L { k: usize },
-}
-
-impl Reactive {
-    fn voltage(&self, x: &[f64]) -> f64 {
-        let v = |n: Option<usize>| n.map_or(0.0, |i| x[i]);
-        v(self.a) - v(self.b)
-    }
-
-    fn state(&self, x: &[f64]) -> f64 {
-        match self.kind {
-            Kind::C => self.voltage(x),
-            Kind::L { k } => x[k],
-        }
-    }
-
-    fn abstol(&self) -> f64 {
-        match self.kind {
-            Kind::C => LTE_ABSTOL_V,
-            Kind::L { .. } => LTE_ABSTOL_I,
-        }
+/// The absolute floor of the allowed local truncation error of a state.
+fn lte_abstol(q: Quantity) -> f64 {
+    match q {
+        Quantity::Voltage => LTE_ABSTOL_V,
+        Quantity::Current => LTE_ABSTOL_I,
     }
 }
 
@@ -133,10 +98,21 @@ fn divided_difference(z: &[f64], f: &[f64]) -> f64 {
     dd[0]
 }
 
+/// State variable `j` (counting every device's states in order) in
+/// solution `x`.
+fn state_value(c: &Circuit, j: usize, x: &[f64]) -> f64 {
+    let (d, local) = c.state_owner[j];
+    c.devices[d]
+        .reactive()
+        .expect("states belong to reactive devices")
+        .state(local, x)
+}
+
 /// What to restore when going back to the start of a segment.
 struct Snapshot {
     x: Vec<f64>,
-    reactive: Vec<Reactive>,
+    hist: Vec<History>,
+    state_peak: Vec<f64>,
     peak: Vec<f64>,
     /// The waveform's length there.
     len: usize,
@@ -165,23 +141,11 @@ pub(crate) fn run(
             ..Waveform::default()
         });
     }
-    // Every source's waveform, by element index.
-    let waves: Vec<Option<Wave>> = c
-        .elems
-        .iter()
-        .map(|e| match *e {
-            Elem::V { name, spec, .. } | Elem::I { name, spec, .. } => {
-                Wave::new(name, spec, tstep, tstop).map(Some)
-            }
-            _ => Ok(None),
-        })
-        .collect::<Result<_, _>>()?;
-
-    let mut breaks: Vec<f64> = waves
-        .iter()
-        .flatten()
-        .flat_map(|w| w.breakpoints(tstop))
-        .collect();
+    let tran = Tran { tstep, tstop };
+    let mut breaks: Vec<f64> = Vec::new();
+    for d in &c.devices {
+        breaks.extend(d.breakpoints(&tran)?);
+    }
     breaks.push(tstop);
     breaks.sort_by(f64::total_cmp);
     let h_max = tmax.unwrap_or(tstep.min(tstop / 50.0));
@@ -189,36 +153,21 @@ pub(crate) fn run(
     // Corners too close together to step between are one corner: after a
     // breakpoint the first step is a tenth of the gap to the next, which must
     // not be below the minimum step. (Corners meant to coincide can come out
-    // an ulp or so apart from different sources' arithmetic.)
+    // an ulp or so apart from different devices' arithmetic.)
     breaks.dedup_by(|later, earlier| *later - *earlier < 10.0 * h_min);
     if let Some(last) = breaks.last_mut() {
         *last = tstop;
     }
 
-    let mut reactive: Vec<Reactive> = c
-        .elems
-        .iter()
-        .filter_map(|e| match *e {
-            Elem::C { a, b, .. } => Some((a, b, Kind::C)),
-            Elem::L { a, b, k, .. } => Some((a, b, Kind::L { k })),
-            _ => None,
-        })
-        .map(|(a, b, kind)| {
-            let mut r = Reactive {
-                a,
-                b,
-                kind,
-                y: 0.0,
-                dy: 0.0,
-                peak: 0.0,
-            };
-            // At the operating point capacitors carry no current and
-            // inductors hold no voltage.
-            r.y = r.state(x_op);
-            r.peak = r.y.abs();
-            r
-        })
-        .collect();
+    // Every state variable at the last accepted time point, and the largest
+    // |y| of each so far.
+    let mut hist = vec![History::default(); c.states.len()];
+    for (d, slot) in c.devices.iter().zip(&c.slots) {
+        if let Some(r) = d.reactive() {
+            r.tran_init(x_op, &mut hist[slot.states.clone()]);
+        }
+    }
+    let mut state_peak: Vec<f64> = hist.iter().map(|h| h.y.abs()).collect();
 
     let mut w = Waveform {
         time: vec![0.0],
@@ -239,10 +188,10 @@ pub(crate) fn run(
 
     let mut t = 0.0;
     let mut x = x_op.to_vec();
-    // Accepted points since the last breakpoint: times, and each reactive
-    // element's state. The first is the breakpoint (or t = 0).
+    // Accepted points since the last breakpoint: times, and each state
+    // variable. The first is the breakpoint (or t = 0).
     let mut seg_t: Vec<f64> = vec![0.0];
-    let mut seg_y: Vec<Vec<f64>> = vec![reactive.iter().map(|r| r.y).collect()];
+    let mut seg_y: Vec<Vec<f64>> = vec![hist.iter().map(|h| h.y).collect()];
     // The solutions at the segment's last two accepted points (newest last),
     // for the interpolation check, and every reported unknown's largest
     // magnitude so far.
@@ -259,7 +208,8 @@ pub(crate) fn run(
     // finds the first one was too long.
     let mut snapshot = Snapshot {
         x: x.clone(),
-        reactive: reactive.clone(),
+        hist: hist.clone(),
+        state_peak: state_peak.clone(),
         peak: peak.clone(),
         len: 1,
     };
@@ -292,68 +242,22 @@ pub(crate) fn run(
         let t_new = if hits { bp } else { t + step };
         let step = t_new - t;
 
-        let mut lin = Vec::with_capacity(c.elems.len() + reactive.len());
-        let mut ri = 0;
-        let mut companions = Vec::with_capacity(reactive.len());
-        for (e, wave) in c.elems.iter().zip(&waves) {
-            match *e {
-                Elem::R { a, b, ohms } => lin.push(Lin::G {
-                    a,
-                    b,
-                    g: 1.0 / ohms,
-                }),
-                Elem::C { a, b, farads } => {
-                    let r = &reactive[ri];
-                    let (g, i0) = companion::capacitor(farads, step, method, r.y, r.dy);
-                    lin.push(Lin::G { a, b, g });
-                    lin.push(Lin::I {
-                        from: a,
-                        to: b,
-                        amps: i0,
-                    });
-                    companions.push((g, i0));
-                    ri += 1;
-                }
-                Elem::L { a, b, k, henries } => {
-                    let r = &reactive[ri];
-                    let (ohms, volts) = companion::inductor(henries, step, method, r.y, r.dy);
-                    lin.push(Lin::Branch {
-                        pos: a,
-                        neg: b,
-                        k,
-                        ohms,
-                        volts,
-                    });
-                    companions.push((ohms, volts));
-                    ri += 1;
-                }
-                Elem::V { pos, neg, k, .. } => lin.push(Lin::Branch {
-                    pos,
-                    neg,
-                    k,
-                    ohms: 0.0,
-                    volts: wave.expect("sources have waves").value(t_new),
-                }),
-                Elem::I { pos, neg, .. } => lin.push(Lin::I {
-                    from: pos,
-                    to: neg,
-                    amps: wave.expect("sources have waves").value(t_new),
-                }),
-                Elem::D(i) => {
-                    let d = &c.diodes[i];
-                    if d.rs > 0.0 {
-                        lin.push(Lin::G {
-                            a: d.anode,
-                            b: d.junction,
-                            g: 1.0 / d.rs,
-                        });
-                    }
-                }
-            }
+        let step_info = Step {
+            tran,
+            t: t_new,
+            h: step,
+            method,
+        };
+        let mut lin = Vec::with_capacity(c.devices.len() + hist.len());
+        for (d, slot) in c.devices.iter().zip(&c.slots) {
+            d.tran_linear(&step_info, &hist[slot.states.clone()], &mut lin)?;
         }
 
         let mut x_new = x.clone();
-        let mut vj: Vec<f64> = c.diodes.iter().map(|d| d.vj(&x)).collect();
+        let mut eval = vec![0.0; c.eval_len];
+        for (d, slot, states) in c.nonlinear() {
+            d.eval_from(&x, &hist[states], &mut eval[slot]);
+        }
         let context = format!("in the transient analysis at t={t_new:e}");
         let params = newton::Params {
             max_iterations: options.tran_max_iterations,
@@ -361,7 +265,7 @@ pub(crate) fn run(
             dc_hint: false,
             damping: false,
         };
-        match newton::solve(c, &lin, &mut x_new, &mut vj, &params) {
+        match newton::solve(c, &lin, &mut x_new, &mut eval, &params) {
             Ok(_) => {}
             Err(NewtonError::Solve(e)) => return Err(e),
             Err(NewtonError::NoConvergence { iterations, detail }) => {
@@ -395,8 +299,8 @@ pub(crate) fn run(
         if seg_t.len() >= points - 1 {
             let mut ts: Vec<f64> = vec![t_new];
             ts.extend(seg_t.iter().rev().take(points - 1));
-            for (j, r) in reactive.iter().enumerate() {
-                let y_new = r.state(&x_new);
+            for (j, h) in hist.iter().enumerate() {
+                let y_new = state_value(c, j, &x_new);
                 let mut ys = vec![y_new];
                 ys.extend(seg_y.iter().rev().take(points - 1).map(|y| y[j]));
                 let dd = divided_difference(&ts, &ys).abs();
@@ -404,8 +308,8 @@ pub(crate) fn run(
                     Method::BackwardEuler => step * step * dd,
                     Method::Trapezoidal => step * step * step / 2.0 * dd,
                 };
-                let scale = y_new.abs().max(r.y.abs()).max(r.peak);
-                let allowed = LTE_RELTOL * scale + r.abstol();
+                let scale = y_new.abs().max(h.y.abs()).max(state_peak[j]);
+                let allowed = LTE_RELTOL * scale + lte_abstol(c.states[j]);
                 ratio = ratio.max(lte / allowed);
                 if let Some(h1) = first {
                     first_ratio = first_ratio.max(h1 * h1 * dd / allowed);
@@ -418,7 +322,8 @@ pub(crate) fn run(
             let back = (SAFETY * first_ratio.powf(-0.5)).clamp(MAX_SHRINK, 1.0);
             h = h1 * if back.is_nan() { MAX_SHRINK } else { back };
             x = snapshot.x.clone();
-            reactive = snapshot.reactive.clone();
+            hist = snapshot.hist.clone();
+            state_peak = snapshot.state_peak.clone();
             peak = snapshot.peak.clone();
             w.time.truncate(snapshot.len);
             for v in w.voltages.values_mut().chain(w.currents.values_mut()) {
@@ -474,14 +379,13 @@ pub(crate) fn run(
         }
 
         // Accept.
-        for (r, &(g, i0)) in reactive.iter_mut().zip(&companions) {
-            r.y = r.state(&x_new);
-            r.dy = match r.kind {
-                // The companion's current: g v + i0.
-                Kind::C => g * r.y + i0,
-                Kind::L { .. } => r.voltage(&x_new),
-            };
-            r.peak = r.peak.max(r.y.abs());
+        for (d, slot) in c.devices.iter().zip(&c.slots) {
+            if let Some(r) = d.reactive() {
+                r.tran_accept(&x_new, &step_info, &mut hist[slot.states.clone()]);
+            }
+        }
+        for (p, h) in state_peak.iter_mut().zip(&hist) {
+            *p = p.max(h.y.abs());
         }
         t = t_new;
         x = x_new;
@@ -499,11 +403,12 @@ pub(crate) fn run(
         if hits {
             next_break += 1;
             seg_t = vec![t];
-            seg_y = vec![reactive.iter().map(|r| r.y).collect()];
+            seg_y = vec![hist.iter().map(|h| h.y).collect()];
             seg_x = vec![x.clone()];
             snapshot = Snapshot {
                 x: x.clone(),
-                reactive: reactive.clone(),
+                hist: hist.clone(),
+                state_peak: state_peak.clone(),
                 peak: peak.clone(),
                 len: w.time.len(),
             };
@@ -512,7 +417,7 @@ pub(crate) fn run(
             }
         } else {
             seg_t.push(t);
-            seg_y.push(reactive.iter().map(|r| r.y).collect());
+            seg_y.push(hist.iter().map(|h| h.y).collect());
             // Three points (with the new one, four) are all the estimate
             // uses. Once there are more, the method is trapezoidal for good.
             if seg_t.len() > 3 {

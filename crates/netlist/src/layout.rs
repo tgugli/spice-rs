@@ -1,0 +1,111 @@
+//! How each element letter's line is split into a [`Card`](crate::Card).
+//!
+//! This is syntax only: which words are nodes, which name other elements or
+//! a model, and which are numbers. What the values and parameters mean, and
+//! which of them a device supports, is up to the device's module in
+//! `spice-devices`, which rejects the rest with a line-numbered error.
+//!
+//! Every letter the simulator plans to support is listed here already, laid
+//! out as ngspice writes it, so adding a device doesn't touch this table.
+
+/// The layout of one element letter's line:
+///
+/// `name nodes... refs... [model] values... [optional values...] [key=value | flag]...`
+///
+/// or, for an independent source, `name nodes... <source specification>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    /// What the netlist calls each node, in order (for error messages).
+    pub nodes: &'static [&'static str],
+    /// An optional extra node after `nodes`, present when the word after
+    /// `nodes` isn't a model name but the word after it is (a BJT's
+    /// substrate node, as ngspice decides it).
+    pub optional_node: Option<&'static str>,
+    /// What the netlist calls each referenced element name, in order.
+    pub refs: &'static [&'static str],
+    /// Whether a model name follows the nodes and references.
+    pub model: bool,
+    /// What the netlist calls each required value, in order.
+    pub values: &'static [&'static str],
+    /// What the netlist calls each optional value, in order; each may be
+    /// given only if the ones before it are.
+    pub optional_values: &'static [&'static str],
+    /// Whether the rest of the line is a source specification (`DC`, `AC`,
+    /// `PULSE(...)`, `SIN(...)`) instead of values, parameters and flags.
+    pub source: bool,
+}
+
+const fn simple(nodes: &'static [&'static str], value: &'static [&'static str]) -> Layout {
+    Layout {
+        nodes,
+        optional_node: None,
+        refs: &[],
+        model: false,
+        values: value,
+        optional_values: &[],
+        source: false,
+    }
+}
+
+const fn with_model(
+    nodes: &'static [&'static str],
+    refs: &'static [&'static str],
+    optional_values: &'static [&'static str],
+) -> Layout {
+    Layout {
+        nodes,
+        optional_node: None,
+        refs,
+        model: true,
+        values: &[],
+        optional_values,
+        source: false,
+    }
+}
+
+const TWO: &[&str] = &["node", "node"];
+const FOUR: &[&str] = &["node", "node", "controlling node", "controlling node"];
+
+/// The layout of element letter `letter` (lowercase), or `None` for a letter
+/// the parser doesn't know.
+pub fn layout(letter: char) -> Option<Layout> {
+    Some(match letter {
+        'r' => simple(TWO, &["resistance"]),
+        'c' => simple(TWO, &["capacitance"]),
+        'l' => simple(TWO, &["inductance"]),
+        'v' | 'i' => Layout {
+            source: true,
+            ..simple(TWO, &[])
+        },
+        'd' => with_model(&["anode", "cathode"], &[], &["area"]),
+        // Exxx n+ n- nc+ nc- gain; Gxxx n+ n- nc+ nc- gm.
+        'e' => simple(FOUR, &["gain"]),
+        'g' => simple(FOUR, &["transconductance"]),
+        // Fxxx n+ n- vname gain; Hxxx n+ n- vname r.
+        'f' => Layout {
+            refs: &["controlling source"],
+            ..simple(TWO, &["gain"])
+        },
+        'h' => Layout {
+            refs: &["controlling source"],
+            ..simple(TWO, &["transresistance"])
+        },
+        // Kxxx L1 L2 k.
+        'k' => Layout {
+            refs: &["inductor", "inductor"],
+            ..simple(&[], &["coupling coefficient"])
+        },
+        // Sxxx n+ n- nc+ nc- model [on|off]; Wxxx n+ n- vname model [on|off].
+        's' => with_model(FOUR, &[], &[]),
+        'w' => with_model(TWO, &["controlling source"], &[]),
+        // Jxxx d g s model [area]; Mxxx d g s b model [L= W= ...];
+        // Qxxx c b e [s] model [area].
+        'j' => with_model(&["drain", "gate", "source"], &[], &["area"]),
+        'm' => with_model(&["drain", "gate", "source", "bulk"], &[], &[]),
+        'q' => Layout {
+            optional_node: Some("substrate"),
+            ..with_model(&["collector", "base", "emitter"], &[], &["area"])
+        },
+        _ => return None,
+    })
+}

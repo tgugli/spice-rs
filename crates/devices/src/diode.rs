@@ -1,0 +1,396 @@
+//! `Dxxx anode cathode model` with `.model name D(IS= N= RS=)`: a junction
+//! diode.
+//!
+//! Supported input: two nodes and a model name; no area, parameters or
+//! flags. The model takes `IS` (saturation current, A, default 1e-14,
+//! positive), `N` (emission coefficient, default 1, positive) and `RS`
+//! (series resistance, ohms, default 0, not negative); any other model
+//! parameter is refused.
+//!
+//! The junction is `i = IS (exp(v / (N vt)) - 1) + GMIN v` at 27 °C, with
+//! ngspice's default `GMIN` across it (part of the reported currents). A
+//! series resistance adds an internal node between it and the junction,
+//! which is not reported.
+//!
+//! - DC: Newton-Raphson on the junction, starting at `vcrit` and limited
+//!   with SPICE's `pnjlim` ([`Diode::limit`]); the series resistance is a
+//!   linear conductance.
+//! - AC: the junction's small-signal conductance at the operating point,
+//!   and the series resistance. No junction capacitance yet.
+//! - Transient: as at DC, at each time point, starting from the last
+//!   accepted point. No charge storage yet.
+
+use crate::device::{reject_extras, voltage};
+use crate::{
+    ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step,
+    Tran, Unknowns,
+};
+use spice_mna::System;
+use spice_netlist::{Element, Model};
+
+/// Boltzmann constant, J/K (CODATA 2018, exact).
+pub const BOLTZMANN: f64 = 1.380_649e-23;
+/// Elementary charge, C (CODATA 2018, exact).
+pub const CHARGE: f64 = 1.602_176_634e-19;
+/// The simulation temperature, 27 °C, as ngspice uses by default.
+pub const T_NOMINAL: f64 = 300.15;
+/// The conductance ngspice puts across every junction by default, S. It is
+/// part of the diode model: it is in the reported currents.
+pub const GMIN: f64 = 1e-12;
+
+/// Thermal voltage kT/q at [`T_NOMINAL`], V.
+pub fn thermal_voltage() -> f64 {
+    BOLTZMANN * T_NOMINAL / CHARGE
+}
+
+/// The junction of a diode: `i = IS (exp(v / (N vt)) - 1) + GMIN v`, with
+/// `v` the voltage from anode to cathode across the junction. A series
+/// resistance `RS` is a separate resistor, stamped by the caller.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Diode {
+    /// Saturation current, A (positive).
+    pub is: f64,
+    /// Emission coefficient (positive).
+    pub n: f64,
+}
+
+impl Diode {
+    /// `N vt`, V.
+    pub fn vte(&self) -> f64 {
+        self.n * thermal_voltage()
+    }
+
+    /// The voltage above which the junction current's curvature makes an
+    /// undamped Newton step overshoot (SPICE's `vcrit`): `vte ln(vte / (sqrt
+    /// 2 IS))`. Also the starting junction voltage for a DC operating point,
+    /// as in SPICE.
+    pub fn vcrit(&self) -> f64 {
+        let vte = self.vte();
+        vte * (vte / (std::f64::consts::SQRT_2 * self.is)).ln()
+    }
+
+    /// Junction current and its derivative (the small-signal conductance),
+    /// both including [`GMIN`], at junction voltage `v`. Either is infinite
+    /// if `exp` overflows; callers keep `v` bounded with [`Diode::limit`].
+    pub fn eval(&self, v: f64) -> (f64, f64) {
+        let vte = self.vte();
+        let arg = v / vte;
+        let i = self.is * arg.exp_m1() + GMIN * v;
+        let g = self.is * arg.exp() / vte + GMIN;
+        (i, g)
+    }
+
+    /// SPICE's junction voltage limiting (`pnjlim`): a new junction voltage
+    /// `vnew` proposed by a Newton step is pulled back towards the previous
+    /// evaluation point `vold` when it is above `vcrit` and more than `2 N vt`
+    /// away, so the exponential is followed logarithmically instead of
+    /// overshooting. Returns the voltage to evaluate the junction at, and
+    /// whether it was limited (an iteration that limits has not converged).
+    pub fn limit(&self, vnew: f64, vold: f64) -> (f64, bool) {
+        let vte = self.vte();
+        let vcrit = self.vcrit();
+        if vnew > vcrit && (vnew - vold).abs() > 2.0 * vte {
+            let limited = if vold > 0.0 {
+                let arg = 1.0 + (vnew - vold) / vte;
+                if arg > 0.0 {
+                    vold + vte * arg.ln()
+                } else {
+                    vcrit
+                }
+            } else if vnew > 0.0 {
+                vte * (vnew / vte).ln()
+            } else {
+                // Only reachable when IS is so large that vcrit is negative:
+                // the log needs a positive voltage, and a step that ends
+                // reverse biased needs no limiting.
+                return (vnew, false);
+            };
+            (limited, true)
+        } else {
+            (vnew, false)
+        }
+    }
+
+    /// Stamp the junction from `anode` to `cathode`, linearized at junction
+    /// voltage `v`: a conductance `g` in parallel with a current source of
+    /// `i - g v`, so the stamped current is exact at `v` and tangent there.
+    pub fn stamp(&self, sys: &mut System, anode: Option<usize>, cathode: Option<usize>, v: f64) {
+        let (i, g) = self.eval(v);
+        sys.conductance(anode, cathode, g);
+        sys.current(anode, cathode, i - g * v);
+    }
+}
+
+/// `.model <name> D(IS= N= RS=)`, with SPICE defaults for omitted values.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiodeModel {
+    /// Saturation current, A. Default 1e-14. Positive.
+    pub is: f64,
+    /// Emission coefficient. Default 1. Positive.
+    pub n: f64,
+    /// Series resistance, ohms. Default 0. Non-negative.
+    pub rs: f64,
+}
+
+impl DiodeModel {
+    /// The model's parameters, each checked, with defaults for the rest.
+    pub fn from_model(m: &Model) -> Result<DiodeModel, DeviceError> {
+        let mut d = DiodeModel {
+            is: 1e-14,
+            n: 1.0,
+            rs: 0.0,
+        };
+        let bad = |msg: String| Err(DeviceError::at(m.line, msg));
+        for (p, v) in &m.params {
+            let v = *v;
+            match p.as_str() {
+                "is" if v > 0.0 => d.is = v,
+                "n" if v > 0.0 => d.n = v,
+                "rs" if v >= 0.0 => d.rs = v,
+                "is" | "n" => return bad(format!("{p} must be positive")),
+                "rs" => return bad("rs must not be negative".into()),
+                _ => {
+                    return bad(format!(
+                        "diode model parameter {p:?} is not supported (IS, N, RS)"
+                    ))
+                }
+            }
+        }
+        Ok(d)
+    }
+}
+
+/// Check a `.model ... D(...)` card.
+pub fn check_model(_name: &str, m: &Model) -> Result<(), DeviceError> {
+    DiodeModel::from_model(m).map(|_| ())
+}
+
+/// A diode instance: an optional series resistance from `anode` to
+/// `junction`, then the junction from `junction` to `cathode`.
+pub struct DiodeDevice {
+    name: String,
+    anode: Node,
+    /// `anode` itself when there is no series resistance; otherwise the
+    /// internal node, set in `bind`.
+    junction: Node,
+    cathode: Node,
+    model: Diode,
+    /// Series resistance, ohms; 0 for none.
+    rs: f64,
+}
+
+pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
+    reject_extras(e, 0)?;
+    let (mname, m) = b
+        .model(e)
+        .ok_or_else(|| DeviceError::at(e.line, format!("{}: no model", e.name)))?;
+    if m.kind != "d" {
+        return Err(DeviceError::at(
+            e.line,
+            format!(
+                "{}: model {mname} is a {} model, not a diode (D) model",
+                e.name,
+                m.kind.to_ascii_uppercase()
+            ),
+        ));
+    }
+    let p = DiodeModel::from_model(m)?;
+    let anode = b.node(&e.card.nodes[0]);
+    Ok(Box::new(DiodeDevice {
+        name: e.name.clone(),
+        anode,
+        junction: anode,
+        cathode: b.node(&e.card.nodes[1]),
+        model: Diode { is: p.is, n: p.n },
+        rs: p.rs,
+    }))
+}
+
+impl DiodeDevice {
+    /// The junction voltage in solution `x`.
+    fn vj(&self, x: &[f64]) -> f64 {
+        voltage(x, self.junction, self.cathode)
+    }
+
+    /// The series resistance's stamp, if there is one.
+    fn rs_lin(&self, out: &mut Vec<Lin>) {
+        if self.rs > 0.0 {
+            out.push(Lin::G {
+                a: self.anode,
+                b: self.junction,
+                g: 1.0 / self.rs,
+            });
+        }
+    }
+}
+
+impl Device for DiodeDevice {
+    fn unknowns(&self) -> Unknowns {
+        let mut u = Unknowns::default();
+        if self.rs > 0.0 {
+            u.internal.push(format!(
+                "the internal node of {} (between its series resistance and junction)",
+                self.name
+            ));
+        }
+        u
+    }
+
+    fn bind(&mut self, b: &Bind) -> Result<(), DeviceError> {
+        if self.rs > 0.0 {
+            self.junction = Some(b.internal[0]);
+        }
+        Ok(())
+    }
+
+    fn dc_linear(&self, _dc: &Dc, out: &mut Vec<Lin>) -> Result<(), DeviceError> {
+        self.rs_lin(out);
+        Ok(())
+    }
+
+    fn nonlinear(&self) -> Option<&dyn Nonlinear> {
+        Some(self)
+    }
+
+    fn load_ac(&self, sys: &mut System, ac: &Ac) {
+        let gd = self.model.eval(self.vj(ac.x_op)).1;
+        if self.rs > 0.0 {
+            ac::conductance(sys, ac.n, self.anode, self.junction, 1.0 / self.rs);
+        }
+        ac::conductance(sys, ac.n, self.junction, self.cathode, gd);
+    }
+
+    fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {
+        self.rs_lin(out);
+        Ok(())
+    }
+
+    fn breakpoints(&self, _tran: &Tran) -> Result<Vec<f64>, DeviceError> {
+        Ok(Vec::new())
+    }
+
+    fn reactive(&self) -> Option<&dyn Reactive> {
+        None
+    }
+}
+
+impl Nonlinear for DiodeDevice {
+    fn eval_points(&self) -> usize {
+        1
+    }
+
+    fn dc_start(&self, eval: &mut [f64]) {
+        eval[0] = self.model.vcrit();
+    }
+
+    fn eval_from(&self, x: &[f64], _hist: &[History], eval: &mut [f64]) {
+        eval[0] = self.vj(x);
+    }
+
+    fn limit(&self, x: &[f64], eval: &mut [f64]) -> bool {
+        let (next, limited) = self.model.limit(self.vj(x), eval[0]);
+        eval[0] = next;
+        limited
+    }
+
+    fn load(&self, sys: &mut System, eval: &[f64]) {
+        self.model.stamp(sys, self.junction, self.cathode, eval[0]);
+    }
+
+    fn currents(&self, x: &[f64], add: &mut dyn FnMut(Node, f64, f64)) {
+        let v = |n: Node| n.map_or(0.0, |i| x[i]);
+        let (i, g) = self.model.eval(self.vj(x));
+        let rounding = g * (v(self.junction).abs() + v(self.cathode).abs());
+        add(self.junction, i, rounding);
+        add(self.cathode, -i, rounding);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diode_conductance_is_the_derivative() {
+        let d = Diode { is: 1e-14, n: 1.5 };
+        for v in [-5.0, -0.1, 0.0, 0.3, 0.6, 0.9] {
+            let (_, g) = d.eval(v);
+            let dv = 1e-6;
+            let fd = (d.eval(v + dv).0 - d.eval(v - dv).0) / (2.0 * dv);
+            assert!((g - fd).abs() <= 1e-6 * g, "v={v}: {g} vs {fd}");
+        }
+        // gmin is part of the model: the reverse current is -IS + GMIN v.
+        let (i, g) = d.eval(-5.0);
+        assert!((i - (-1e-14 - 5.0 * GMIN)).abs() < 1e-27);
+        assert!((g - GMIN).abs() < 1e-24);
+    }
+
+    #[test]
+    fn junction_limiting() {
+        let d = Diode { is: 1e-14, n: 1.0 };
+        let (vte, vcrit) = (d.vte(), d.vcrit());
+        assert!((0.7..0.8).contains(&vcrit), "{vcrit}");
+        // Below vcrit, or a small step: unchanged.
+        assert_eq!(d.limit(0.5, 0.0), (0.5, false));
+        assert_eq!(d.limit(-50.0, 0.7), (-50.0, false));
+        assert_eq!(d.limit(vcrit + vte, vcrit), (vcrit + vte, false));
+        // A big forward step from a forward-biased junction: logarithmic.
+        let (v, limited) = d.limit(100.0, 0.8);
+        assert!(limited);
+        assert!((v - (0.8 + vte * (1.0 + 99.2 / vte).ln())).abs() < 1e-15);
+        assert!(v < 1.1);
+        // From reverse bias: vte ln(vnew / vte).
+        let (v, limited) = d.limit(100.0, -1.0);
+        assert!(limited && (v - vte * (100.0 / vte).ln()).abs() < 1e-15);
+        // An IS so large that vcrit is negative: no log of a non-positive
+        // voltage, at 0 or below.
+        let big = Diode { is: 0.1, n: 1.0 };
+        assert!(big.vcrit() < 0.0);
+        for vnew in [-0.01, 0.0] {
+            let (v, limited) = big.limit(vnew, -0.1);
+            assert!(v.is_finite() && v == vnew && !limited, "{vnew}: {v}");
+        }
+    }
+
+    fn parse(body: &str) -> spice_netlist::Netlist {
+        spice_netlist::parse(&format!("t\n{body}\n.end\n")).unwrap()
+    }
+
+    #[test]
+    fn model_parameters_are_checked() {
+        let m = |p: &str| parse(&format!(".model dm D{p}")).models["dm"].clone();
+        assert_eq!(
+            DiodeModel::from_model(&m("(IS=2.52n RS=0.568 N=1.752)")).unwrap(),
+            DiodeModel {
+                is: 2.52e-9,
+                n: 1.752,
+                rs: 0.568
+            }
+        );
+        for p in ["(CJO=1p)", "(IS=0)", "(N=-1)", "(RS=-1)"] {
+            let e = DiodeModel::from_model(&m(p)).unwrap_err();
+            assert!(
+                matches!(e, DeviceError::Netlist { line: 2, .. }),
+                "{p}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn area_and_a_wrong_model_type_are_refused() {
+        for body in [
+            "D1 a 0 dm 2\n.model dm D",
+            "D1 a 0 qm\n.model qm NPN",
+            "D1 a 0 dm off\n.model dm D",
+        ] {
+            let n = parse(body);
+            let node = |_: &str| Some(0);
+            let b = Build::new(&n, &node);
+            let e = build(&n.elements[0], &b).err().expect(body);
+            assert!(
+                matches!(e, DeviceError::Netlist { line: 2, .. }),
+                "{body}: {e}"
+            );
+        }
+    }
+}
