@@ -1,19 +1,35 @@
 //! Command-line entry point: run a netlist and write CSV.
 //!
-//! `spice-rs <file.cir>` runs every analysis card and writes each `.op`
-//! result to stdout as CSV in the `tests/golden` format: a header row of
-//! signal names, then one row of values. Node voltages `v(node)` come
-//! first, then branch currents `i(element)`, each sorted by name. Several
-//! `.op` cards give several CSV blocks, separated by a blank line.
+//! `spice-rs <file.cir>` runs every analysis card and writes each result to
+//! stdout as CSV in the `tests/golden` format. Every block starts with a
+//! header row; values are written as ngspice's `wrdata` writes them, with 15
+//! digits. Signals are node voltages `v(node)` first, then branch currents
+//! `i(element)`, each sorted by name.
+//!
+//! - `.op`: the signals, then one row of values.
+//! - `.tran`: `time`, then the signals, then one row per time point.
+//! - `.ac`: `frequency`, then `<signal>.re` and `<signal>.im` for each
+//!   signal, then one row per frequency.
+//!
+//! Several analysis cards give several CSV blocks, in card order, separated
+//! by a blank line.
 //!
 //! Any parse or simulation error goes to stderr with a non-zero exit status
-//! and nothing on stdout, so a failed run can't be mistaken for a result.
+//! and nothing on stdout, so a failed run can't be mistaken for a result. A
+//! result the CSV can't represent faithfully is an error too: a signal whose
+//! length differs from the time or frequency axis (it is never padded or
+//! truncated), an empty sweep, a non-finite value, or time going backwards.
 
-use spice_analysis::{AnalysisResult, OpPoint};
+use spice_analysis::{AcSweep, AnalysisResult, Complex64, OpPoint, Waveform};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::process::ExitCode;
 
 /// `x` as ngspice's `wrdata` writes it with 15 digits: `1.000000000000000e+01`.
+///
+/// That is 16 significant digits, one short of what an exact `f64` round trip
+/// can need, so a value read back may differ by up to 5e-16 relative: far
+/// below every tolerance in `tests/acceptance/tolerances.toml`.
 fn format_value(x: f64) -> String {
     let s = format!("{x:.15e}");
     let (mantissa, exp) = s.split_once('e').expect("{:e} always has an exponent");
@@ -22,19 +38,128 @@ fn format_value(x: f64) -> String {
     format!("{mantissa}e{sign}{:02}", exp.abs())
 }
 
-fn op_csv(op: &OpPoint) -> String {
-    let columns: Vec<(String, f64)> = op
-        .voltages
+/// [`format_value`], refusing NaN and infinities: the simulator should never
+/// produce one, and printing it would hand the reader a broken result.
+fn checked_value(x: f64, what: impl FnOnce() -> String) -> Result<String, String> {
+    if x.is_finite() {
+        Ok(format_value(x))
+    } else {
+        Err(format!("{} is {x}, not a finite number", what()))
+    }
+}
+
+/// The signals of a result in output order: voltages, then currents, each
+/// sorted by name (the maps are `BTreeMap`s).
+fn signals<'a, T>(
+    voltages: &'a BTreeMap<String, T>,
+    currents: &'a BTreeMap<String, T>,
+) -> Vec<(String, &'a T)> {
+    voltages
         .iter()
-        .map(|(n, v)| (format!("v({n})"), *v))
-        .chain(op.currents.iter().map(|(n, i)| (format!("i({n})"), *i)))
-        .collect();
-    let mut out = String::new();
+        .map(|(n, v)| (format!("v({n})"), v))
+        .chain(currents.iter().map(|(n, i)| (format!("i({n})"), i)))
+        .collect()
+}
+
+fn op_csv(op: &OpPoint) -> Result<String, String> {
+    let columns = signals(&op.voltages, &op.currents);
     let header: Vec<&str> = columns.iter().map(|(n, _)| n.as_str()).collect();
-    let values: Vec<String> = columns.iter().map(|(_, v)| format_value(*v)).collect();
+    let values = columns
+        .iter()
+        .map(|(n, v)| checked_value(**v, || format!(".op: {n}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = String::new();
     let _ = writeln!(out, "{}", header.join(","));
     let _ = writeln!(out, "{}", values.join(","));
-    out
+    Ok(out)
+}
+
+/// Checks that every signal has exactly one sample per axis point.
+fn check_lengths<T>(
+    analysis: &str,
+    axis: &str,
+    n: usize,
+    columns: &[(String, &Vec<T>)],
+) -> Result<(), String> {
+    if n == 0 {
+        return Err(format!("{analysis} result has no {axis} points"));
+    }
+    for (name, ys) in columns {
+        if ys.len() != n {
+            return Err(format!(
+                "{analysis} result: {name} has {} points, {axis} has {n}",
+                ys.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn tran_csv(w: &Waveform) -> Result<String, String> {
+    let columns = signals(&w.voltages, &w.currents);
+    check_lengths(".tran", "time", w.time.len(), &columns)?;
+    if let Some(k) = w.time.windows(2).position(|p| p[1] < p[0]) {
+        return Err(format!(
+            ".tran result: time decreases at point {}: {:e} -> {:e}",
+            k + 1,
+            w.time[k],
+            w.time[k + 1]
+        ));
+    }
+    let mut out = String::from("time");
+    for (name, _) in &columns {
+        out.push(',');
+        out.push_str(name);
+    }
+    out.push('\n');
+    for (k, &t) in w.time.iter().enumerate() {
+        out.push_str(&checked_value(t, || format!(".tran: time point {k}"))?);
+        for (name, ys) in &columns {
+            out.push(',');
+            out.push_str(&checked_value(ys[k], || {
+                format!(".tran: {name} at t={t:e}")
+            })?);
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn ac_csv(s: &AcSweep) -> Result<String, String> {
+    let columns = signals(&s.voltages, &s.currents);
+    check_lengths(".ac", "frequency", s.freq.len(), &columns)?;
+    let mut out = String::from("frequency");
+    for (name, _) in &columns {
+        let _ = write!(out, ",{name}.re,{name}.im");
+    }
+    out.push('\n');
+    for (k, &f) in s.freq.iter().enumerate() {
+        out.push_str(&checked_value(f, || format!(".ac: frequency point {k}"))?);
+        for (name, zs) in &columns {
+            let z: Complex64 = zs[k];
+            let at = |part: &str| format!(".ac: {name}.{part} at f={f:e}");
+            out.push(',');
+            out.push_str(&checked_value(z.re, || at("re"))?);
+            out.push(',');
+            out.push_str(&checked_value(z.im, || at("im"))?);
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// The CSV for `results`: one block per analysis, separated by blank lines.
+/// Any block that can't be written fails the whole output.
+fn results_csv(results: &[AnalysisResult]) -> Result<String, String> {
+    let blocks = results
+        .iter()
+        .map(|r| match r {
+            AnalysisResult::Op(op) => op_csv(op),
+            AnalysisResult::Tran(w) => tran_csv(w),
+            AnalysisResult::Ac(s) => ac_csv(s),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(blocks.join("\n"))
 }
 
 fn run(path: &str) -> Result<String, String> {
@@ -44,21 +169,7 @@ fn run(path: &str) -> Result<String, String> {
         eprintln!("spice-rs: {path}: no analysis cards (.op, .tran, .ac); nothing to do");
     }
     let results = spice_analysis::run(&netlist).map_err(|e| format!("{path}: {e}"))?;
-    let mut blocks = Vec::new();
-    for r in &results {
-        match r {
-            AnalysisResult::Op(op) => blocks.push(op_csv(op)),
-            AnalysisResult::Tran(_) => {
-                return Err(format!(
-                    "{path}: CSV output for .tran is not implemented yet"
-                ))
-            }
-            AnalysisResult::Ac(_) => {
-                return Err(format!("{path}: CSV output for .ac is not implemented yet"))
-            }
-        }
-    }
-    Ok(blocks.join("\n"))
+    results_csv(&results).map_err(|e| format!("{path}: {e}"))
 }
 
 fn main() -> ExitCode {
@@ -82,7 +193,29 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+
+    fn c(re: f64, im: f64) -> Complex64 {
+        Complex64::new(re, im)
+    }
+
+    fn rc_waveform() -> Waveform {
+        Waveform {
+            time: vec![0.0, 1e-3, 2e-3],
+            voltages: BTreeMap::from([
+                ("out".into(), vec![0.0, 0.5, 0.75]),
+                ("in".into(), vec![1.0, 1.0, 1.0]),
+            ]),
+            currents: BTreeMap::from([("v1".into(), vec![-1e-3, -5e-4, -2.5e-4])]),
+        }
+    }
+
+    fn rc_sweep() -> AcSweep {
+        AcSweep {
+            freq: vec![10.0, 100.0],
+            voltages: BTreeMap::from([("out".into(), vec![c(1.0, -0.01), c(0.5, -0.5)])]),
+            currents: BTreeMap::from([("v1".into(), vec![c(-1e-6, 0.0), c(-2e-3, 1e-3)])]),
+        }
+    }
 
     #[test]
     fn values_match_the_golden_format() {
@@ -101,8 +234,167 @@ mod tests {
             currents: BTreeMap::from([("v1".into(), -2.5e-3)]),
         };
         assert_eq!(
-            op_csv(&op),
+            op_csv(&op).unwrap(),
             "v(in),v(mid),i(v1)\n1.000000000000000e+01,7.500000000000000e+00,-2.500000000000000e-03\n"
         );
+    }
+
+    #[test]
+    fn tran_has_time_then_voltages_then_currents() {
+        assert_eq!(
+            tran_csv(&rc_waveform()).unwrap(),
+            "time,v(in),v(out),i(v1)\n\
+             0.000000000000000e+00,1.000000000000000e+00,0.000000000000000e+00,-1.000000000000000e-03\n\
+             1.000000000000000e-03,1.000000000000000e+00,5.000000000000000e-01,-5.000000000000000e-04\n\
+             2.000000000000000e-03,1.000000000000000e+00,7.500000000000000e-01,-2.500000000000000e-04\n"
+        );
+    }
+
+    #[test]
+    fn ac_has_frequency_then_re_and_im_per_signal() {
+        assert_eq!(
+            ac_csv(&rc_sweep()).unwrap(),
+            "frequency,v(out).re,v(out).im,i(v1).re,i(v1).im\n\
+             1.000000000000000e+01,1.000000000000000e+00,-1.000000000000000e-02,-1.000000000000000e-06,0.000000000000000e+00\n\
+             1.000000000000000e+02,5.000000000000000e-01,-5.000000000000000e-01,-2.000000000000000e-03,1.000000000000000e-03\n"
+        );
+    }
+
+    #[test]
+    fn values_round_trip_to_16_significant_digits() {
+        let t = [0.0, std::f64::consts::PI * 1e-9, 1.0 / 3.0];
+        let v = [-1.0 / 7.0, 2.0f64.sqrt(), 1e-300];
+        let w = Waveform {
+            time: t.to_vec(),
+            voltages: BTreeMap::from([("a".into(), v.to_vec())]),
+            ..Default::default()
+        };
+        let csv = tran_csv(&w).unwrap();
+        for (k, line) in csv.lines().skip(1).enumerate() {
+            let row: Vec<f64> = line.split(',').map(|x| x.parse().unwrap()).collect();
+            for (got, want) in row.iter().zip([t[k], v[k]]) {
+                assert!(
+                    (got - want).abs() <= 5e-16 * want.abs(),
+                    "{got:e} read back for {want:e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mismatched_lengths_are_errors_not_padded_or_truncated() {
+        // One point short and one point long, for a voltage and a current.
+        for n in [2, 4] {
+            let mut w = rc_waveform();
+            w.voltages.get_mut("out").unwrap().resize(n, 0.0);
+            let err = tran_csv(&w).unwrap_err();
+            assert!(
+                err.contains(&format!("v(out) has {n} points, time has 3")),
+                "{err}"
+            );
+
+            let mut w = rc_waveform();
+            w.currents.get_mut("v1").unwrap().resize(n, 0.0);
+            assert!(tran_csv(&w).unwrap_err().contains("i(v1)"));
+        }
+        for n in [1, 3] {
+            let mut s = rc_sweep();
+            s.voltages.get_mut("out").unwrap().resize(n, c(0.0, 0.0));
+            let err = ac_csv(&s).unwrap_err();
+            assert!(
+                err.contains(&format!("v(out) has {n} points, frequency has 2")),
+                "{err}"
+            );
+
+            let mut s = rc_sweep();
+            s.currents.get_mut("v1").unwrap().resize(n, c(0.0, 0.0));
+            assert!(ac_csv(&s).unwrap_err().contains("i(v1)"));
+        }
+    }
+
+    #[test]
+    fn empty_results_are_errors() {
+        assert!(tran_csv(&Waveform::default()).is_err());
+        assert!(ac_csv(&AcSweep::default()).is_err());
+        // An axis with no signals is fine: it's still the full result.
+        let w = Waveform {
+            time: vec![0.0, 1.0],
+            ..Default::default()
+        };
+        assert_eq!(
+            tran_csv(&w).unwrap(),
+            "time\n0.000000000000000e+00\n1.000000000000000e+00\n"
+        );
+    }
+
+    #[test]
+    fn non_finite_values_are_errors() {
+        let mut w = rc_waveform();
+        w.voltages.get_mut("out").unwrap()[1] = f64::NAN;
+        let err = tran_csv(&w).unwrap_err();
+        assert!(err.contains("v(out) at t=1e-3"), "{err}");
+
+        let mut w = rc_waveform();
+        w.time[2] = f64::INFINITY;
+        assert!(tran_csv(&w).is_err());
+
+        let mut s = rc_sweep();
+        s.currents.get_mut("v1").unwrap()[0] = c(0.0, f64::NEG_INFINITY);
+        let err = ac_csv(&s).unwrap_err();
+        assert!(err.contains("i(v1).im at f=1e1"), "{err}");
+
+        let mut s = rc_sweep();
+        s.freq[0] = f64::NAN;
+        assert!(ac_csv(&s).is_err());
+
+        let op = OpPoint {
+            voltages: BTreeMap::from([("a".into(), f64::NAN)]),
+            ..Default::default()
+        };
+        assert!(op_csv(&op).is_err());
+    }
+
+    #[test]
+    fn decreasing_time_is_an_error() {
+        let mut w = rc_waveform();
+        w.time.swap(1, 2);
+        let err = tran_csv(&w).unwrap_err();
+        assert!(err.contains("time decreases at point 2"), "{err}");
+        // Equal consecutive times (a breakpoint) are allowed.
+        let mut w = rc_waveform();
+        w.time[2] = w.time[1];
+        tran_csv(&w).unwrap();
+    }
+
+    #[test]
+    fn blocks_in_card_order_separated_by_a_blank_line() {
+        let op = OpPoint {
+            voltages: BTreeMap::from([("a".into(), 1.0)]),
+            ..Default::default()
+        };
+        let results = [
+            AnalysisResult::Op(op.clone()),
+            AnalysisResult::Ac(rc_sweep()),
+            AnalysisResult::Tran(rc_waveform()),
+        ];
+        let want = format!(
+            "{}\n{}\n{}",
+            op_csv(&op).unwrap(),
+            ac_csv(&rc_sweep()).unwrap(),
+            tran_csv(&rc_waveform()).unwrap()
+        );
+        assert_eq!(results_csv(&results).unwrap(), want);
+        let blocks: Vec<&str> = want.split("\n\n").collect();
+        assert_eq!(blocks.len(), 3);
+        assert!(blocks[1].starts_with("frequency,"));
+        assert!(blocks[2].starts_with("time,"));
+    }
+
+    #[test]
+    fn one_bad_block_fails_the_whole_output() {
+        let mut bad = rc_waveform();
+        bad.time.pop();
+        let results = [AnalysisResult::Ac(rc_sweep()), AnalysisResult::Tran(bad)];
+        assert!(results_csv(&results).is_err());
     }
 }
