@@ -1,0 +1,13 @@
+Four-section resistor ladder
+* golden: v(n1) v(n2) v(n3) v(n4) i(v1)
+V1 in 0 DC 8
+R1 in n1 10k
+R2 n1 0 20k
+R3 n1 n2 10k
+R4 n2 0 20k
+R5 n2 n3 10k
+R6 n3 0 20k
+R7 n3 n4 10k
+R8 n4 0 20k
+.op
+.end

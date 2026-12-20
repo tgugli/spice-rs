@@ -1,0 +1,45 @@
+# Tolerances for comparing spice-rs against references.
+#
+# Don't loosen these to make a test pass: a loosened tolerance hides real
+# numerical bugs. CI fails a PR that changes this file unless the owner adds
+# the approved-reference-change label.
+#
+# A value passes when |actual - expected| <= abs + rel * scale, where scale is
+# |expected| for DC and AC, and the signal's full-scale value (max |expected|
+# over the run) for transient.
+
+[dc]
+# Operating points against ngspice golden data.
+rel = 1e-6
+abs_v = 1e-9   # volts
+abs_i = 1e-12  # amps
+
+[ac]
+rel = 1e-6
+abs = 1e-12
+freq_rel = 1e-9  # sweep points must be the same frequencies ngspice used
+
+[tran]
+# Transient against ngspice golden data, after linear interpolation of the
+# simulator's waveform onto ngspice's time points.
+rel = 2e-3     # of full scale
+abs = 1e-9
+time_rel = 1e-9  # simulation must start at 0 and reach tstop within this
+
+[analytic]
+# Hand-computable circuits against closed-form answers.
+dc_rel = 1e-9          # linear DC
+diode_v_abs = 1e-6     # volts, diode operating point vs a Shockley solve
+diode_i_rel = 1e-6     # diode branch current vs the same solve
+tran_full_scale = 2e-3 # RC and RLC step responses, fraction of full scale
+ac_rel = 1e-6          # AC vs the closed-form transfer function
+
+[properties]
+# Physical laws on random linear resistor networks.
+kcl_rel = 1e-9           # |sum of currents at a node| vs sum of |currents|
+kvl_rel = 1e-9           # source voltage vs node-voltage difference
+superposition_rel = 1e-9 # vs the largest node voltage
+tellegen_rel = 1e-9      # |sum of branch powers| vs sum of |branch powers|
+
+[parser]
+value_rel = 1e-14  # parse_value results vs exact decimal values

@@ -1,0 +1,16 @@
+[package]
+name = "spice-acceptance"
+description = "End-to-end, differential and property tests for spice-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+spice-analysis = { version = "0.1.0", path = "../../crates/analysis" }
+spice-netlist = { version = "0.1.0", path = "../../crates/netlist" }
+toml = "1.2.3"
+
+[dev-dependencies]
+proptest = "1.12.0"

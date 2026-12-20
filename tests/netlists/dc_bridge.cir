@@ -1,0 +1,10 @@
+Unbalanced Wheatstone bridge
+* golden: v(top) v(a) v(b) i(v1)
+V1 top 0 DC 12
+R1 top a 1k
+R2 top b 2.2k
+R3 a 0 3.3k
+R4 b 0 4.7k
+R5 a b 10k
+.op
+.end

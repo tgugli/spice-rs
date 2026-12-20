@@ -1,0 +1,9 @@
+Diode with emission coefficient and series resistance
+* golden: v(a) v(b) i(v1)
+V1 in 0 DC 3
+R1 in a 220
+D1 a b d1n4148
+R2 b 0 100
+.model d1n4148 D(IS=2.52n RS=0.568 N=1.752)
+.op
+.end

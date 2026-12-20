@@ -1,0 +1,9 @@
+Inductor is a short and capacitor is open at DC
+* golden: v(in) v(a) v(b) i(v1) i(l1)
+V1 in 0 DC 5
+L1 in a 1m
+R1 a b 1k
+C1 b 0 1u
+R2 b 0 1k
+.op
+.end

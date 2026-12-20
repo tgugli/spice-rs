@@ -1,0 +1,11 @@
+Diode bridge rectifier with a DC input
+* golden: v(ac1) v(ac2) v(pos) i(v1)
+V1 ac1 ac2 DC 10
+D1 ac1 pos dmod
+D2 ac2 pos dmod
+D3 0 ac1 dmod
+D4 0 ac2 dmod
+Rload pos 0 1k
+.model dmod D(IS=1e-14 N=1)
+.op
+.end
