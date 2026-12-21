@@ -656,8 +656,10 @@ mod tests {
         let src = "t\nV1 in 0 SIN(0 5 1k)\nD1 in out dm\nR1 out 0 1k\nC1 out 0 10u\n\
                    .model dm D\n.tran 2u 1m\n.end\n";
         assert!(tran(src, &Options::default()).is_ok());
+        // No iterations at all: with one, a short enough step converges at
+        // once from the predicted starting point.
         let o = Options {
-            tran_max_iterations: 1,
+            tran_max_iterations: 0,
             ..Options::default()
         };
         let e = tran(src, &o).unwrap_err();

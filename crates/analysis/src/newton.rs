@@ -159,11 +159,15 @@ pub(crate) fn solve(
         damping,
     } = *p;
     let n = c.u.len();
-    let linear_solve = |eval: &[f64]| -> Result<Vec<f64>, NewtonError> {
-        let mut sys = System::new(n);
-        for l in lin {
-            l.stamp(&mut sys);
-        }
+    // The linear part is the same in every iteration: stamp it once, and
+    // go back to it before stamping each new linearization.
+    let mut sys = System::new(n);
+    for l in lin {
+        l.stamp(&mut sys);
+    }
+    let linear_part = sys.mark();
+    let mut linear_solve = |eval: &[f64]| -> Result<Vec<f64>, NewtonError> {
+        sys.reset(&linear_part);
         for (d, slot, _) in c.nonlinear() {
             d.load(&mut sys, &eval[slot]);
         }

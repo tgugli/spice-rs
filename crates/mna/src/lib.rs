@@ -2,13 +2,14 @@
 //!
 //! [`System`] holds an MNA system as stamped, with stamping helpers in which
 //! `None` stands for ground (ground has no row or column). [`solve`] solves
-//! it with a sparse LU factorization (`faer`'s left-looking simplicial LU,
-//! after a COLAMD fill-reducing column ordering, with partial pivoting) and
-//! refuses to return an answer it can't vouch for:
+//! it with a sparse LU factorization (left-looking, after an AMD
+//! fill-reducing column ordering of `A + A^T`, with threshold partial
+//! pivoting that prefers the diagonal) and refuses to return an answer it
+//! can't vouch for:
 //!
 //! - rows and columns are equilibrated by powers of two (exact), so badly
 //!   scaled but well-posed circuits (milliohms next to megohms) factor well;
-//! - partial pivoting, with a pivot that is zero or at roundoff level
+//! - pivoting, with a pivot that is zero or at roundoff level
 //!   reported as [`SolveError::Singular`], naming the unknown whose column
 //!   was being eliminated;
 //! - iterative refinement, with the residual computed in double-double from
@@ -34,12 +35,8 @@ use std::fmt;
 use std::sync::OnceLock;
 
 use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::perm::PermRef;
-use faer::reborrow::ReborrowMut;
-use faer::sparse::linalg::lu::simplicial::{self, SimplicialLu};
-use faer::sparse::linalg::{colamd, triangular_solve, LuError};
+use faer::sparse::linalg::amd;
 use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
-use faer::{Conj, MatMut, Par};
 
 /// The largest accepted 1-norm condition number of the equilibrated matrix.
 /// Refinement converges while `condition * f64::EPSILON` is well below 1
@@ -184,6 +181,16 @@ pub struct System {
     dense: OnceLock<Matrix>,
 }
 
+/// A point to return a [`System`] to: see [`System::mark`].
+#[derive(Debug, Clone)]
+pub struct Mark {
+    n: usize,
+    terms: usize,
+    groups: usize,
+    rhs_terms: usize,
+    rhs: Vec<f64>,
+}
+
 /// One stamped matrix term: `val * x[col]` in equation `row`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Term {
@@ -215,6 +222,41 @@ impl System {
             rhs_terms: Vec::new(),
             dense: OnceLock::new(),
         }
+    }
+
+    /// The system as stamped so far, to come back to with
+    /// [`System::reset`]: Newton iterations stamp the same linear part and
+    /// then a different linearization of the nonlinear devices each time.
+    pub fn mark(&self) -> Mark {
+        Mark {
+            n: self.n,
+            terms: self.terms.len(),
+            groups: self.groups.len(),
+            rhs_terms: self.rhs_terms.len(),
+            rhs: self.rhs.clone(),
+        }
+    }
+
+    /// Undo every stamp since `mark` was taken, so the system is exactly
+    /// (bit for bit) what it was then.
+    ///
+    /// # Panics
+    ///
+    /// If `mark` wasn't taken from this system, or stamps before it were
+    /// undone since.
+    pub fn reset(&mut self, mark: &Mark) {
+        assert!(
+            mark.n == self.n
+                && mark.terms <= self.terms.len()
+                && mark.groups <= self.groups.len()
+                && mark.rhs_terms <= self.rhs_terms.len(),
+            "a mark from another system"
+        );
+        self.terms.truncate(mark.terms);
+        self.groups.truncate(mark.groups);
+        self.rhs_terms.truncate(mark.rhs_terms);
+        self.rhs.copy_from_slice(&mark.rhs);
+        self.dense.take();
     }
 
     /// The number of unknowns.
@@ -387,7 +429,7 @@ impl System {
 /// assembled matrix, and the column ordering for that matrix. Newton
 /// iterations and time steps restamp the same devices in the same order,
 /// so consecutive systems almost always share a pattern; reusing it skips
-/// the sort in [`System::assemble`] and the COLAMD ordering, and gives
+/// the sort in [`System::assemble`] and the AMD ordering, and gives
 /// exactly the same matrix and ordering (see [`Pattern::assemble`]).
 #[derive(Debug, Clone, PartialEq)]
 struct Pattern {
@@ -455,9 +497,16 @@ impl Pattern {
     }
 }
 
+/// What [`solve`] keeps from the last system it solved on this thread:
+/// its pattern, and its factorization to replay on the next one (see
+/// [`SparseLu::refactor`]).
+struct Cache {
+    pattern: Pattern,
+    lu: Option<SparseLu>,
+}
+
 thread_local! {
-    /// The pattern of the last system [`solve`] factored on this thread.
-    static LAST_PATTERN: RefCell<Option<Pattern>> = const { RefCell::new(None) };
+    static LAST: RefCell<Option<Cache>> = const { RefCell::new(None) };
 }
 
 /// A double-double accumulator.
@@ -629,9 +678,15 @@ impl Factorization for Lu {
     }
 }
 
-/// A COLAMD fill-reducing column ordering. It depends only on where a
-/// matrix has entries, not on their values, so a system with the same
-/// structure as an earlier one reuses its ordering (see [`Pattern`]).
+/// A fill-reducing column ordering: approximate minimum degree on the
+/// pattern of `A + A^T`, as KLU uses for circuit matrices. MNA matrices are
+/// structurally almost symmetric, and an ordering for `A + A^T` keeps a node
+/// that many devices share (a supply rail, a common input) to the end, so
+/// its row doesn't fill in. (COLAMD, which orders for `A^T A`, sees such a
+/// row as a clique of every column it touches, and a circuit of N branches
+/// on one node fills in as N^2.) It depends only on where a matrix has
+/// entries, not on their values, so a system with the same structure as an
+/// earlier one reuses its ordering (see [`Pattern`]).
 #[derive(Debug, Clone, PartialEq)]
 struct Ordering {
     perm: Vec<usize>,
@@ -644,12 +699,13 @@ impl Ordering {
         let mut perm = vec![0usize; n];
         let mut perm_inv = vec![0usize; n];
         let nnz = a.row_idx.len();
-        let mut mem = MemBuffer::new(colamd::order_scratch::<usize>(n, n, nnz));
-        colamd::order(
+        // AMD forms the pattern of A + A^T itself from the whole of A.
+        let mut mem = MemBuffer::new(amd::order_scratch::<usize>(n, nnz));
+        amd::order(
             &mut perm,
             &mut perm_inv,
             a.as_faer().symbolic(),
-            colamd::Control::default(),
+            amd::Control::default(),
             MemStack::new(&mut mem),
         )
         .unwrap_or_else(|e| panic!("sparse LU ordering failed: {e:?}"));
@@ -657,122 +713,331 @@ impl Ordering {
     }
 }
 
-/// A sparse LU factorization `P A Q = L U`: `Q` is a COLAMD fill-reducing
-/// column ordering and `P` comes from partial pivoting, as in the dense
-/// [`Lu`]. Step `j` eliminates unknown `col_perm[j]`.
-struct SparseLu<'o> {
-    lu: SimplicialLu<usize, f64>,
-    row_perm: Vec<usize>,
-    row_perm_inv: Vec<usize>,
-    order: &'o Ordering,
+/// How much smaller than the largest candidate a pivot on the diagonal may
+/// be and still be preferred to it (KLU's default). Taking the diagonal
+/// keeps the factorization close to the fill the ordering planned for; the
+/// growth it allows is bounded by `1 / PIVOT_TOLERANCE` per step, and
+/// refinement, the condition estimate and the error bound still check every
+/// answer.
+const PIVOT_TOLERANCE: f64 = 1e-3;
+
+/// A sparse LU factorization `P A Q = L U` (left-looking, Gilbert-Peierls):
+/// `Q` is the fill-reducing [`Ordering`], and `P` comes from threshold
+/// partial pivoting with a preference for the diagonal. Step `j` eliminates
+/// unknown `col_perm[j]` with pivot row `pivot_row[j]`.
+///
+/// Every operation of a factorization is recorded in the order it was done,
+/// so the next matrix with the same structure can be factored again by
+/// replaying them ([`SparseLu::refactor`]) without the symbolic work. The
+/// replay checks at every step that the pivoting rule picks the same row as
+/// before; where it does, the replay has done exactly the operations a
+/// fresh factorization would, so the factors are the same bit for bit.
+#[derive(Debug, Clone)]
+struct SparseLu {
+    n: usize,
+    col_perm: Vec<usize>,
+    /// Per step, the original row of its pivot; per original row, its step.
+    pivot_row: Vec<usize>,
+    row_step: Vec<usize>,
+    /// Per step `j`, the pivot candidates (rows not yet pivoted that column
+    /// `j` reaches), in the order they were found: `cand[cand_ptr[j]..
+    /// cand_ptr[j + 1]]`, original rows. Every candidate but the pivot is an
+    /// entry of `L`, with its value in `l_val` at the same position (the
+    /// pivot's slot holds 1).
+    cand_ptr: Vec<usize>,
+    cand: Vec<usize>,
+    l_val: Vec<f64>,
+    /// The candidates as steps (each row's step), for the solves.
+    cand_step: Vec<usize>,
+    /// Per step `j`, the earlier steps `k` whose `L` column updated column
+    /// `j`, in the (topological) order they were applied: `u_step[u_ptr[j]..
+    /// u_ptr[j + 1]]`, with `U[k, j]` in `u_val`.
+    u_ptr: Vec<usize>,
+    u_step: Vec<usize>,
+    u_val: Vec<f64>,
+    /// `U[j, j]`.
+    u_diag: Vec<f64>,
 }
 
-impl<'o> SparseLu<'o> {
-    /// Factor with partial pivoting, eliminating columns in `order`, which
-    /// must be [`Ordering::of`] a matrix with the structure of `a`. A pivot
-    /// at or below `SINGULAR_PIVOT * (largest entry of that column of A)`
-    /// is singular, exactly as in [`Lu::factor`]; the error names the
-    /// unknown whose column it is.
-    fn factor(a: &Csc, order: &'o Ordering) -> Result<SparseLu<'o>, SolveError> {
-        let n = a.n;
-        let af = a.as_faer();
-        let col_perm = &order.perm;
-        let mut mem = MemBuffer::new(simplicial::factorize_simplicial_numeric_lu_scratch::<
-            usize,
-            f64,
-        >(n, n));
-        let mut lu = SimplicialLu::new();
-        let mut row_perm = vec![0usize; n];
-        let mut row_perm_inv = vec![0usize; n];
-        match simplicial::factorize_simplicial_numeric_lu(
-            &mut row_perm,
-            &mut row_perm_inv,
-            &mut lu,
-            af,
-            PermRef::new_checked(col_perm, &order.perm_inv, n),
-            MemStack::new(&mut mem),
-        ) {
-            Ok(()) => {}
-            // No candidate pivot at all in step j: the remaining part of
-            // that column is structurally zero. (If an earlier pivot was
-            // numerically zero, the check below would have named that
-            // unknown instead; either way the matrix is singular.)
-            Err(LuError::SymbolicSingular { index }) => {
-                return Err(SolveError::Singular {
-                    index: col_perm[index],
-                })
-            }
-            Err(LuError::Generic(e)) => panic!("sparse LU factorization failed: {e:?}"),
+/// Which candidate the pivoting rule takes among `cand` (positions into
+/// it), with values `x[row]`: the diagonal row `diag` if it has one that is
+/// at least `PIVOT_TOLERANCE` of the largest and not itself at roundoff
+/// level (`floor`), otherwise the first of the largest. NaN counts as
+/// largest, so it is picked and then refused as a pivot.
+fn choose_pivot(cand: &[usize], x: &[f64], diag: usize, floor: f64) -> Option<usize> {
+    let mut best: Option<(usize, f64)> = None;
+    let mut diag_at = None;
+    for (p, &r) in cand.iter().enumerate() {
+        let v = x[r].abs();
+        if r == diag {
+            diag_at = Some((p, v));
         }
-
-        // The factorization doesn't stop at a zero or roundoff-level pivot
-        // (it divides by it), so check every pivot, in elimination order:
-        // the first bad one is where elimination broke down, and pivots
-        // before it are unaffected by what came after.
-        let u = lu.u_factor_unsorted();
-        for (j, &c) in col_perm.iter().enumerate() {
-            let pivot = u
-                .row_idx_of_col(j)
-                .zip(u.val_of_col(j))
-                .find(|&(i, _)| i == j)
-                .map_or(0.0, |(_, v)| v.abs());
-            let colmax = a.col(c).fold(0.0_f64, |m, (_, v)| m.max(v.abs()));
-            if !(pivot > 0.0 && pivot > SINGULAR_PIVOT * colmax) {
-                return Err(SolveError::Singular { index: c });
-            }
+        match best {
+            Some((_, b)) if !(v > b || v.is_nan()) || b.is_nan() => {}
+            _ => best = Some((p, v)),
         }
-        Ok(SparseLu {
-            lu,
-            row_perm,
-            row_perm_inv,
-            order,
-        })
+    }
+    let (p_max, max) = best?;
+    match diag_at {
+        Some((p, v)) if v >= PIVOT_TOLERANCE * max && v > floor => Some(p),
+        _ => Some(p_max),
     }
 }
 
-impl Factorization for SparseLu<'_> {
-    // These are faer's `SimplicialLu::solve_in_place_with_conj` and
-    // `solve_transpose_in_place_with_conj`, step for step: the same
-    // triangular solves, on the same factors, in the same order, so the
-    // same floating-point operations. Only the row permutations, which copy
-    // values exactly, are done here, without the scratch matrix and generic
-    // dispatch faer's take (a large share of a solve on small circuits).
+impl SparseLu {
+    /// Factor `a`, eliminating columns in `order`, which must be
+    /// [`Ordering::of`] a matrix with the structure of `a`. A pivot at or
+    /// below `SINGULAR_PIVOT * (largest entry of that column of A)` is
+    /// singular, exactly as in [`Lu::factor`], and so is a column with no
+    /// candidate at all; the error names the unknown whose column it is,
+    /// at the first step where elimination broke down.
+    fn factor(a: &Csc, order: &Ordering) -> Result<SparseLu, SolveError> {
+        let n = a.n;
+        const NONE: usize = usize::MAX;
+        let mut lu = SparseLu {
+            n,
+            col_perm: order.perm.clone(),
+            pivot_row: vec![NONE; n],
+            row_step: vec![NONE; n],
+            cand_ptr: Vec::with_capacity(n + 1),
+            cand: Vec::new(),
+            l_val: Vec::new(),
+            cand_step: Vec::new(),
+            u_ptr: Vec::with_capacity(n + 1),
+            u_step: Vec::new(),
+            u_val: Vec::new(),
+            u_diag: vec![0.0; n],
+        };
+        lu.cand_ptr.push(0);
+        lu.u_ptr.push(0);
+        // Dense work column by original row, and which rows it holds.
+        let mut x = vec![0.0; n];
+        let mut touched = vec![false; n];
+        let mut rows: Vec<usize> = Vec::new();
+        // Depth-first search over earlier steps, for the topological order
+        // of the updates: `visited` marks steps, `stack` holds (step,
+        // position in its candidate list), `post` collects the postorder.
+        let mut visited = vec![false; n];
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        let mut post: Vec<usize> = Vec::new();
+        for j in 0..n {
+            let c = lu.col_perm[j];
+            let range = a.col_ptr[c]..a.col_ptr[c + 1];
+            let mut colmax = 0.0_f64;
+            post.clear();
+            // Unpivoted rows of this column, in the order they are reached.
+            let start = lu.cand.len();
+            for k in range.clone() {
+                let r = a.row_idx[k];
+                let v = a.val[k];
+                colmax = colmax.max(v.abs());
+                x[r] = v;
+                if !touched[r] {
+                    touched[r] = true;
+                    rows.push(r);
+                }
+                let s = lu.row_step[r];
+                if s == NONE {
+                    continue;
+                }
+                if visited[s] {
+                    continue;
+                }
+                visited[s] = true;
+                stack.push((s, lu.cand_ptr[s]));
+                while let Some(&mut (s, ref mut pos)) = stack.last_mut() {
+                    let end = lu.cand_ptr[s + 1];
+                    let mut pushed = false;
+                    while *pos < end {
+                        let r = lu.cand[*pos];
+                        *pos += 1;
+                        if !touched[r] {
+                            touched[r] = true;
+                            rows.push(r);
+                        }
+                        let t = lu.row_step[r];
+                        if t != NONE && t != s && !visited[t] {
+                            visited[t] = true;
+                            stack.push((t, lu.cand_ptr[t]));
+                            pushed = true;
+                            break;
+                        }
+                    }
+                    if !pushed {
+                        stack.pop();
+                        post.push(s);
+                    }
+                }
+            }
+            // Apply the updates in topological order (reverse postorder).
+            for &k in post.iter().rev() {
+                visited[k] = false;
+                let xk = x[lu.pivot_row[k]];
+                lu.u_step.push(k);
+                lu.u_val.push(xk);
+                for p in lu.cand_ptr[k]..lu.cand_ptr[k + 1] {
+                    let r = lu.cand[p];
+                    if r != lu.pivot_row[k] {
+                        x[r] -= lu.l_val[p] * xk;
+                    }
+                }
+            }
+            lu.u_ptr.push(lu.u_step.len());
+            for &r in &rows {
+                if lu.row_step[r] == NONE {
+                    lu.cand.push(r);
+                }
+            }
+            let floor = SINGULAR_PIVOT * colmax;
+            let pivot = choose_pivot(&lu.cand[start..], &x, c, floor)
+                .map(|p| lu.cand[start + p])
+                .filter(|&r| x[r].abs() > 0.0 && x[r].abs() > floor);
+            let Some(pr) = pivot else {
+                return Err(SolveError::Singular { index: c });
+            };
+            let d = x[pr];
+            lu.u_diag[j] = d;
+            lu.pivot_row[j] = pr;
+            lu.row_step[pr] = j;
+            for p in start..lu.cand.len() {
+                let r = lu.cand[p];
+                lu.l_val.push(if r == pr { 1.0 } else { x[r] / d });
+            }
+            lu.cand_ptr.push(lu.cand.len());
+            for &r in &rows {
+                x[r] = 0.0;
+                touched[r] = false;
+            }
+            rows.clear();
+        }
+        lu.cand_step = lu.cand.iter().map(|&r| lu.row_step[r]).collect();
+        Ok(lu)
+    }
+
+    /// Factor `a`, which has the structure of the matrix this was factored
+    /// from, by replaying the recorded operations. Returns `Ok(false)`,
+    /// leaving `self` unusable, as soon as the pivoting rule picks a
+    /// different row than last time, so the caller factors afresh; a
+    /// singular pivot is the same error a fresh factorization gives, since
+    /// everything up to it was the same.
+    fn refactor(&mut self, a: &Csc) -> Result<bool, SolveError> {
+        let n = self.n;
+        debug_assert_eq!(a.n, n);
+        let mut x = vec![0.0; n];
+        for j in 0..n {
+            let c = self.col_perm[j];
+            let mut colmax = 0.0_f64;
+            for k in a.col_ptr[c]..a.col_ptr[c + 1] {
+                let v = a.val[k];
+                colmax = colmax.max(v.abs());
+                x[a.row_idx[k]] = v;
+            }
+            for p in self.u_ptr[j]..self.u_ptr[j + 1] {
+                let k = self.u_step[p];
+                let pk = self.pivot_row[k];
+                let xk = x[pk];
+                self.u_val[p] = xk;
+                for q in self.cand_ptr[k]..self.cand_ptr[k + 1] {
+                    let r = self.cand[q];
+                    if r != pk {
+                        x[r] -= self.l_val[q] * xk;
+                    }
+                }
+            }
+            let cand = &self.cand[self.cand_ptr[j]..self.cand_ptr[j + 1]];
+            let floor = SINGULAR_PIVOT * colmax;
+            let pr = self.pivot_row[j];
+            if choose_pivot(cand, &x, c, floor).map(|p| cand[p]) != Some(pr) {
+                return Ok(false);
+            }
+            let d = x[pr];
+            if !(d.abs() > 0.0 && d.abs() > floor) {
+                return Err(SolveError::Singular { index: c });
+            }
+            self.u_diag[j] = d;
+            for q in self.cand_ptr[j]..self.cand_ptr[j + 1] {
+                let r = self.cand[q];
+                self.l_val[q] = if r == pr { 1.0 } else { x[r] / d };
+            }
+            // Clear every row this column touched: its own entries and
+            // everything its updates reached are its candidates or rows
+            // already pivoted (the pivots of its updates).
+            for k in a.col_ptr[c]..a.col_ptr[c + 1] {
+                x[a.row_idx[k]] = 0.0;
+            }
+            for p in self.u_ptr[j]..self.u_ptr[j + 1] {
+                x[self.pivot_row[self.u_step[p]]] = 0.0;
+            }
+            for &r in &self.cand[self.cand_ptr[j]..self.cand_ptr[j + 1]] {
+                x[r] = 0.0;
+            }
+        }
+        Ok(true)
+    }
+
+    /// The number of entries in `L` (with its unit diagonal) and `U`.
+    #[cfg(test)]
+    fn nnz(&self) -> (usize, usize) {
+        (self.cand.len(), self.u_step.len() + self.n)
+    }
+}
+
+impl Factorization for SparseLu {
     fn solve(&self, b: &[f64]) -> Vec<f64> {
-        let n = b.len();
-        let mut x: Vec<f64> = self.row_perm.iter().map(|&p| b[p]).collect();
-        let mut xm = MatMut::from_column_major_slice_mut(&mut x, n, 1);
-        triangular_solve::solve_unit_lower_triangular_in_place(
-            self.lu.l_factor_unsorted(),
-            Conj::No,
-            xm.rb_mut(),
-            Par::Seq,
-        );
-        triangular_solve::solve_upper_triangular_in_place(
-            self.lu.u_factor_unsorted(),
-            Conj::No,
-            xm,
-            Par::Seq,
-        );
-        self.order.perm_inv.iter().map(|&p| x[p]).collect()
+        let n = self.n;
+        // y = P b, then L y' = y (L's column k updates the rows below).
+        let mut y: Vec<f64> = self.pivot_row.iter().map(|&r| b[r]).collect();
+        for k in 0..n {
+            let yk = y[k];
+            for q in self.cand_ptr[k]..self.cand_ptr[k + 1] {
+                let s = self.cand_step[q];
+                if s != k {
+                    y[s] -= self.l_val[q] * yk;
+                }
+            }
+        }
+        // U z = y', by columns from the last; then x = Q z.
+        for j in (0..n).rev() {
+            let zj = y[j] / self.u_diag[j];
+            y[j] = zj;
+            for p in self.u_ptr[j]..self.u_ptr[j + 1] {
+                y[self.u_step[p]] -= self.u_val[p] * zj;
+            }
+        }
+        let mut x = vec![0.0; n];
+        for (j, &c) in self.col_perm.iter().enumerate() {
+            x[c] = y[j];
+        }
+        x
     }
 
     fn solve_transpose(&self, b: &[f64]) -> Vec<f64> {
-        let n = b.len();
-        let mut x: Vec<f64> = self.order.perm.iter().map(|&p| b[p]).collect();
-        let mut xm = MatMut::from_column_major_slice_mut(&mut x, n, 1);
-        triangular_solve::solve_upper_triangular_transpose_in_place(
-            self.lu.u_factor_unsorted(),
-            Conj::No,
-            xm.rb_mut(),
-            Par::Seq,
-        );
-        triangular_solve::solve_unit_lower_triangular_transpose_in_place(
-            self.lu.l_factor_unsorted(),
-            Conj::No,
-            xm,
-            Par::Seq,
-        );
-        self.row_perm_inv.iter().map(|&p| x[p]).collect()
+        let n = self.n;
+        // A^T = Q^-T U^T L^T P^-T: w = Q^T b, U^T w' = w, L^T v = w',
+        // x = P^T v.
+        let mut w: Vec<f64> = self.col_perm.iter().map(|&c| b[c]).collect();
+        for j in 0..n {
+            let mut s = w[j];
+            for p in self.u_ptr[j]..self.u_ptr[j + 1] {
+                s -= self.u_val[p] * w[self.u_step[p]];
+            }
+            w[j] = s / self.u_diag[j];
+        }
+        for k in (0..n).rev() {
+            let mut s = w[k];
+            for q in self.cand_ptr[k]..self.cand_ptr[k + 1] {
+                let t = self.cand_step[q];
+                if t != k {
+                    s -= self.l_val[q] * w[t];
+                }
+            }
+            w[k] = s;
+        }
+        let mut x = vec![0.0; n];
+        for (k, &r) in self.pivot_row.iter().enumerate() {
+            x[r] = w[k];
+        }
+        x
     }
 }
 
@@ -851,35 +1116,59 @@ fn pow2_recip(m: f64) -> f64 {
 /// Solve `A x = b`, or say why the answer can't be trusted. See the module
 /// documentation for the checks.
 ///
-/// The matrix structure and column ordering of the last system solved on
-/// this thread are kept, and reused when the next system was stamped with
-/// exactly the same structure (checked term by term), as Newton iterations
-/// and transient time steps are. The result is the same, bit for bit, as
-/// assembling and ordering from scratch: only work that depends on the
-/// structure alone is skipped. Every check above still runs on every call.
+/// The matrix structure, column ordering and factorization of the last
+/// system solved on this thread are kept, and reused when the next system
+/// was stamped with exactly the same structure (checked term by term), as
+/// Newton iterations and transient time steps are: the factorization is
+/// replayed on the new values, and done afresh if the pivoting rule picks
+/// a different row anywhere. The result is the same, bit for bit, as
+/// assembling, ordering and factoring from scratch: only work that depends
+/// on the structure and pivot sequence alone is skipped. Every check above
+/// still runs on every call.
 pub fn solve(sys: &System) -> Result<Solution, SolveError> {
     if sys.n == 0 {
         return Err(SolveError::Empty);
     }
-    let pattern = LAST_PATTERN
-        .with(|last| last.borrow_mut().take())
-        .filter(|p| p.matches(sys))
-        .unwrap_or_else(|| Pattern::of(sys));
-    let result = solve_with(sys, pattern.assemble(sys), |a: &Csc| {
+    let (pattern, last_lu) = match LAST.with(|last| last.borrow_mut().take()) {
+        Some(c) if c.pattern.matches(sys) => (c.pattern, c.lu),
+        _ => (Pattern::of(sys), None),
+    };
+    let (result, lu) = solve_with(sys, pattern.assemble(sys), |a: &Csc| {
+        if let Some(mut lu) = last_lu {
+            if lu.refactor(a)? {
+                return Ok(lu);
+            }
+        }
         SparseLu::factor(a, &pattern.order)
     });
-    LAST_PATTERN.with(|last| *last.borrow_mut() = Some(pattern));
+    LAST.with(|last| *last.borrow_mut() = Some(Cache { pattern, lu }));
     result.map(|(solution, _)| solution)
 }
+
+/// A checked answer with its column scales (see [`solve_with`]), or why
+/// there is none.
+type Checked = Result<(Solution, Vec<f64>), SolveError>;
 
 /// The checks of [`solve`] around a given factorization of the
 /// equilibrated matrix. `a` is the assembled matrix of `sys`. Also returns
 /// the column scales, which turn the answer into the equilibrated units the
-/// error bound is relative to.
+/// error bound is relative to, and the factorization, if there was one.
 fn solve_with<F: Factorization>(
     sys: &System,
     a: Csc,
     factor: impl FnOnce(&Csc) -> Result<F, SolveError>,
+) -> (Checked, Option<F>) {
+    let mut lu = None;
+    let result = check_with(sys, a, factor, &mut lu);
+    (result, lu)
+}
+
+/// [`solve_with`], leaving the factorization in `keep`.
+fn check_with<F: Factorization>(
+    sys: &System,
+    a: Csc,
+    factor: impl FnOnce(&Csc) -> Result<F, SolveError>,
+    keep: &mut Option<F>,
 ) -> Result<(Solution, Vec<f64>), SolveError> {
     let n = sys.n;
     let b = sys.rhs.as_slice();
@@ -929,7 +1218,7 @@ fn solve_with<F: Factorization>(
         }
     }
 
-    let lu = factor(&scaled)?;
+    let lu: &F = keep.insert(factor(&scaled)?);
     let solve_scaled = |rhs: &[f64]| -> Vec<f64> {
         let rb: Vec<f64> = rhs.iter().zip(&rs).map(|(v, s)| v * s).collect();
         lu.solve(&rb).iter().zip(&cs).map(|(y, s)| y * s).collect()
@@ -942,10 +1231,14 @@ fn solve_with<F: Factorization>(
     // arithmetic (two nodes joined by a resistor carrying no current) come
     // out bitwise equal instead of an ulp apart.
     let mut last_step = f64::INFINITY;
+    // The last correction computed, if `x` hasn't changed since: it is then
+    // exactly the correction the error estimate below needs.
+    let mut correction = None;
     for _ in 0..MAX_REFINEMENT_STEPS {
         let dx = solve_scaled(&sys.residual(&x));
         let step = dx.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
         if !step.is_finite() || step >= last_step {
+            correction = Some(dx);
             break;
         }
         last_step = step;
@@ -956,11 +1249,12 @@ fn solve_with<F: Factorization>(
             *xi = next;
         }
         if !changed {
+            correction = Some(dx);
             break;
         }
     }
 
-    let condition = scaled.norm1() * inverse_norm1_estimate(n, &lu);
+    let condition = scaled.norm1() * inverse_norm1_estimate(n, lu);
     if condition.is_nan() || condition > MAX_CONDITION {
         return Err(SolveError::IllConditioned { condition });
     }
@@ -983,7 +1277,7 @@ fn solve_with<F: Factorization>(
             error_bound: f64::INFINITY,
         });
     }
-    let correction = solve_scaled(&sys.residual(&x));
+    let correction = correction.unwrap_or_else(|| solve_scaled(&sys.residual(&x)));
     let solver_error = 2.0
         * correction
             .iter()
@@ -1260,7 +1554,7 @@ mod sparse_tests {
     /// [`solve`] with the dense LU in place of the sparse one; every other
     /// step is shared.
     fn solve_with_dense_lu(sys: &System) -> Result<(Solution, Vec<f64>), SolveError> {
-        solve_with(sys, sys.assemble(), |a: &Csc| Lu::factor(&a.to_dense()))
+        solve_with(sys, sys.assemble(), |a: &Csc| Lu::factor(&a.to_dense())).0
     }
 
     /// The sparse path of [`solve`], from scratch: no pattern is reused.
@@ -1270,7 +1564,7 @@ mod sparse_tests {
         }
         let a = sys.assemble();
         let order = Ordering::of(&a);
-        solve_with(sys, a, |a: &Csc| SparseLu::factor(a, &order))
+        solve_with(sys, a, |a: &Csc| SparseLu::factor(a, &order)).0
     }
 
     /// One stamp, on unknowns below `n` (`None` is ground).
@@ -1653,42 +1947,122 @@ mod sparse_tests {
             }
         }
 
-        /// The sparse solves give bit for bit what faer's own solves give.
+        /// Replaying a factorization on new values gives bit for bit the
+        /// factors a fresh factorization gives, or declines; either way
+        /// the solves are the fresh ones.
         #[test]
-        fn sparse_solves_match_faer((n, stamps) in grounded_network()) {
-            let a = build(n, &stamps).assemble();
-            let order = Ordering::of(&a);
-            let lu = SparseLu::factor(&a, &order).unwrap();
-            let b: Vec<f64> = (0..n).map(|i| 1.0 + i as f64 / 7.0).collect();
-            let row_perm = PermRef::new_checked(&lu.row_perm, &lu.row_perm_inv, n);
-            let col_perm = PermRef::new_checked(&order.perm, &order.perm_inv, n);
-            let mut mem = MemBuffer::new(
-                simplicial::solve_in_place_scratch::<usize, f64>(n, 1, Par::Seq).or(
-                    simplicial::solve_transpose_in_place_scratch::<usize, f64>(n, 1, Par::Seq),
-                ),
-            );
-            let mut want = b.clone();
-            lu.lu.solve_in_place_with_conj(
-                row_perm,
-                col_perm,
-                Conj::No,
-                MatMut::from_column_major_slice_mut(&mut want, n, 1),
-                Par::Seq,
-                MemStack::new(&mut mem),
-            );
-            let mut want_t = b.clone();
-            lu.lu.solve_transpose_in_place_with_conj(
-                row_perm,
-                col_perm,
-                Conj::No,
-                MatMut::from_column_major_slice_mut(&mut want_t, n, 1),
-                Par::Seq,
-                MemStack::new(&mut mem),
-            );
-            let to_bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-            prop_assert_eq!(to_bits(&lu.solve(&b)), to_bits(&want));
-            prop_assert_eq!(to_bits(&lu.solve_transpose(&b)), to_bits(&want_t));
+        fn refactoring_is_exact_or_declines(
+            (n, stamps) in grounded_network(),
+            k in magnitude(-6.0, 6.0, true),
+            r in 0usize..14,
+            v in magnitude(-3.0, 3.0, true),
+        ) {
+            let first = build(n, &stamps).assemble();
+            let order = Ordering::of(&first);
+            let lu = SparseLu::factor(&first, &order).unwrap();
+            // Rescaled values keep the pivot sequence; one entry changed
+            // much may not.
+            let mut changed = build(n, &rescaled(&stamps, k)).assemble();
+            let rescaled_a = changed.clone();
+            let at = r % changed.val.len();
+            changed.val[at] *= v;
+            for second in [&first, &rescaled_a, &changed] {
+                let fresh = SparseLu::factor(second, &order);
+                let mut again = lu.clone();
+                match again.refactor(second) {
+                    Ok(true) => {
+                        let fresh = fresh.expect("the replay found no singular pivot");
+                        prop_assert_eq!(
+                            factors(&again),
+                            factors(&fresh)
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(e) => prop_assert_eq!(Err(e), fresh.map(|_| ())),
+                }
+            }
+            prop_assert!(lu.clone().refactor(&first).unwrap());
         }
+
+        /// The sparse factorization's solves and transpose solves are
+        /// backward stable: each answer exactly solves a system within a
+        /// small relative distance of the real one.
+        #[test]
+        fn sparse_solves_are_backward_stable((n, stamps) in grounded_network()) {
+            let a = build(n, &stamps).assemble();
+            let lu = SparseLu::factor(&a, &Ordering::of(&a)).unwrap();
+            let dense = a.to_dense();
+            let mut dense_t = Matrix::zeros(n);
+            for r in 0..n {
+                for c in 0..n {
+                    dense_t.add(c, r, dense.get(r, c));
+                }
+            }
+            let b: Vec<f64> = (0..n).map(|i| 1.0 + i as f64 / 7.0).collect();
+            let inf = |v: &[f64]| v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+            let norm = |m: &Matrix| {
+                (0..n)
+                    .map(|r| (0..n).map(|c| m.get(r, c).abs()).sum::<f64>())
+                    .fold(0.0, f64::max)
+            };
+            for (m, x) in [(&dense, lu.solve(&b)), (&dense_t, lu.solve_transpose(&b))] {
+                let r: Vec<f64> = m.mul(&x).iter().zip(&b).map(|(ax, b)| ax - b).collect();
+                let tol = 1e-11 * (norm(m) * inf(&x) + inf(&b));
+                prop_assert!(inf(&r) <= tol, "residual {:e} > {tol:e}", inf(&r));
+            }
+        }
+    }
+
+    /// A factorization's values and pivot sequence, as bits.
+    fn factors(lu: &SparseLu) -> (Vec<usize>, Vec<u64>, Vec<u64>, Vec<u64>) {
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        (
+            lu.pivot_row.clone(),
+            bits(&lu.l_val),
+            bits(&lu.u_val),
+            bits(&lu.u_diag),
+        )
+    }
+
+    /// N branches hanging off one shared node, as N rectifiers on one
+    /// source are: the factorization must fill in linearly, not as N^2.
+    #[test]
+    fn a_shared_node_does_not_fill_in() {
+        let branches = 200;
+        let n = 1 + 2 * branches;
+        let mut s = System::new(n + 1);
+        // A source on node 0 through branch current n.
+        s.branch(Some(0), None, n);
+        s.add_rhs(Some(n), 1.0);
+        for k in 0..branches {
+            let (a, b) = (Some(1 + 2 * k), Some(2 + 2 * k));
+            s.conductance(Some(0), a, 0.1);
+            s.conductance(a, b, 1e-3 * (1 + k % 7) as f64);
+            s.conductance(b, None, 1e-3);
+        }
+        let a = s.assemble();
+        let lu = SparseLu::factor(&a, &Ordering::of(&a)).unwrap();
+        let (l, u) = lu.nnz();
+        let nnz = a.row_idx.len();
+        assert!(l + u <= 3 * nnz, "L {l} + U {u} entries for {nnz} in A");
+        let x = solve(&s).unwrap().x;
+        assert!((x[0] - 1.0).abs() < 1e-12, "{}", x[0]);
+    }
+
+    /// Diagonal pivots are preferred when they are within the tolerance of
+    /// the largest candidate, and refused when they aren't.
+    #[test]
+    fn pivoting_prefers_the_diagonal_within_the_tolerance() {
+        let x = [0.5, 1.0, 1e-4];
+        assert_eq!(choose_pivot(&[0, 1, 2], &x, 0, 0.0), Some(0));
+        assert_eq!(choose_pivot(&[0, 1, 2], &x, 2, 0.0), Some(1));
+        assert_eq!(choose_pivot(&[0, 1, 2], &x, 7, 0.0), Some(1));
+        // A diagonal at roundoff level is never preferred.
+        assert_eq!(choose_pivot(&[0, 1, 2], &x, 0, 0.6), Some(1));
+        // Ties go to the first; NaN is taken (and then refused).
+        assert_eq!(choose_pivot(&[1, 0], &[1.0, 1.0], 7, 0.0), Some(0));
+        assert_eq!(choose_pivot(&[0, 1], &[1.0, f64::NAN], 7, 0.0), Some(1));
+        assert_eq!(choose_pivot(&[], &x, 0, 0.0), None);
     }
 
     #[test]
@@ -1737,6 +2111,23 @@ mod sparse_tests {
         c.add(Some(0), Some(0), 1.0);
         c.add(Some(1), Some(1), 2.0);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn reset_returns_to_the_mark_exactly() {
+        let mut s = System::new(2);
+        s.conductance(Some(0), Some(1), 0.1);
+        s.current(None, Some(0), 0.3);
+        let before = s.clone();
+        let m = s.mark();
+        s.conductance(Some(1), None, 0.7);
+        s.current(None, Some(1), 0.2);
+        s.current(None, Some(0), 1e-17);
+        assert_eq!(s.matrix().get(1, 1), 0.1 + 0.7);
+        s.reset(&m);
+        assert_eq!(s, before);
+        assert_eq!(s.rhs()[0].to_bits(), before.rhs()[0].to_bits());
+        assert_eq!(s.matrix(), before.matrix());
     }
 
     #[test]
