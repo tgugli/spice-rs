@@ -1,0 +1,25 @@
+NMOS level 1 gate sweeps through cutoff, saturation and linear: body effect, inverse mode, RD and RS
+* golden: i(vd1) i(vd2) i(vd3) i(vs4) i(vb) v(d5) v(d5i) i(vdd)
+* A .dc sweep instead of .op: each point is an operating point, and the sweep
+* covers every region. MOSFET .op netlists can't go through generate.sh: in
+* batch mode ngspice-42 prints the level 1 model table after .op with
+* "kf <<NAN, error = 7>>" and "af <<NAN, error = 7>>" (MOS1mAsk has no case
+* for KF and AF), which generate.sh's check for "error" rejects.
+VG g 0 0
+VD1 d1 0 0.5
+M1 d1 g 0 0 nm L=2u W=10u
+VD2 d2 0 4
+M2 d2 g 0 0 nm L=2u W=10u
+VB b 0 -2
+VD3 d3 0 2
+M3 d3 g 0 b nm L=2u W=10u
+VS4 s4 0 1
+M4 0 g s4 b nm W=20u
+VDD vdd 0 5
+R1 vdd d5 10k
+R2 d5 d5i 1
+M5 d5i g 0 0 nr L=1u W=5u
+.model nm NMOS(VTO=0.7 KP=110u GAMMA=0.4 PHI=0.65 LAMBDA=0.04)
+.model nr NMOS(LEVEL=1 VTO=0.5 KP=80u GAMMA=0.5 PHI=0.7 LAMBDA=0.02 RD=50 RS=20 IS=1e-15)
+.dc VG 0 5 0.05
+.end

@@ -1,0 +1,13 @@
+NMOS output curves swept through vds = 0 into inverse mode, with body bias
+* golden: i(vs1) i(vs2) i(vb)
+VD d 0 0
+VS1 d d1 0
+VS2 d d2 0
+VG1 g1 0 3
+VG2 g2 0 1.5
+VB b 0 -2
+M1 d1 g1 0 b nm L=2u W=10u
+M2 d2 g2 0 b nm L=2u W=10u
+.model nm NMOS(VTO=0.7 KP=110u GAMMA=0.4 PHI=0.65 LAMBDA=0.04)
+.dc VD -1.5 5 0.05
+.end
