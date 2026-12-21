@@ -53,13 +53,15 @@
 //! so that circuit solves (a 1e-12 S difference anywhere else).
 //!
 //! - DC: Newton-Raphson on `vbe` and `vbc`, starting at `vbe = vcrit`,
-//!   `vbc = 0`, each limited with ngspice-42's `pnjlim` ([`pnjlim`]).
+//!   `vbc = 0`, each limited with the shared
+//!   [`pnjlim`](crate::device::pnjlim) (SPICE3's step, ngspice-42's reverse
+//!   floor), using the plain thermal voltage as ngspice's BJT does.
 //! - AC: the small-signal conductances at the operating point. No junction
 //!   or diffusion capacitance yet.
 //! - Transient: as at DC, at each time point, starting from the last
 //!   accepted point. No charge storage yet.
 
-use crate::device::{reject_extras, voltage};
+use crate::device::{pnjlim, reject_extras, voltage};
 use crate::{
     ac, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear,
     Reactive, Step, Tran, Unknowns, GMIN,
@@ -268,7 +270,7 @@ impl BjtModel {
 /// voltage `vte = n vt`: `is (exp(v / vte) - 1)` down to `-3 vte`, and
 /// ngspice's `-is (1 + (3 vte / (e v))^3)` below, which meets it there in
 /// value and slope. Either is infinite if `exp` overflows; callers keep `v`
-/// bounded with [`pnjlim`].
+/// bounded with [`pnjlim`](crate::device::pnjlim).
 pub fn junction(is: f64, vte: f64, v: f64) -> (f64, f64) {
     if v >= -3.0 * vte {
         let e = (v / vte).exp();
@@ -322,46 +324,6 @@ impl OpPoint {
             [-gmu, gpi + gmu, -gpi],
             [-go, -gpi - gm, gpi + gm + go],
         ]
-    }
-}
-
-/// ngspice-42's junction voltage limiting (`DEVpnjlim`), with `vt` the
-/// plain thermal voltage: a forward step above `vcrit` and more than `2 vt`
-/// from the previous evaluation point `vold` is followed logarithmically,
-/// and a reverse step is held to `-vold - 1` from a forward-biased point or
-/// `2 vold - 1` from a reverse-biased one. Returns the voltage to evaluate
-/// at, and whether it was limited.
-pub fn pnjlim(vnew: f64, vold: f64, vt: f64, vcrit: f64) -> (f64, bool) {
-    if vnew > vcrit && (vnew - vold).abs() > 2.0 * vt {
-        if vold > 0.0 {
-            let arg = (vnew - vold) / vt;
-            let v = if arg > 0.0 {
-                vold + vt * (2.0 + (arg - 2.0).ln())
-            } else {
-                vold - vt * (2.0 + (2.0 - arg).ln())
-            };
-            (v, true)
-        } else if vnew > 0.0 {
-            (vt * (vnew / vt).ln(), true)
-        } else {
-            // Only reachable when IS is so large that vcrit is negative:
-            // the log needs a positive voltage (ngspice would take the log
-            // of a non-positive number here).
-            (vnew, false)
-        }
-    } else if vnew < 0.0 {
-        let floor = if vold > 0.0 {
-            -vold - 1.0
-        } else {
-            2.0 * vold - 1.0
-        };
-        if vnew < floor {
-            (floor, true)
-        } else {
-            (vnew, false)
-        }
-    } else {
-        (vnew, false)
     }
 }
 
@@ -767,33 +729,6 @@ mod tests {
     }
 
     #[test]
-    fn pnjlim_matches_ngspice() {
-        let vt = thermal_voltage();
-        let vcrit = model("").vcrit();
-        assert!((0.8..0.9).contains(&vcrit), "{vcrit}");
-        // Small steps and steps below vcrit are unchanged.
-        assert_eq!(pnjlim(0.5, 0.0, vt, vcrit), (0.5, false));
-        assert_eq!(pnjlim(vcrit + vt, vcrit, vt, vcrit), (vcrit + vt, false));
-        // A big forward step from forward bias: vold + vt (2 + ln(arg - 2)).
-        let (v, limited) = pnjlim(10.0, 0.8, vt, vcrit);
-        let arg = 9.2 / vt;
-        assert!(limited && (v - (0.8 + vt * (2.0 + (arg - 2.0).ln()))).abs() < 1e-15);
-        // A big step down that stays above vcrit: vold - vt (2 + ln(2 - arg)).
-        let (v, limited) = pnjlim(1.0, 3.0, vt, vcrit);
-        let arg = -2.0 / vt;
-        assert!(limited && (v - (3.0 - vt * (2.0 + (2.0 - arg).ln()))).abs() < 1e-15);
-        // From reverse bias: vt ln(vnew / vt).
-        let (v, limited) = pnjlim(10.0, -1.0, vt, vcrit);
-        assert!(limited && (v - vt * (10.0 / vt).ln()).abs() < 1e-15);
-        // Reverse steps: held to -vold - 1, or 2 vold - 1.
-        assert_eq!(pnjlim(-10.0, 0.7, vt, vcrit), (-1.7, true));
-        assert_eq!(pnjlim(-10.0, -1.0, vt, vcrit), (-3.0, true));
-        assert_eq!(pnjlim(-0.5, 0.7, vt, vcrit), (-0.5, false));
-        // A vcrit below zero never takes the log of a non-positive voltage.
-        assert_eq!(pnjlim(0.0, -0.5, vt, -0.1), (0.0, false));
-    }
-
-    #[test]
     fn model_parameters_are_checked() {
         let n = |p: &str| parse(&format!(".model qm PNP{p}")).models["qm"].clone();
         let m = BjtModel::from_model(&n("(IS=1f BF=50 VA=40 IK=10m C2=1e-14 RB=100)")).unwrap();
@@ -911,11 +846,14 @@ mod tests {
         let mut eval = [0.0; 2];
         nl.dc_start(&mut eval);
         assert_eq!(eval, [model("").vcrit(), 0.0]);
-        // A wild iterate: vbe = 5 is followed logarithmically and vbc = -20
-        // is held to -1, and that counts as limited.
+        // A wild iterate: vbe = 5 is followed logarithmically from vcrit,
+        // with the plain thermal voltage, and vbc = -20 is held to -1; that
+        // counts as limited.
+        let (vt, vcrit) = (thermal_voltage(), model("").vcrit());
         let x = [25.0, 5.0];
         assert!(nl.limit(&x, &mut eval));
-        assert!(eval[0] < 1.1 && eval[0] > model("").vcrit());
+        let want = vcrit + vt * (1.0 + (5.0 - vcrit) / vt).ln();
+        assert!((eval[0] - want).abs() < 1e-15, "{} vs {want}", eval[0]);
         assert_eq!(eval[1], -1.0);
         // A small step is not limited.
         let mut eval = [0.7, -1.0];

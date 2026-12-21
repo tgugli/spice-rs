@@ -95,8 +95,7 @@ mod tests {
 
     #[test]
     fn stubs_refuse_with_the_line() {
-        let n =
-            spice_netlist::parse("t\nR1 a 0 1k\nM1 d g 0 0 mm\n.model mm NMOS\n.end\n").unwrap();
+        let n = spice_netlist::parse("t\nR1 a 0 1k\nS1 a 0 c 0 sm\n.model sm SW\n.end\n").unwrap();
         let node = |_: &str| None;
         let b = Build::new(&n, &node);
         for (e, line) in n.elements[1..].iter().zip([3]) {
@@ -109,10 +108,10 @@ mod tests {
                 Ok(_) => panic!("{} was built", e.name),
             }
         }
-        let e = check_model("mm", &n.models["mm"]).unwrap_err();
+        let e = check_model("sm", &n.models["sm"]).unwrap_err();
         assert_eq!(
             e.to_string(),
-            "line 4: model mm: type NMOS is not supported yet"
+            "line 4: model sm: type SW is not supported yet"
         );
     }
 }
