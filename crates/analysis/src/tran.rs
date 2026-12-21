@@ -69,7 +69,11 @@ const LTE_ABSTOL_V: f64 = 1e-9;
 const LTE_ABSTOL_I: f64 = 1e-12;
 /// Allowed error of linear interpolation between two accepted points,
 /// relative to each reported signal's scale (its largest magnitude so far).
-const INTERP_RELTOL: f64 = 1e-4;
+/// Unlike truncation error this doesn't accumulate from step to step, so it
+/// can sit closer to the acceptance tolerance (2e-3 of full scale): at
+/// 3e-4 the chord error stays under a sixth of it, and the golden
+/// waveforms' worst error is about an eighth.
+const INTERP_RELTOL: f64 = 3e-4;
 /// Absolute floor of the allowed interpolation error: volts for node
 /// voltages, amps for branch currents.
 const INTERP_ABSTOL_V: f64 = 1e-9;
