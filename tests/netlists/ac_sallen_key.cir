@@ -1,0 +1,10 @@
+Sallen-Key low-pass, 1 kHz Butterworth, E as the gain-1.586 amplifier
+* golden: v(out) v(x)
+V1 in 0 AC 1
+R1 in x 10k
+R2 x y 10k
+C1 x out 15.915n
+C2 y 0 15.915n
+E1 out 0 y 0 1.586
+.ac dec 20 10 100k
+.end

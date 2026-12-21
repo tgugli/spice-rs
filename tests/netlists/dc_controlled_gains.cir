@@ -1,0 +1,13 @@
+Negative and zero gains for E and G
+* golden: v(e_neg) v(e_zero) v(g_neg) v(g_zero) i(e1) i(e2) i(v1)
+V1 c 0 DC 1.5
+E1 e_neg 0 c 0 -2.5
+R1 e_neg 0 1k
+E2 e_zero 0 c 0 0
+R2 e_zero 0 1k
+G1 0 g_neg c 0 -1m
+R3 g_neg 0 2k
+G2 0 g_zero c 0 0
+R4 g_zero 0 2k
+.op
+.end

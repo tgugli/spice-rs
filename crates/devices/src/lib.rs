@@ -5,9 +5,10 @@
 //! documented in its own module:
 //!
 //! - implemented: [`resistor`] (R), [`capacitor`] (C), [`inductor`] (L),
-//!   [`vsource`] (V), [`isource`] (I), [`diode`] (D, `.model D`);
+//!   [`vsource`] (V), [`isource`] (I), [`diode`] (D, `.model D`),
+//!   [`vcvs`] (E), [`vccs`] (G);
 //! - registered, not implemented yet (they refuse the netlist with a
-//!   line-numbered error): [`vcvs`] (E), [`vccs`] (G), [`cccs`] (F),
+//!   line-numbered error): [`cccs`] (F),
 //!   [`ccvs`] (H), [`mutual`] (K), [`vswitch`] (S, `.model SW`),
 //!   [`cswitch`] (W, `.model CSW`), [`jfet`] (J, `.model NJF/PJF`),
 //!   [`mosfet`] (M, `.model NMOS/PMOS`), [`bjt`] (Q, `.model NPN/PNP`).

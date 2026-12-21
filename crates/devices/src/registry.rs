@@ -95,12 +95,10 @@ mod tests {
 
     #[test]
     fn stubs_refuse_with_the_line() {
-        let n =
-            spice_netlist::parse("t\nR1 a 0 1k\nE1 a 0 b 0 2\nQ1 c b 0 qm\n.model qm NPN\n.end\n")
-                .unwrap();
+        let n = spice_netlist::parse("t\nR1 a 0 1k\nQ1 c b 0 qm\n.model qm NPN\n.end\n").unwrap();
         let node = |_: &str| None;
         let b = Build::new(&n, &node);
-        for (e, line) in n.elements[1..].iter().zip([3, 4]) {
+        for (e, line) in n.elements[1..].iter().zip([3]) {
             match build(e, &b) {
                 Err(DeviceError::Netlist { line: l, message }) => {
                     assert_eq!(l, line);
@@ -113,7 +111,7 @@ mod tests {
         let e = check_model("qm", &n.models["qm"]).unwrap_err();
         assert_eq!(
             e.to_string(),
-            "line 5: model qm: type NPN is not supported yet"
+            "line 4: model qm: type NPN is not supported yet"
         );
     }
 }

@@ -1,0 +1,12 @@
+E with gain -2 buffering a pulse into an RC, and G driving a second RC from it
+* golden: v(drv) v(out) v(gout)
+V1 in 0 PULSE(0 1 0 1u 1u 0.5m 1m)
+RIN in 0 1k
+E1 drv 0 in 0 -2
+R1 drv out 1k
+C1 out 0 100n
+G1 0 gout out 0 0.5m
+R2 gout 0 2k
+C2 gout 0 200n
+.tran 5u 3m
+.end
