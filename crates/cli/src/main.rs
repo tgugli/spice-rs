@@ -7,6 +7,8 @@
 //! `i(element)`, each sorted by name.
 //!
 //! - `.op`: the signals, then one row of values.
+//! - `.dc`: the sweep scale as ngspice names it (`v-sweep` or `i-sweep`),
+//!   then the signals, then one row per sweep value.
 //! - `.tran`: `time`, then the signals, then one row per time point.
 //! - `.ac`: `frequency`, then `<signal>.re` and `<signal>.im` for each
 //!   signal, then one row per frequency.
@@ -17,10 +19,10 @@
 //! Any parse or simulation error goes to stderr with a non-zero exit status
 //! and nothing on stdout, so a failed run can't be mistaken for a result. A
 //! result the CSV can't represent faithfully is an error too: a signal whose
-//! length differs from the time or frequency axis (it is never padded or
+//! length differs from the sweep, time or frequency axis (it is never padded or
 //! truncated), an empty sweep, a non-finite value, or time going backwards.
 
-use spice_analysis::{AcSweep, AnalysisResult, Complex64, OpPoint, Waveform};
+use spice_analysis::{AcSweep, AnalysisResult, Complex64, DcSweep, OpPoint, Waveform};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -145,6 +147,27 @@ fn check_lengths<T>(
     Ok(())
 }
 
+fn dc_csv<W: Write>(s: &DcSweep, out: &mut Csv<W>) -> Result<(), String> {
+    let columns = signals(&s.voltages, &s.currents);
+    check_lengths(".dc", "sweep", s.values.len(), &columns)?;
+    let scale = s.scale_name();
+    out.text(&scale);
+    for (name, _) in &columns {
+        out.text(",");
+        out.text(name);
+    }
+    out.text("\n");
+    for (k, &v) in s.values.iter().enumerate() {
+        out.value(v, || format!(".dc: {scale} point {k}"))?;
+        for (name, ys) in &columns {
+            out.text(",");
+            out.value(ys[k], || format!(".dc: {name} at {}={v:e}", s.source))?;
+        }
+        out.text("\n");
+    }
+    Ok(())
+}
+
 fn tran_csv<W: Write>(w: &Waveform, out: &mut Csv<W>) -> Result<(), String> {
     let columns = signals(&w.voltages, &w.currents);
     check_lengths(".tran", "time", w.time.len(), &columns)?;
@@ -204,6 +227,7 @@ fn results_csv<W: Write>(results: &[AnalysisResult], out: &mut Csv<W>) -> Result
         }
         match r {
             AnalysisResult::Op(op) => op_csv(op, out),
+            AnalysisResult::Dc(s) => dc_csv(s, out),
             AnalysisResult::Tran(w) => tran_csv(w, out),
             AnalysisResult::Ac(s) => ac_csv(s, out),
         }?;
@@ -227,7 +251,7 @@ fn run(path: &str) -> Result<(), String> {
     let src = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let netlist = spice_netlist::parse(&src).map_err(|e| format!("{path}:{e}"))?;
     if netlist.analyses.is_empty() {
-        eprintln!("spice-rs: {path}: no analysis cards (.op, .tran, .ac); nothing to do");
+        eprintln!("spice-rs: {path}: no analysis cards (.op, .dc, .tran, .ac); nothing to do");
     }
     let results = spice_analysis::run(&netlist).map_err(|e| format!("{path}: {e}"))?;
     write_results(&results, io::stdout().lock()).map_err(|e| format!("{path}: {e}"))
@@ -267,6 +291,10 @@ mod tests {
 
     fn op_csv(op: &OpPoint) -> Result<String, String> {
         render(op, super::op_csv::<io::Sink>, super::op_csv::<Vec<u8>>)
+    }
+
+    fn dc_csv(s: &DcSweep) -> Result<String, String> {
+        render(s, super::dc_csv::<io::Sink>, super::dc_csv::<Vec<u8>>)
     }
 
     fn tran_csv(w: &Waveform) -> Result<String, String> {
@@ -326,6 +354,42 @@ mod tests {
             op_csv(&op).unwrap(),
             "v(in),v(mid),i(v1)\n1.000000000000000e+01,7.500000000000000e+00,-2.500000000000000e-03\n"
         );
+    }
+
+    fn divider_sweep() -> DcSweep {
+        DcSweep {
+            source: "v1".into(),
+            values: vec![-1.0, 0.0, 1.0],
+            voltages: BTreeMap::from([("mid".into(), vec![-0.75, 0.0, 0.75])]),
+            currents: BTreeMap::from([("v1".into(), vec![2.5e-4, 0.0, -2.5e-4])]),
+        }
+    }
+
+    #[test]
+    fn dc_has_the_sweep_scale_then_voltages_then_currents() {
+        assert_eq!(
+            dc_csv(&divider_sweep()).unwrap(),
+            "v-sweep,v(mid),i(v1)\n\
+             -1.000000000000000e+00,-7.500000000000000e-01,2.500000000000000e-04\n\
+             0.000000000000000e+00,0.000000000000000e+00,0.000000000000000e+00\n\
+             1.000000000000000e+00,7.500000000000000e-01,-2.500000000000000e-04\n"
+        );
+        let mut s = divider_sweep();
+        s.source = "i1".into();
+        assert!(dc_csv(&s).unwrap().starts_with("i-sweep,"));
+    }
+
+    #[test]
+    fn dc_refuses_mismatched_lengths_empty_sweeps_and_non_finite_values() {
+        let mut s = divider_sweep();
+        s.currents.get_mut("v1").unwrap().pop();
+        let err = dc_csv(&s).unwrap_err();
+        assert!(err.contains("i(v1) has 2 points, sweep has 3"), "{err}");
+        assert!(dc_csv(&DcSweep::default()).is_err());
+        let mut s = divider_sweep();
+        s.voltages.get_mut("mid").unwrap()[2] = f64::NAN;
+        let err = dc_csv(&s).unwrap_err();
+        assert!(err.contains("v(mid) at v1=1e0"), "{err}");
     }
 
     #[test]
@@ -465,18 +529,21 @@ mod tests {
             AnalysisResult::Op(op.clone()),
             AnalysisResult::Ac(rc_sweep()),
             AnalysisResult::Tran(rc_waveform()),
+            AnalysisResult::Dc(divider_sweep()),
         ];
         let want = format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\n{}",
             op_csv(&op).unwrap(),
             ac_csv(&rc_sweep()).unwrap(),
-            tran_csv(&rc_waveform()).unwrap()
+            tran_csv(&rc_waveform()).unwrap(),
+            dc_csv(&divider_sweep()).unwrap()
         );
         assert_eq!(results_csv(&results).unwrap(), want);
         let blocks: Vec<&str> = want.split("\n\n").collect();
-        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks.len(), 4);
         assert!(blocks[1].starts_with("frequency,"));
         assert!(blocks[2].starts_with("time,"));
+        assert!(blocks[3].starts_with("v-sweep,"));
     }
 
     #[test]

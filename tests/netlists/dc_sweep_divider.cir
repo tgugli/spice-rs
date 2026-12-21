@@ -1,0 +1,9 @@
+Resistor divider swept through zero
+* golden: v(in) v(mid) v(out) i(v1)
+V1 in 0 DC 3
+R1 in mid 1k
+R2 mid 0 3k
+R3 mid out 2k
+R4 out 0 2k
+.dc V1 -5 5 0.25
+.end

@@ -1,4 +1,4 @@
-//! Analyses: DC operating point, transient, AC.
+//! Analyses: DC operating point, DC sweep, transient, AC.
 //!
 //! [`run`] executes every analysis card in a netlist, in order, and returns
 //! one [`AnalysisResult`] per card.
@@ -24,6 +24,9 @@
 //!   Newton-Raphson otherwise (see the `newton` module for damping,
 //!   limiting and the convergence test). Internal nodes that devices add
 //!   are not reported;
+//! - the DC sweep (`.dc`) of one independent source, one operating point
+//!   per sweep value, each started from the previous one (see the `sweep`
+//!   module);
 //! - small-signal AC (`.ac dec`), linearized at the operating point;
 //! - transient (`.tran`, from t = 0), backward Euler after each breakpoint
 //!   and trapezoidal otherwise, under local truncation error and
@@ -32,6 +35,7 @@
 mod ac;
 mod circuit;
 mod newton;
+mod sweep;
 mod tran;
 
 use circuit::Circuit;
@@ -47,6 +51,7 @@ pub use num_complex::Complex64;
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnalysisResult {
     Op(OpPoint),
+    Dc(DcSweep),
     Tran(Waveform),
     Ac(AcSweep),
 }
@@ -56,6 +61,27 @@ pub enum AnalysisResult {
 pub struct OpPoint {
     pub voltages: BTreeMap<String, f64>,
     pub currents: BTreeMap<String, f64>,
+}
+
+/// DC sweep result (`.dc`): one operating point per sweep value. `values`
+/// are the swept source's DC values, exactly as ngspice steps them (see
+/// [`spice_netlist::DcSweep::points`]), and every signal has one entry per
+/// value.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DcSweep {
+    /// Lowercase name of the swept source (`v1`, `i1`).
+    pub source: String,
+    pub values: Vec<f64>,
+    pub voltages: BTreeMap<String, Vec<f64>>,
+    pub currents: BTreeMap<String, Vec<f64>>,
+}
+
+impl DcSweep {
+    /// The name ngspice gives the sweep's scale: `v-sweep` for a voltage
+    /// source, `i-sweep` for a current source.
+    pub fn scale_name(&self) -> String {
+        format!("{}-sweep", self.source.chars().next().unwrap_or('v'))
+    }
 }
 
 /// Transient result (`.tran`): one sample per accepted time point. `time`
@@ -82,7 +108,7 @@ pub struct AcSweep {
 pub enum SimError {
     NotImplemented(&'static str),
     /// Newton iteration did not converge; `analysis` names where (for
-    /// example "op" or "tran at t=1.2e-3").
+    /// example "op", "dc sweep at v1 = 1.5e0" or "tran at t=1.2e-3").
     NoConvergence {
         analysis: String,
         detail: String,
@@ -136,7 +162,7 @@ impl std::error::Error for SimError {}
 #[non_exhaustive]
 pub struct Options {
     /// Newton-Raphson iterations allowed for a DC operating point (ngspice's
-    /// `itl1`).
+    /// `itl1`), including each point of a DC sweep.
     pub dc_max_iterations: usize,
     /// Newton-Raphson iterations allowed at one transient time point before
     /// the step is cut (ngspice's `itl4` is 10; the convergence test here is
@@ -170,6 +196,7 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
                 let x = dc_solution(&circuit, options, DcMode::Op)?;
                 Ok(AnalysisResult::Op(op_point(&circuit, &x)))
             }
+            Analysis::Dc(ref sweep) => sweep::run(netlist, sweep, options).map(AnalysisResult::Dc),
             Analysis::Tran {
                 tstep,
                 tstop,
@@ -213,21 +240,53 @@ pub(crate) fn dc_solution(
     }
     let lin = c.dc_stamps(mode)?;
     let mut x = vec![0.0; n];
+    let mut eval = dc_start(c);
+    dc_newton(
+        c,
+        &lin,
+        &mut x,
+        &mut eval,
+        options,
+        "in the DC operating point",
+        "op",
+    )?;
+    Ok(x)
+}
+
+/// Every nonlinear device's starting evaluation points for a DC solution
+/// from scratch.
+pub(crate) fn dc_start(c: &Circuit) -> Vec<f64> {
     let mut eval = vec![0.0; c.eval_len];
     for (d, slot, _) in c.nonlinear() {
         d.dc_start(&mut eval[slot]);
     }
+    eval
+}
+
+/// One DC Newton solve of the circuit with linear stamps `lin`, from the
+/// guess `x` and evaluation points `eval`, which receive the answer. A
+/// failure names `context` (for solver errors, "in the DC operating point")
+/// and `analysis` (for non-convergence, "op").
+pub(crate) fn dc_newton(
+    c: &Circuit,
+    lin: &[spice_devices::Lin],
+    x: &mut [f64],
+    eval: &mut [f64],
+    options: &Options,
+    context: &str,
+    analysis: &str,
+) -> Result<(), SimError> {
     let params = newton::Params {
         max_iterations: options.dc_max_iterations,
-        context: "in the DC operating point",
+        context,
         dc_hint: true,
         damping: true,
     };
-    match newton::solve(c, &lin, &mut x, &mut eval, &params) {
-        Ok(_) => Ok(x),
+    match newton::solve(c, lin, x, eval, &params) {
+        Ok(_) => Ok(()),
         Err(NewtonError::Solve(e)) => Err(e),
         Err(NewtonError::NoConvergence { iterations, detail }) => Err(SimError::NoConvergence {
-            analysis: "op".into(),
+            analysis: analysis.into(),
             detail: format!("Newton-Raphson did not converge in {iterations} iterations; {detail}"),
         }),
     }
@@ -483,6 +542,146 @@ mod tests {
         // Nodes b and c connect only to each other, through the diode.
         let e = op("t\nV1 a 0 1\nR1 a 0 1k\nD1 b c dm\n.model dm D\n.op\n.end\n").unwrap_err();
         assert!(matches!(e, SimError::SingularMatrix { .. }), "{e}");
+    }
+
+    fn dc(src: &str, options: &Options) -> Result<DcSweep, SimError> {
+        let n = spice_netlist::parse(src).expect("parse");
+        match run_with(&n, options)?.pop() {
+            Some(AnalysisResult::Dc(s)) => Ok(s),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dc_sweep_of_a_divider_through_zero() {
+        let s = dc(
+            "t\nV1 in 0 DC 7\nR1 in mid 1k\nR2 mid 0 3k\n.dc v1 -1 1 0.1\n.end\n",
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(s.source, "v1");
+        assert_eq!(s.scale_name(), "v-sweep");
+        let points = spice_netlist::DcSweep {
+            source: "v1".into(),
+            start: -1.0,
+            stop: 1.0,
+            incr: 0.1,
+            line: 1,
+        }
+        .points()
+        .unwrap();
+        assert_eq!(s.values, points, "the sweep values are ngspice's");
+        for (k, &v) in s.values.iter().enumerate() {
+            assert_eq!(s.voltages["in"][k], v);
+            assert!((s.voltages["mid"][k] - 0.75 * v).abs() <= 1e-15, "{v}");
+            assert!((s.currents["v1"][k] + v / 4e3).abs() <= 1e-18, "{v}");
+        }
+    }
+
+    #[test]
+    fn dc_sweep_of_a_current_source_in_reverse() {
+        let s = dc(
+            "t\nI1 0 a 5m\nR1 a 0 1k\nV1 b 0 2\nR2 b a 1k\n.dc I1 1m -1m -0.5m\n.end\n",
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(s.scale_name(), "i-sweep");
+        assert_eq!(s.values, [1e-3, 0.5e-3, 0.0, -0.5e-3, -1e-3]);
+        for (k, &i) in s.values.iter().enumerate() {
+            // v(a) = (i + 2 V / 1k) * 500 ohm.
+            let want = (i + 2e-3) * 500.0;
+            assert!((s.voltages["a"][k] - want).abs() <= 1e-14, "{i}");
+            assert_eq!(s.voltages["b"][k], 2.0);
+        }
+    }
+
+    #[test]
+    fn dc_sweep_points_are_each_the_operating_point_at_that_value() {
+        // A diode through reverse, the knee and hard forward bias: each point,
+        // reached by continuation, is the operating point solved from
+        // scratch, and the Shockley solution.
+        let s = dc(
+            "t\nV1 in 0 0\nR1 in a 100\nD1 a 0 dm\n.model dm D\n.dc v1 -2 10 0.25\n.end\n",
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(s.values.len(), 49);
+        for (k, &vs) in s.values.iter().enumerate() {
+            let alone = op(&format!(
+                "t\nV1 in 0 {vs:e}\nR1 in a 100\nD1 a 0 dm\n.model dm D\n.op\n.end\n"
+            ))
+            .unwrap();
+            assert!(
+                (s.voltages["a"][k] - alone.voltages["a"]).abs() <= 1e-12,
+                "vs={vs}"
+            );
+            assert!(
+                (s.currents["v1"][k] - alone.currents["v1"]).abs()
+                    <= 1e-9 * alone.currents["v1"].abs() + 1e-18,
+                "vs={vs}"
+            );
+            let v = shockley(vs, 100.0, 1e-14, 1.0);
+            assert!((s.voltages["a"][k] - v).abs() <= 1e-12, "vs={vs}");
+        }
+    }
+
+    #[test]
+    fn dc_sweep_replaces_only_the_swept_sources_dc_value() {
+        // V1 has only a SIN, whose value at t = 0 an .op would use; the sweep
+        // value replaces it. V2's PULSE still gives the .op value, 1 V, and a
+        // later .op sees V1 as written again.
+        let n = spice_netlist::parse(
+            "t\nV1 a 0 SIN(3 1 1k)\nR1 a b 1k\nV2 b 0 PULSE(1 2)\n.dc v1 0 2 1\n.op\n.end\n",
+        )
+        .unwrap();
+        let r = run(&n).unwrap();
+        match &r[..] {
+            [AnalysisResult::Dc(s), AnalysisResult::Op(op)] => {
+                assert_eq!(s.voltages["a"], [0.0, 1.0, 2.0]);
+                assert_eq!(s.voltages["b"], [1.0, 1.0, 1.0]);
+                assert!((s.currents["v2"][0] + 1e-3).abs() <= 1e-15, "{s:?}");
+                assert_eq!(op.voltages["a"], 3.0);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn dc_sweep_failures_name_the_sweep_value() {
+        let e = dc(
+            "t\nV1 a 0 0\nV2 a 0 1\nR1 a 0 1k\n.dc v1 0 1 0.5\n.end\n",
+            &Options::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(e, SimError::SingularMatrix { .. }), "{e}");
+        assert!(e.to_string().contains("in the DC sweep at v1 = 0e0"), "{e}");
+
+        // With too few iterations, the reverse-biased start converges and the
+        // jump to 1 kV through 1 ohm doesn't, from the previous point or from
+        // scratch.
+        let src = "t\nV1 in 0 0\nR1 in a 1\nD1 a 0 dm\n.model dm D\n.dc v1 -1 1k 1001\n.end\n";
+        assert!(dc(src, &Options::default()).is_ok());
+        let o = Options {
+            dc_max_iterations: 4,
+            ..Options::default()
+        };
+        let e = dc(src, &o).unwrap_err();
+        assert!(
+            matches!(&e, SimError::NoConvergence { analysis, .. } if analysis == "dc sweep at v1 = 1e3"),
+            "{e}"
+        );
+        assert!(e.to_string().contains("4 iterations"), "{e}");
+    }
+
+    #[test]
+    fn dc_sweep_of_a_circuit_with_no_unknowns_reports_only_the_values() {
+        let s = dc(
+            "t\nI1 0 0 1m\n.dc i1 0 1m 0.5m\n.end\n",
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(s.values, [0.0, 0.5e-3, 1e-3]);
+        assert!(s.voltages.is_empty() && s.currents.is_empty());
     }
 
     fn ac(src: &str) -> Result<AcSweep, SimError> {
