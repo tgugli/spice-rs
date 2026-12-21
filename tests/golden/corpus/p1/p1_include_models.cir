@@ -1,0 +1,13 @@
+Diode and BJT models read from an included file
+* features: res vsrc diode bjt include op
+* golden: v(a) v(c) v(e) i(v1)
+.include inc/models.inc
+V1 vcc 0 DC 9
+R1 vcc a 10k
+D1 a b dgen
+D2 b 0 dgen
+R2 vcc c 2.2k
+Q1 c a e qgen
+R3 e 0 1k
+.op
+.end

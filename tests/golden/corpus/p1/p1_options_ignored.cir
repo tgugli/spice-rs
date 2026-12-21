@@ -1,0 +1,10 @@
+Options that tune the solver but leave a linear answer unchanged
+* features: res cap vsrc options src_pulse tran
+* golden: v(out)
+.options itl1=300 itl4=40 abstol=1e-12 chgtol=1e-16 noacct
+.option reltol=1e-4
+V1 in 0 PULSE(0 1 0 1u 1u 10u 20u)
+R1 in out 1k
+C1 out 0 1n
+.tran 10n 40u
+.end

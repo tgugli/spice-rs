@@ -1,0 +1,9 @@
+Subcircuit definition read from an included file, instantiated twice
+* features: res cap vsrc vcvs subckt include ac
+* golden: v(o1) v(o2)
+.include inc/stages.inc
+V1 in 0 DC 0 AC 1
+X1 in o1 rcbuf
+X2 o1 o2 rcbuf
+.ac dec 20 100 1meg
+.end

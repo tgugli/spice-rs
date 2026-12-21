@@ -1,0 +1,14 @@
+A global supply node used inside subcircuits without being passed in
+* features: res vsrc subckt global op
+* golden: v(o1) v(o2) i(vdd)
+.global vdd
+.subckt pullup out
+R1 vdd out 10k
+R2 out 0 30k
+.ends pullup
+Vdd vdd 0 DC 3.3
+X1 o1 pullup
+X2 o2 pullup
+R3 o1 o2 5k
+.op
+.end

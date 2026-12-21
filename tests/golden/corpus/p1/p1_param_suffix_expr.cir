@@ -1,0 +1,9 @@
+Expressions mixing scale suffixes, nested parentheses and operator precedence
+* features: res cap vsrc param ac
+* golden: v(out) i(v1)
+.param rr=2.2k cc=4.7n
+V1 in 0 DC 0 AC {1 + 2*3 - 6}
+R1 in out {rr + 2*(1k - 0.5k)/2}
+C1 out 0 {cc*2 - 2.4n}
+.ac dec 10 1k 1meg
+.end

@@ -1,0 +1,13 @@
+Subcircuit parameters with defaults, overridden per instance
+* features: res vsrc subckt subckt_params param op
+* golden: v(a) v(b) v(c)
+.subckt rdiv top out bot params: rtot=10k ratio=0.5
+R1 top out {rtot*(1-ratio)}
+R2 out bot {rtot*ratio}
+.ends rdiv
+V1 in 0 DC 5
+X1 in a 0 rdiv
+X2 in b 0 rdiv ratio=0.2
+X3 in c 0 rdiv rtot=1k ratio=0.9
+.op
+.end

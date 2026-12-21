@@ -1,0 +1,12 @@
+A filter's capacitor from a function of corner frequency, called through another function
+* features: res cap vsrc param func ac
+* golden: v(out)
+.func cap_for(f, r) {1/(2*3.14159265358979*f*r)}
+.func cap2(f) {cap_for(f, 1k)/2}
+V1 in 0 DC 0 AC 1
+R1 in m 1k
+C1 m 0 {cap_for(10k, 1k)}
+R2 m out 2k
+C2 out 0 {cap2(40k)}
+.ac dec 20 100 1meg
+.end

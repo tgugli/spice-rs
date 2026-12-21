@@ -1,0 +1,9 @@
+Typical corner from a library file: a sheet-resistance parameter and a diode model
+* features: res vsrc diode param lib op
+* golden: v(a) i(v1)
+.lib inc/corners.lib typ
+V1 in 0 DC 5
+R1 in a {rsheet*3}
+D1 a 0 dc1
+.op
+.end
