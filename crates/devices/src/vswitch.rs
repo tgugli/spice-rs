@@ -31,11 +31,11 @@
 //!   until the switching instant is located, and restarts integration
 //!   there as at a breakpoint.
 //!
-//! The state machine's differences from ngspice are only where the device
-//! interface hides what ngspice looks at: the converged state is
-//! re-derived from the solution (see [`Switch::op_state`] and
-//! [`SwitchDevice`]'s `tran_accept`), and in a DC sweep the "previous" state
-//! stays off rather than becoming the first point's state.
+//! The state Newton-Raphson converged to (its evaluation point) is what AC
+//! uses ([`Ac::eval_op`]) and what the transient holds
+//! ([`Nonlinear::accept`]), so they agree with the solution. One difference
+//! from ngspice remains: in a DC sweep the "previous" state stays off
+//! rather than becoming the first point's state.
 
 use crate::device::voltage;
 use crate::{
@@ -182,12 +182,11 @@ impl Switch {
         }
     }
 
-    /// The state at a converged operating point with control `ctrl`: the
-    /// first decision from the `on` flag, then [`Switch::float`] with the
-    /// "previous" state off, as ngspice leaves it throughout an operating
-    /// point. (Exact unless some Newton iterate took the control out of a
-    /// positive hysteresis band and the answer brought it back in, which
-    /// this can't see.)
+    /// The state at a converged operating point with control `ctrl`, when
+    /// no Newton iterate left the band the answer is in: the first decision
+    /// from the `on` flag, then [`Switch::float`] with the "previous" state
+    /// off, as ngspice leaves it throughout an operating point.
+    #[cfg(test)]
     pub(crate) fn op_state(&self, ctrl: f64) -> State {
         self.float(ctrl, self.fix(ctrl), State::ReallyOff)
     }
@@ -385,7 +384,7 @@ impl Device for SwitchDevice {
     }
 
     fn load_ac(&self, sys: &mut System, ac: &Ac) {
-        let s = self.sw.op_state(self.ctrl(ac.x_op));
+        let s = State::from_f64(ac.eval_op[0]);
         ac::conductance(sys, ac.n, self.pos, self.neg, self.sw.g(s));
     }
 
@@ -439,6 +438,13 @@ impl Nonlinear for SwitchDevice {
         sys.conductance(self.pos, self.neg, self.sw.g(s));
     }
 
+    fn accept(&self, eval: &[f64], hist: &mut [History]) {
+        hist[0] = History {
+            y: 0.0,
+            dy: eval[0],
+        };
+    }
+
     fn discrete_change(&self, start: &[f64], end: &[f64]) -> bool {
         State::from_f64(start[0]).is_on() != State::from_f64(end[0]).is_on()
     }
@@ -464,24 +470,8 @@ impl Reactive for SwitchDevice {
         0.0
     }
 
-    fn tran_init(&self, x_op: &[f64], hist: &mut [History]) {
-        hist[0] = History {
-            y: 0.0,
-            dy: self.sw.op_state(self.ctrl(x_op)).to_f64(),
-        };
-    }
-
-    fn tran_accept(&self, x: &[f64], _step: &Step, hist: &mut [History]) {
-        // The state Newton converged to: re-deciding from the accepted
-        // control and the time point's starting state gives it, unless an
-        // iterate took the control out of a positive hysteresis band and
-        // the answer brought it back in.
-        let state1 = State::from_f64(hist[0].dy);
-        let s = self.sw.float(self.ctrl(x), state1, state1);
-        hist[0] = History {
-            y: 0.0,
-            dy: s.to_f64(),
-        };
+    fn tran_accept(&self, _x: &[f64], _step: &Step, _hist: &mut [History]) {
+        // The state is recorded by `Nonlinear::accept`.
     }
 }
 
@@ -706,7 +696,8 @@ mod tests {
         let nl = dev.nonlinear().unwrap();
         let mut hist = [History::default()];
         r.tran_init(&[0.0, 1.2], &mut hist);
-        assert_eq!(hist[0], History { y: 0.0, dy: 2.0 }); // HystOff
+        nl.accept(&[HystOff.to_f64(), ReallyOff.to_f64()], &mut hist);
+        assert_eq!(hist[0], History { y: 0.0, dy: 2.0 });
         let step = Step {
             tran: Tran {
                 tstep: 1.0,
@@ -717,7 +708,8 @@ mod tests {
             method: crate::Method::BackwardEuler,
         };
         // Up through the band and back: on above 1.5, held in the band, off
-        // below 0.5.
+        // below 0.5. Each point starts from the last accepted state and
+        // records the one its iteration ended in.
         for (ctrl, on) in [
             (1.4, false),
             (1.6, true),
@@ -729,23 +721,49 @@ mod tests {
             let x = [0.0, ctrl];
             let mut eval = [0.0; 2];
             nl.eval_from(&x, &hist, &mut eval);
+            assert_eq!(eval, [hist[0].dy; 2]);
+            let start = eval;
             nl.limit(&x, &mut eval);
+            assert!(!nl.limit(&x, &mut eval), "{ctrl}: converged");
             r.tran_accept(&x, &step, &mut hist);
+            nl.accept(&eval, &mut hist);
+            assert_eq!(hist[0].dy, eval[0], "{ctrl}");
+            assert_eq!(State::from_f64(eval[0]).is_on(), on, "{ctrl}");
             assert_eq!(
-                State::from_f64(hist[0].dy),
-                State::from_f64(eval[0]),
+                nl.discrete_change(&start, &eval),
+                State::from_f64(start[0]).is_on() != on,
                 "{ctrl}"
             );
-            assert_eq!(State::from_f64(hist[0].dy).is_on(), on, "{ctrl}");
             assert_eq!(r.state(0, &x), 0.0);
         }
+        // A switch that pulls its own control back into its band once on
+        // (it converged on, with the control at 1.2 V) is held on: the
+        // converged state is what is kept, not one re-derived from the
+        // solution.
+        let mut eval = [0.0; 2];
+        nl.eval_from(&[0.0, 0.0], &hist, &mut eval);
+        assert!(nl.limit(&[0.0, 2.0], &mut eval));
+        assert!(!nl.limit(&[0.0, 1.2], &mut eval));
+        nl.accept(&eval, &mut hist);
+        assert!(State::from_f64(hist[0].dy).is_on());
+        nl.eval_from(&[0.0, 1.2], &hist, &mut eval);
+        assert!(!nl.limit(&[0.0, 1.2], &mut eval));
+        assert!(!nl.discrete_change(&[hist[0].dy; 2], &eval));
     }
 
     #[test]
     fn ac_uses_the_operating_point_state() {
-        let b = bench("S1 a 0 c 0 sm\nR1 a 0 1k\nR2 c 0 1k\n.model sm SW(VT=1 RON=10 ROFF=1k)");
-        for (ctrl, g) in [(2.0, 0.1), (0.5, 1e-3)] {
-            let x = [0.0, ctrl];
+        let b =
+            bench("S1 a 0 c 0 sm\nR1 a 0 1k\nR2 c 0 1k\n.model sm SW(VT=1 VH=0.5 RON=10 ROFF=1k)");
+        // The converged state decides, whatever the control (here inside
+        // the band, where either state can hold).
+        for (st, g) in [
+            (ReallyOn, 0.1),
+            (HystOn, 0.1),
+            (HystOff, 1e-3),
+            (ReallyOff, 1e-3),
+        ] {
+            let x = [0.0, 1.0];
             let mut sys = System::new(2 * b.n);
             b.devices[0].load_ac(
                 &mut sys,
@@ -753,11 +771,12 @@ mod tests {
                     n: b.n,
                     omega: 1.0,
                     x_op: &x,
+                    eval_op: &[st.to_f64(), ReallyOff.to_f64()],
                 },
             );
             let mut e = vec![0.0; 2 * b.n];
             e[0] = 1.0;
-            assert!((sys.matrix().mul(&e)[0] - g).abs() < 1e-15, "{ctrl}");
+            assert!((sys.matrix().mul(&e)[0] - g).abs() < 1e-15, "{st:?}");
         }
     }
 }

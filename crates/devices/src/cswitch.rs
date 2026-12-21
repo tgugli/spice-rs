@@ -65,6 +65,7 @@ mod tests {
         let r = w.reactive().unwrap();
         let mut hist = [History::default()];
         r.tran_init(&[0.0, 1.0, 2e-3], &mut hist);
+        nl.accept(&[1.0, 0.0], &mut hist);
         assert_eq!(hist[0].dy, 1.0);
         nl.eval_from(&[0.0, 1.0, 1e-3], &hist, &mut eval);
         assert_eq!(eval, [1.0, 1.0]);

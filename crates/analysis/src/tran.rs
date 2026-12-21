@@ -144,10 +144,12 @@ fn tran_error(t: f64, detail: String) -> SimError {
     }
 }
 
-/// The transient run of `c` from operating point `x_op`.
+/// The transient run of `c` from operating point `x_op`, where the
+/// nonlinear devices' evaluation points are `eval_op`.
 pub(crate) fn run(
     c: &Circuit,
     x_op: &[f64],
+    eval_op: &[f64],
     tstep: f64,
     tstop: f64,
     tmax: Option<f64>,
@@ -185,6 +187,9 @@ pub(crate) fn run(
         if let Some(r) = d.reactive() {
             r.tran_init(x_op, &mut hist[slot.states.clone()]);
         }
+    }
+    for (d, slot, states) in c.nonlinear() {
+        d.accept(&eval_op[slot], &mut hist[states]);
     }
     let mut state_peak: Vec<f64> = hist.iter().map(|h| h.y.abs()).collect();
 
@@ -417,6 +422,9 @@ pub(crate) fn run(
             if let Some(r) = d.reactive() {
                 r.tran_accept(&x_new, &step_info, &mut hist[slot.states.clone()]);
             }
+        }
+        for (d, slot, states) in c.nonlinear() {
+            d.accept(&eval[slot], &mut hist[states]);
         }
         for (p, h) in state_peak.iter_mut().zip(&hist) {
             *p = p.max(h.y.abs());

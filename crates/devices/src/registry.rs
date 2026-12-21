@@ -1,8 +1,9 @@
 //! Which module builds each element letter and checks each `.model` type.
 //!
 //! Every letter and model type the parser accepts is listed here already,
-//! most of them pointing at stub modules that refuse the netlist, so
-//! implementing a device means editing only its own module.
+//! each pointing at its own module (a new device starts as a stub there that
+//! refuses the netlist), so implementing a device means editing only its own
+//! module.
 
 use crate::{
     bjt, capacitor, cccs, ccvs, cswitch, diode, inductor, isource, jfet, mosfet, mutual, resistor,
@@ -94,24 +95,21 @@ mod tests {
     }
 
     #[test]
-    fn stubs_refuse_with_the_line() {
-        let n = spice_netlist::parse("t\nR1 a 0 1k\nS1 a 0 c 0 sm\n.model sm SW\n.end\n").unwrap();
+    fn refusals_keep_their_line() {
+        let n =
+            spice_netlist::parse("t\nR1 a 0 1k\nS1 a 0 c 0 sm closed\n.model sm SW(VON=1)\n.end\n")
+                .unwrap();
         let node = |_: &str| None;
         let b = Build::new(&n, &node);
-        for (e, line) in n.elements[1..].iter().zip([3]) {
-            match build(e, &b) {
-                Err(DeviceError::Netlist { line: l, message }) => {
-                    assert_eq!(l, line);
-                    assert!(message.contains("not supported yet"), "{message}");
-                }
-                Err(other) => panic!("{other}"),
-                Ok(_) => panic!("{} was built", e.name),
+        match build(&n.elements[1], &b) {
+            Err(DeviceError::Netlist { line, message }) => {
+                assert_eq!(line, 3);
+                assert!(message.contains("closed"), "{message}");
             }
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("s1 was built"),
         }
         let e = check_model("sm", &n.models["sm"]).unwrap_err();
-        assert_eq!(
-            e.to_string(),
-            "line 4: model sm: type SW is not supported yet"
-        );
+        assert!(e.to_string().starts_with("line 4: "), "{e}");
     }
 }
