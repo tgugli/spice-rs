@@ -411,9 +411,9 @@ mod tests {
             ("D1 a 0 dm\n.model dm D(IS=0)", 3),      // invalid model parameter
             ("D1 a 0 qm\n.model qm NPN", 3),          // unimplemented model type
             ("R2 a 0 1k\n.model unused D(RS=-1)", 3), // unused but invalid model
-            ("E1 a 0 b 0 2\nR2 b 0 1k", 2),           // unimplemented devices
-            ("G1 a 0 b 0 1m\nR2 b 0 1k", 2),
-            ("F1 a 0 v1 2", 2),
+            ("E1 a 0 b 0 2 m=2\nR2 b 0 1k", 2),       // unsupported parameter
+            ("G1 a 0 b 0 1m off\nR2 b 0 1k", 2),      // unsupported flag
+            ("F1 a 0 v1 2", 2),                       // unimplemented devices
             ("H1 a 0 v1 2", 2),
             ("L1 a 0 1m\nL2 a 0 1m\nK1 L1 L2 0.5", 4),
             ("S1 a 0 a 0 sm\n.model sm SW", 3),

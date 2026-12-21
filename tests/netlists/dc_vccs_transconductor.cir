@@ -1,0 +1,15 @@
+Transconductor: G driving a load, and a floating G with a differential control
+* golden: v(out) v(p) v(q) v(o2) i(v1) i(v2)
+V1 in 0 DC 0.5
+G1 0 out in 0 2m
+RL out 0 5k
+V2 a 0 DC 2
+R1 a p 1k
+R2 p 0 1k
+R3 a q 3k
+R4 q 0 1k
+G2 o2 m p q 0.4m
+R5 o2 m 10k
+R6 m 0 2k
+.op
+.end

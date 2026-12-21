@@ -1,0 +1,9 @@
+Inverting amplifier, gain -10, op-amp as an E source with open-loop gain 1e5
+* golden: v(out) v(inv) v(in) i(e1) i(v1)
+V1 in 0 DC 0.3
+R1 in inv 1k
+R2 inv out 10k
+E1 out 0 0 inv 1e5
+RL out 0 2k
+.op
+.end
