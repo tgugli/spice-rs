@@ -9,6 +9,8 @@ acceptance suite compares spice-rs against these within
   options used).
 - Each netlist's `* golden:` line names the vectors recorded.
 - Never edit a CSV by hand. To change one, change the netlist and rerun
-  `generate.sh <name>` with ngspice installed (on Ubuntu: `apt install ngspice`).
+  `generate.sh <name>` with ngspice-47 on `PATH`. `generate.sh` refuses any
+  other version. Distribution packages are older (Ubuntu 24.04 ships 42), so
+  `build-ngspice.sh` builds 47 from its release tarball.
 - CI fails a PR that changes anything here until the owner adds the
   `approved-reference-change` label.

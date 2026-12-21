@@ -49,3 +49,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: scripts/check.sh
         run: scripts/check.sh
+
+  # The golden data must be what ngspice-47 produces from the netlists today:
+  # rebuild it and fail if any file under tests/golden/ would change.
+  goldens:
+    name: goldens reproduce
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache ngspice build
+        id: ngspice-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/ngspice-47
+          key: ngspice-47-${{ runner.os }}-${{ hashFiles('tests/golden/build-ngspice.sh') }}
+      - name: Build ngspice-47
+        if: steps.ngspice-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update && sudo apt-get install -y build-essential bison
+          tests/golden/build-ngspice.sh "$HOME/.local/ngspice-47"
+      - name: Regenerate tests/golden
+        run: |
+          export PATH="$HOME/.local/ngspice-47/bin:$PATH"
+          tests/golden/generate.sh >/dev/null
+          git status --short tests/golden
+          git diff --quiet --exit-code tests/golden && [ -z "$(git status --porcelain tests/golden)" ] || {
+            echo "::error::tests/golden/ doesn't match what ngspice-47 produces from tests/netlists/; run tests/golden/generate.sh"
+            exit 1
+          }

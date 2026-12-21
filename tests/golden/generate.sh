@@ -18,7 +18,11 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 OPTIONS='.options reltol=1e-6 vntol=1e-9 abstol=1e-15 trtol=1'
-command -v ngspice >/dev/null || { echo "ngspice not found" >&2; exit 1; }
+REQUIRED=ngspice-47   # the reference version; build it with build-ngspice.sh
+command -v ngspice >/dev/null || { echo "ngspice not found (see tests/golden/build-ngspice.sh)" >&2; exit 1; }
+found=$(ngspice -v 2>&1 | grep -m1 -o 'ngspice-[0-9.]*' || true)
+[ "$found" = "$REQUIRED" ] || {
+  echo "generate.sh needs $REQUIRED, found ${found:-an unknown version} (see tests/golden/build-ngspice.sh)" >&2; exit 1; }
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
