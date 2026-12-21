@@ -1,0 +1,9 @@
+BJT with EG, XTI and XTB, its current gain swept over temperature
+* features: vsrc isrc bjt temp device_temp dc_temp dc
+* golden: v(b) i(vc)
+Ib 0 b DC 10u
+Vc c 0 DC 5
+Q1 c b 0 qt
+.model qt NPN(IS=1e-15 BF=120 XTB=1.7 XTI=3 EG=1.11 ISE=1e-14 NE=1.6)
+.dc temp -40 125 15
+.end

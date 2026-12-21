@@ -1,0 +1,15 @@
+Emitter-coupled Schmitt trigger whose operating point ngspice reaches only by gmin stepping
+* features: res vsrc bjt gmin_stepping op
+* golden: v(c1) v(c2) v(e)
+Vcc vcc 0 DC 12
+Vin in 0 DC 6
+Q1 c1 in e qn
+Q2 c2 b2 e qn
+Rc1 vcc c1 1k
+Rc2 vcc c2 1k
+R1 c1 b2 10k
+R2 b2 0 10k
+Re e 0 100
+.model qn NPN(IS=1e-15 BF=1000 VAF=10)
+.op
+.end

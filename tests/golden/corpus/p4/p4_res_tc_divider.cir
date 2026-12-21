@@ -1,0 +1,9 @@
+Divider with temperature coefficients on one resistor, at 85 C
+* features: res vsrc res_tc temp op
+* golden: v(mid) i(v1)
+.temp 85
+V1 in 0 DC 10
+R1 in mid 1k tc1=3e-3 tc2=1e-5
+R2 mid 0 1k
+.op
+.end

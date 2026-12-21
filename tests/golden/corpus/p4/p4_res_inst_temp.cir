@@ -1,0 +1,10 @@
+Resistor with its own temp= and dtemp= and temperature coefficients
+* features: res vsrc res_tc inst_temp op
+* golden: v(a) v(b)
+V1 in 0 DC 1
+R1 in a 1k tc1=2e-3 temp=127
+R2 a 0 1k
+R3 in b 1k tc1=2e-3 dtemp=50
+R4 b 0 1k
+.op
+.end

@@ -1,0 +1,10 @@
+Schottky-like diode with EG and XTI set, at 100 C
+* features: res vsrc diode temp device_temp dc
+* golden: v(a) i(v1)
+.temp 100
+V1 in 0 DC 0
+R1 in a 50
+D1 a 0 dsch
+.model dsch D(IS=5e-8 N=1.05 RS=0.5 EG=0.69 XTI=2)
+.dc V1 0 2 0.02
+.end

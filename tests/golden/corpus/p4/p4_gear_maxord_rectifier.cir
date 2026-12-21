@@ -1,0 +1,11 @@
+Half-wave rectifier integrated with second-order Gear
+* features: res cap vsrc src_sin diode options gear tran
+* golden: v(out)
+.options method=gear maxord=2
+V1 in 0 SIN(0 5 1k)
+D1 in out dd
+C1 out 0 10u
+R1 out 0 1k
+.model dd D(IS=1e-14 N=1)
+.tran 2u 5m
+.end

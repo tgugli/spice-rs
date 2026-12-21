@@ -1,0 +1,8 @@
+Diode voltage at constant current swept over temperature
+* features: isrc diode temp device_temp dc_temp dc
+* golden: v(a)
+I1 0 a DC 100u
+D1 a 0 dd
+.model dd D(IS=1e-14 N=1.02)
+.dc temp -40 125 5
+.end
