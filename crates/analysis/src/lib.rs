@@ -736,6 +736,35 @@ mod tests {
     }
 
     #[test]
+    fn ac_bjt_with_a_floating_substrate_solves() {
+        // The substrate node s is connected only to Q1's substrate GMIN.
+        // (ngspice-42 stops with a singular matrix here.) It solves, and
+        // matches the same amplifier with the three-terminal form, whose
+        // grounded substrate GMIN moves the bias by about 1e-11 A in 1 mA.
+        let amp = |q: &str| {
+            ac(&format!(
+                "t\nVCC vcc 0 DC 12\nVIN in 0 DC 0 AC 1\nC1 in b 10u\nR1 vcc b 56k\n\
+                 R2 b 0 12k\nRC vcc c 3.9k\n{q}\nRE e 0 1k\n.model qm NPN(BF=150 VAF=80)\n\
+                 .ac dec 2 10 10k\n.end\n"
+            ))
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+        };
+        let floating = amp("Q1 c b e s qm");
+        let grounded = amp("Q1 c b e qm");
+        for (f, (a, b)) in floating
+            .freq
+            .iter()
+            .zip(floating.voltages["c"].iter().zip(&grounded.voltages["c"]))
+        {
+            assert!(b.norm() > 1.0, "f={f}: gain {b}");
+            assert!((a - b).norm() <= 1e-7 * b.norm(), "f={f}: {a} vs {b}");
+        }
+        // The substrate follows the collector it is tied to through GMIN.
+        let (s, c) = (floating.voltages["s"][0], floating.voltages["c"][0]);
+        assert!((s - c).norm() <= 1e-12 * c.norm(), "{s} vs {c}");
+    }
+
+    #[test]
     fn ac_sweep_points() {
         let p = ac::decade_points(10, 1.0, 1e3);
         assert_eq!(p.len(), 31);

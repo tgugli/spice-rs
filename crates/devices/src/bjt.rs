@@ -45,10 +45,12 @@
 //!
 //! `RC`, `RB` and `RE` each add an internal node between the terminal and
 //! the transistor (not reported). ngspice's default `GMIN` is across each
-//! junction, and also across the substrate junction at DC and in transient
-//! (from the substrate node, ground if not given, to the internal collector
-//! of an NPN or internal base of a PNP, ngspice's default vertical and
-//! lateral layouts); ngspice leaves the latter out of AC, so this does too.
+//! junction, and also across the substrate junction (from the substrate
+//! node, ground if not given, to the internal collector of an NPN or
+//! internal base of a PNP, ngspice's default vertical and lateral layouts).
+//! ngspice leaves the substrate GMIN out of AC, so a substrate node
+//! connected to nothing else makes its AC matrix singular; this keeps it,
+//! so that circuit solves (a 1e-12 S difference anywhere else).
 //!
 //! - DC: Newton-Raphson on `vbe` and `vbc`, starting at `vbe = vcrit`,
 //!   `vbc = 0`, each limited with ngspice-42's `pnjlim` ([`pnjlim`]).
@@ -519,7 +521,11 @@ impl Device for BjtDevice {
         for (a, b, g) in self.resistances() {
             ac::conductance(sys, ac.n, a, b, g);
         }
-        // No substrate GMIN: ngspice's bjtacld.c leaves it out.
+        // The substrate GMIN too, which ngspice's bjtacld.c leaves out:
+        // without it a substrate node connected to nothing else has an empty
+        // row, and ngspice-42 stops with a singular matrix. 1e-12 S changes
+        // nothing measurable where the node is connected.
+        ac::conductance(sys, ac.n, self.s, self.substrate_contact(), GMIN);
         let (vbe, vbc) = self.junctions(ac.x_op);
         let jac = self.model.eval(vbe, vbc).jacobian();
         let nodes = self.internal();
@@ -753,6 +759,11 @@ mod tests {
         let m = model("IS=2e-16 ISE=1000 ISC=1e-13");
         assert_eq!(m.ise, 2e-13);
         assert_eq!(m.isc, 1e-13);
+        // C2 and C4 are ngspice's aliases of ISE and ISC (the same model
+        // field), so a SPICE2-style coefficient is scaled the same way:
+        // ngspice-42 gives C2=50 with IS=1e-16 the base current of ISE=5e-15.
+        let m = model("IS=1e-16 C2=50 C4=1e-14");
+        assert_eq!((m.ise, m.isc), (50.0 * 1e-16, 1e-14));
     }
 
     #[test]
