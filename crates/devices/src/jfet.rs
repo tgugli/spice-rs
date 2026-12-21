@@ -44,7 +44,7 @@
 //!   roles (ngspice's inverse mode).
 //!
 //! - DC: Newton-Raphson on `vgs` and `vgd`, starting at -1 V each as ngspice
-//!   does, limited with ngspice's `pnjlim` and then `fetlim`
+//!   does, limited with `pnjlim` and then ngspice's `fetlim`
 //!   ([`pnjlim`](crate::device::pnjlim), [`fetlim`]); `RD` and `RS` are linear conductances.
 //! - AC: the small-signal conductances and transconductance at the
 //!   operating point. No gate capacitance yet.
@@ -351,7 +351,7 @@ impl Jfet {
 
     /// The next evaluation point for one gate junction voltage, from the
     /// Newton iterate's `vnew` and the previous point `vold`: ngspice's
-    /// `pnjlim`, then `fetlim`. Returns whether it differs from `vnew`.
+    /// `pnjlim` (monotonic SPICE3 step, ngspice-42 floor), then `fetlim`. Returns whether it differs from `vnew`.
     pub fn limit(&self, vnew: f64, vold: f64) -> (f64, bool) {
         let (v, _) = pnjlim(vnew, vold, thermal_voltage(), self.vcrit);
         let v = fetlim(v, vold, self.vto);
@@ -698,32 +698,36 @@ mod tests {
     }
 
     #[test]
-    fn junction_limiting_follows_ngspice() {
+    fn junction_limiting() {
         let vt = thermal_voltage();
         let vcrit = 0.6;
         // Small steps, and steps that stay below vcrit and above the floor.
         assert_eq!(pnjlim(0.5, 0.0, vt, vcrit), (0.5, false));
         assert_eq!(pnjlim(-0.5, -1.0, vt, vcrit), (-0.5, false));
-        // A big forward step from forward bias: vold + vt (2 + ln(arg - 2)).
+        // A big forward step from forward bias: vold + vt ln(1 + dv / vt).
         let (v, l) = pnjlim(5.0, 0.7, vt, vcrit);
-        assert!(l && (v - (0.7 + vt * (2.0 + ((4.3 / vt) - 2.0).ln()))).abs() < 1e-15);
+        assert!(l && (v - (0.7 + vt * (1.0 + 4.3 / vt).ln())).abs() < 1e-15);
         // A big forward step from reverse bias: vt ln(vnew / vt).
         let (v, l) = pnjlim(5.0, -1.0, vt, vcrit);
         assert!(l && (v - vt * (5.0 / vt).ln()).abs() < 1e-15);
-        // Downward above vcrit, from further up.
-        let (v, l) = pnjlim(0.65, 2.0, vt, vcrit);
-        assert!(l && (v - (2.0 - vt * (2.0 + (2.0 + 1.35 / vt).ln()))).abs() < 1e-15);
-        // Reverse floors: -vold - 1 from forward bias, 2 vold - 1 from reverse.
+        // Downward above vcrit by more than vt: to vcrit.
+        assert_eq!(pnjlim(0.65, 2.0, vt, vcrit), (vcrit, true));
+        // Reverse floors (ngspice-42's): -vold - 1 from forward bias,
+        // 2 vold - 1 from reverse bias.
         assert_eq!(pnjlim(-10.0, 0.5, vt, vcrit), (-1.5, true));
         assert_eq!(pnjlim(-10.0, -1.0, vt, vcrit), (-3.0, true));
-        // As in ngspice-42, a step just over 2 vt from forward bias comes out
-        // below vold: 0.70 + 2.01 vt with vcrit 0.67 goes to about 0.633.
+        // Monotonic: a step just over 2 vt from forward bias moves forward
+        // (ngspice-42's form would send 0.70 + 2.01 vt to about 0.633).
         let (v, l) = pnjlim(0.70 + 2.01 * vt, 0.70, vt, 0.67);
-        assert!(l && (v - (0.70 + vt * (2.0 + 0.01f64.ln()))).abs() < 1e-12);
-        assert!((0.63..0.64).contains(&v), "{v}");
+        assert!(l && (v - (0.70 + vt * 3.01f64.ln())).abs() < 1e-12);
+        assert!(v > 0.70 && v < 0.70 + 2.01 * vt, "{v}");
+        for dv in [2.001, 2.5, 5.0, 50.0, 500.0] {
+            let (v, _) = pnjlim(0.7 + dv * vt, 0.7, vt, 0.67);
+            assert!(v > 0.7, "{dv}: {v}");
+        }
         // vcrit below zero (IS = 0.1 gives about -0.044): a step from reverse
         // bias that ends in (vcrit, 0] is a reverse-bias step, not the log of
-        // a non-positive voltage (NaN in ngspice).
+        // a non-positive voltage (NaN in ngspice and Xyce).
         let big = Jfet::new(&model("(IS=0.1)"), 1.0);
         assert!(big.vcrit < 0.0, "{}", big.vcrit);
         for vnew in [-0.01, 0.0] {
@@ -733,8 +737,7 @@ mod tests {
         }
         // From forward bias it is still a downward step above vcrit, and
         // below vcrit the floor still applies.
-        let (v, l) = pnjlim(-0.01, 0.5, vt, -0.044);
-        assert!(l && (v - (0.5 - vt * (2.0 + (2.0 + 0.51 / vt).ln()))).abs() < 1e-12);
+        assert_eq!(pnjlim(-0.01, 0.5, vt, -0.044), (-0.044, true));
         assert_eq!(pnjlim(-5.0, -1.0, vt, -0.044), (-3.0, true));
     }
 

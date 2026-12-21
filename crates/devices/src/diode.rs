@@ -16,7 +16,7 @@
 //! which is not reported.
 //!
 //! - DC: Newton-Raphson on the junction, starting at `vcrit` and limited
-//!   with ngspice-42's `pnjlim` ([`Diode::limit`]); the series resistance is a
+//!   with SPICE's `pnjlim` ([`Diode::limit`]); the series resistance is a
 //!   linear conductance.
 //! - AC: the junction's small-signal conductance at the operating point,
 //!   and the series resistance. No junction capacitance yet.
@@ -92,7 +92,7 @@ impl Diode {
         (i + GMIN * v, g + GMIN)
     }
 
-    /// Junction voltage limiting: ngspice-42's `pnjlim` ([`pnjlim`]) with
+    /// Junction voltage limiting: the shared `pnjlim` ([`pnjlim`]) with
     /// `N vt` and [`Diode::vcrit`]. Returns the voltage to evaluate the
     /// junction at, and whether it was limited (an iteration that limits has
     /// not converged).
@@ -369,11 +369,10 @@ mod tests {
         // A big reverse step from forward bias: no lower than -vold - 1.
         assert_eq!(d.limit(-50.0, 0.7), (-1.7, true));
         assert_eq!(d.limit(vcrit + vte, vcrit), (vcrit + vte, false));
-        // A big forward step from a forward-biased junction: logarithmic,
-        // in ngspice-42's form.
+        // A big forward step from a forward-biased junction: logarithmic.
         let (v, limited) = d.limit(100.0, 0.8);
         assert!(limited);
-        assert!((v - (0.8 + vte * (2.0 + (99.2 / vte - 2.0).ln()))).abs() < 1e-15);
+        assert!((v - (0.8 + vte * (1.0 + 99.2 / vte).ln())).abs() < 1e-15);
         assert!(v < 1.1);
         // From reverse bias: vte ln(vnew / vte).
         let (v, limited) = d.limit(100.0, -1.0);

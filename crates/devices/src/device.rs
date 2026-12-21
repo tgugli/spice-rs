@@ -377,35 +377,39 @@ pub trait Reactive {
     fn tran_accept(&self, x: &[f64], step: &Step, hist: &mut [History]);
 }
 
-/// ngspice-42's junction voltage limiting (`DEVpnjlim` in `devsup.c`), for
-/// a junction with thermal voltage `vt` (times its emission coefficient) and
-/// critical voltage `vcrit`. A new junction voltage `vnew` proposed by a
-/// Newton step is pulled back towards the previous evaluation point `vold`:
+/// Junction voltage limiting (`pnjlim`), for a junction with thermal
+/// voltage `vt` (times its emission coefficient) and critical voltage
+/// `vcrit`. A new junction voltage `vnew` proposed by a Newton step is pulled
+/// back towards the previous evaluation point `vold`:
 ///
 /// - above `vcrit`, and more than `2 vt` from `vold`: from forward bias to
-///   `vold + vt (2 + ln(arg - 2))` going up or `vold - vt (2 + ln(2 - arg))`
-///   going down, with `arg = (vnew - vold) / vt`; from reverse bias to
-///   `vt ln(vnew / vt)`. As in ngspice, a step only just over `2 vt` can come
-///   out below `vold` (`ln(arg - 2)` is large and negative there);
+///   `vold + vt ln(1 + (vnew - vold) / vt)` (or `vcrit` if that log's
+///   argument is not positive); from reverse bias to `vt ln(vnew / vt)`.
+///   This is the classic SPICE3 form, which Xyce uses for every device: it
+///   never moves the point backwards. ngspice-42's `DEVpnjlim` uses
+///   `vold + vt (2 + ln(arg - 2))` instead, which sends a step only just
+///   over `2 vt` below `vold`;
 /// - below zero, to no lower than `-vold - 1` from forward bias or
-///   `2 vold - 1` from reverse bias.
+///   `2 vold - 1` from reverse bias, as ngspice-42 does (SPICE3 and Xyce
+///   have no such floor).
 ///
-/// One departure: when `IS` is so large that `vcrit` is negative, a step
-/// from reverse bias can end in `(vcrit, 0]`, where ngspice takes the log of
-/// a non-positive voltage and gets NaN. Such a step is treated as a reverse
+/// When `IS` is so large that `vcrit` is negative, a step from reverse bias
+/// can end in `(vcrit, 0]`, where the log above would be of a non-positive
+/// voltage (NaN in ngspice and Xyce). Such a step is treated as a reverse
 /// bias step instead (the second rule).
 ///
+/// Limiting changes only the Newton path, not the converged answer.
 /// Returns the limited voltage and whether it was limited (an iteration
 /// that limits has not converged).
 pub fn pnjlim(vnew: f64, vold: f64, vt: f64, vcrit: f64) -> (f64, bool) {
     let big_step = vnew > vcrit && (vnew - vold).abs() > vt + vt;
     if big_step && (vold > 0.0 || vnew > 0.0) {
         let limited = if vold > 0.0 {
-            let arg = (vnew - vold) / vt;
+            let arg = 1.0 + (vnew - vold) / vt;
             if arg > 0.0 {
-                vold + vt * (2.0 + (arg - 2.0).ln())
+                vold + vt * arg.ln()
             } else {
-                vold - vt * (2.0 + (2.0 - arg).ln())
+                vcrit
             }
         } else {
             vt * (vnew / vt).ln()
