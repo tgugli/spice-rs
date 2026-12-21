@@ -45,13 +45,13 @@
 //!
 //! - DC: Newton-Raphson on `vgs` and `vgd`, starting at -1 V each as ngspice
 //!   does, limited with ngspice's `pnjlim` and then `fetlim`
-//!   ([`pnjlim`], [`fetlim`]); `RD` and `RS` are linear conductances.
+//!   ([`pnjlim`](crate::device::pnjlim), [`fetlim`]); `RD` and `RS` are linear conductances.
 //! - AC: the small-signal conductances and transconductance at the
 //!   operating point. No gate capacitance yet.
 //! - Transient: as at DC, at each time point, starting from the last
 //!   accepted point. No charge storage yet.
 
-use crate::device::{reject_extras, voltage};
+use crate::device::{pnjlim, reject_extras, voltage};
 use crate::{
     ac, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear,
     Reactive, Step, Tran, Unknowns, GMIN,
@@ -139,42 +139,6 @@ impl JfetModel {
 /// Check a `.model ... NJF(...)` or `PJF(...)` card.
 pub fn check_model(_name: &str, m: &Model) -> Result<(), DeviceError> {
     JfetModel::from_model(m).map(|_| ())
-}
-
-/// ngspice's junction voltage limiting (`DEVpnjlim` in ngspice-42), for a
-/// junction with thermal voltage `vt` and critical voltage `vcrit`: a new
-/// junction voltage `vnew` proposed by a Newton step is pulled back towards
-/// the previous evaluation point `vold`, logarithmically above `vcrit`, and
-/// to no lower than `-vold - 1` (from forward bias) or `2 vold - 1` (from
-/// reverse bias) below zero. Returns the limited voltage and whether it was
-/// limited.
-pub fn pnjlim(vnew: f64, vold: f64, vt: f64, vcrit: f64) -> (f64, bool) {
-    if vnew > vcrit && (vnew - vold).abs() > vt + vt {
-        let limited = if vold > 0.0 {
-            let arg = (vnew - vold) / vt;
-            if arg > 0.0 {
-                vold + vt * (2.0 + (arg - 2.0).ln())
-            } else {
-                vold - vt * (2.0 + (2.0 - arg).ln())
-            }
-        } else {
-            vt * (vnew / vt).ln()
-        };
-        (limited, true)
-    } else if vnew < 0.0 {
-        let floor = if vold > 0.0 {
-            -vold - 1.0
-        } else {
-            2.0 * vold - 1.0
-        };
-        if vnew < floor {
-            (floor, true)
-        } else {
-            (vnew, false)
-        }
-    } else {
-        (vnew, false)
-    }
 }
 
 /// ngspice's FET gate voltage limiting (`DEVfetlim`): a new gate voltage
@@ -752,6 +716,26 @@ mod tests {
         // Reverse floors: -vold - 1 from forward bias, 2 vold - 1 from reverse.
         assert_eq!(pnjlim(-10.0, 0.5, vt, vcrit), (-1.5, true));
         assert_eq!(pnjlim(-10.0, -1.0, vt, vcrit), (-3.0, true));
+        // As in ngspice-42, a step just over 2 vt from forward bias comes out
+        // below vold: 0.70 + 2.01 vt with vcrit 0.67 goes to about 0.633.
+        let (v, l) = pnjlim(0.70 + 2.01 * vt, 0.70, vt, 0.67);
+        assert!(l && (v - (0.70 + vt * (2.0 + 0.01f64.ln()))).abs() < 1e-12);
+        assert!((0.63..0.64).contains(&v), "{v}");
+        // vcrit below zero (IS = 0.1 gives about -0.044): a step from reverse
+        // bias that ends in (vcrit, 0] is a reverse-bias step, not the log of
+        // a non-positive voltage (NaN in ngspice).
+        let big = Jfet::new(&model("(IS=0.1)"), 1.0);
+        assert!(big.vcrit < 0.0, "{}", big.vcrit);
+        for vnew in [-0.01, 0.0] {
+            assert_eq!(pnjlim(vnew, -1.0, vt, big.vcrit), (vnew, false));
+            let (v, _) = big.limit(vnew, -1.0);
+            assert!(v.is_finite(), "{vnew}: {v}");
+        }
+        // From forward bias it is still a downward step above vcrit, and
+        // below vcrit the floor still applies.
+        let (v, l) = pnjlim(-0.01, 0.5, vt, -0.044);
+        assert!(l && (v - (0.5 - vt * (2.0 + (2.0 + 0.51 / vt).ln()))).abs() < 1e-12);
+        assert_eq!(pnjlim(-5.0, -1.0, vt, -0.044), (-3.0, true));
     }
 
     #[test]

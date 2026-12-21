@@ -16,14 +16,14 @@
 //! which is not reported.
 //!
 //! - DC: Newton-Raphson on the junction, starting at `vcrit` and limited
-//!   with SPICE's `pnjlim` ([`Diode::limit`]); the series resistance is a
+//!   with ngspice-42's `pnjlim` ([`Diode::limit`]); the series resistance is a
 //!   linear conductance.
 //! - AC: the junction's small-signal conductance at the operating point,
 //!   and the series resistance. No junction capacitance yet.
 //! - Transient: as at DC, at each time point, starting from the last
 //!   accepted point. No charge storage yet.
 
-use crate::device::{reject_extras, voltage};
+use crate::device::{pnjlim, reject_extras, voltage};
 use crate::{
     ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step,
     Tran, Unknowns,
@@ -92,35 +92,12 @@ impl Diode {
         (i + GMIN * v, g + GMIN)
     }
 
-    /// SPICE's junction voltage limiting (`pnjlim`): a new junction voltage
-    /// `vnew` proposed by a Newton step is pulled back towards the previous
-    /// evaluation point `vold` when it is above `vcrit` and more than `2 N vt`
-    /// away, so the exponential is followed logarithmically instead of
-    /// overshooting. Returns the voltage to evaluate the junction at, and
-    /// whether it was limited (an iteration that limits has not converged).
+    /// Junction voltage limiting: ngspice-42's `pnjlim` ([`pnjlim`]) with
+    /// `N vt` and [`Diode::vcrit`]. Returns the voltage to evaluate the
+    /// junction at, and whether it was limited (an iteration that limits has
+    /// not converged).
     pub fn limit(&self, vnew: f64, vold: f64) -> (f64, bool) {
-        let vte = self.vte();
-        let vcrit = self.vcrit();
-        if vnew > vcrit && (vnew - vold).abs() > 2.0 * vte {
-            let limited = if vold > 0.0 {
-                let arg = 1.0 + (vnew - vold) / vte;
-                if arg > 0.0 {
-                    vold + vte * arg.ln()
-                } else {
-                    vcrit
-                }
-            } else if vnew > 0.0 {
-                vte * (vnew / vte).ln()
-            } else {
-                // Only reachable when IS is so large that vcrit is negative:
-                // the log needs a positive voltage, and a step that ends
-                // reverse biased needs no limiting.
-                return (vnew, false);
-            };
-            (limited, true)
-        } else {
-            (vnew, false)
-        }
+        pnjlim(vnew, vold, self.vte(), self.vcrit())
     }
 
     /// Stamp the junction from `anode` to `cathode`, linearized at junction
@@ -388,12 +365,15 @@ mod tests {
         assert!((0.7..0.8).contains(&vcrit), "{vcrit}");
         // Below vcrit, or a small step: unchanged.
         assert_eq!(d.limit(0.5, 0.0), (0.5, false));
-        assert_eq!(d.limit(-50.0, 0.7), (-50.0, false));
+        assert_eq!(d.limit(-0.5, 0.7), (-0.5, false));
+        // A big reverse step from forward bias: no lower than -vold - 1.
+        assert_eq!(d.limit(-50.0, 0.7), (-1.7, true));
         assert_eq!(d.limit(vcrit + vte, vcrit), (vcrit + vte, false));
-        // A big forward step from a forward-biased junction: logarithmic.
+        // A big forward step from a forward-biased junction: logarithmic,
+        // in ngspice-42's form.
         let (v, limited) = d.limit(100.0, 0.8);
         assert!(limited);
-        assert!((v - (0.8 + vte * (1.0 + 99.2 / vte).ln())).abs() < 1e-15);
+        assert!((v - (0.8 + vte * (2.0 + (99.2 / vte - 2.0).ln()))).abs() < 1e-15);
         assert!(v < 1.1);
         // From reverse bias: vte ln(vnew / vte).
         let (v, limited) = d.limit(100.0, -1.0);
