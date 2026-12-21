@@ -1,0 +1,11 @@
+Saturating NPN switch with storage delay from TF and TR
+* features: res vsrc src_pulse bjt bjt_charge tran
+* golden: v(c) v(b)
+Vcc vcc 0 DC 5
+V1 in 0 PULSE(0 5 100n 5n 5n 1u 2u)
+Rb in b 4.7k
+Rc vcc c 1k
+Q1 c b 0 qsw
+.model qsw NPN(IS=1e-15 BF=100 BR=5 TF=0.5n TR=50n CJE=5p CJC=4p VJE=0.75 VJC=0.65)
+.tran 1n 2u
+.end

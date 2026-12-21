@@ -1,0 +1,9 @@
+Base current sweep with current-dependent base resistance (RB, RBM, IRB)
+* features: vsrc isrc bjt bjt_rb dc
+* golden: v(b) i(vc)
+Ib 0 b DC 0
+Q1 c b 0 qrb
+Vc c 0 DC 5
+.model qrb NPN(IS=1e-15 BF=100 RB=500 RBM=20 IRB=50u)
+.dc Ib 0 1m 10u
+.end

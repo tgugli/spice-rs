@@ -1,0 +1,12 @@
+JFET drain sweep with area=2.5 against a unit-area device
+* features: vsrc jfet area dc
+* golden: i(vd1) i(vd2)
+Vg g 0 DC -0.5
+Vd1 d1 0 DC 0
+Vd2 d2 0 DC 0
+J1 d1 g 0 jn
+J2 d2 g 0 jn area=2.5
+Vd d 0 DC 0
+.model jn NJF(VTO=-2 BETA=1m LAMBDA=0.02 RD=10 RS=10)
+.dc Vd1 0 10 0.1
+.end

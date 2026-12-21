@@ -1,0 +1,9 @@
+Low-current diode curve where the ISR/NR recombination current dominates
+* features: res vsrc diode diode_hi dc
+* golden: v(a) i(v1)
+V1 in 0 DC 0
+R1 in a 10
+D1 a 0 drec
+.model drec D(IS=1e-16 N=1 ISR=1e-11 NR=2)
+.dc V1 0 0.8 0.005
+.end

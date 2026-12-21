@@ -1,0 +1,11 @@
+N-channel JFET driven between on and pinch-off by a gate sine, with CGS and CGD coupling the gate swing into the drain
+* features: res vsrc src_sin jfet jfet_cap tran
+* golden: v(d) v(g)
+Vdd vdd 0 DC 10
+V1 in 0 SIN(-2 2.5 1meg)
+Rg in g 1k
+J1 d g 0 jn
+Rd vdd d 2.2k
+.model jn NJF(VTO=-3 BETA=0.8m LAMBDA=0.02 CGS=4p CGD=1.5p)
+.tran 1n 3u
+.end

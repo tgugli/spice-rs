@@ -1,0 +1,15 @@
+Common-emitter amplifier whose bandwidth is set by the junction capacitances and TF
+* features: res cap vsrc bjt bjt_charge ac
+* golden: v(c)
+Vcc vcc 0 DC 12
+V1 in 0 DC 0 AC 1
+Cin in b 10u
+R1 vcc b 82k
+R2 b 0 15k
+Rc vcc c 4.7k
+Re e 0 1k
+Ce e 0 100u
+Q1 c b e qhf
+.model qhf NPN(IS=1e-15 BF=150 VAF=80 RB=100 CJE=8p VJE=0.75 MJE=0.33 CJC=3p VJC=0.6 MJC=0.4 TF=0.4n)
+.ac dec 20 10 1g
+.end

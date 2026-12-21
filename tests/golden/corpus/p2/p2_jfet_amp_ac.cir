@@ -1,0 +1,13 @@
+JFET common-source amplifier with gate capacitances setting its bandwidth
+* features: res cap vsrc jfet jfet_cap ac
+* golden: v(d)
+Vdd vdd 0 DC 15
+V1 in 0 DC 0 AC 1
+Rg in g 50k
+Rd vdd d 3.3k
+Rs s 0 680
+Cs s 0 100u
+J1 d g s jc
+.model jc NJF(VTO=-2.5 BETA=1m LAMBDA=0.01 CGS=5p CGD=2p PB=0.8 FC=0.5)
+.ac dec 20 10 1g
+.end

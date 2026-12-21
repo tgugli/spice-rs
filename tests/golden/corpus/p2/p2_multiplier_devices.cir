@@ -1,0 +1,13 @@
+m= on diodes and MOSFETs: parallel copies of each device
+* features: res vsrc diode mos1 multiplier dc
+* golden: v(a) i(vd)
+V1 in 0 DC 0
+R1 in a 100
+D1 a 0 dm m=3
+Vdd dd 0 DC 3
+Vd dd d DC 0
+M1 d in 0 0 nm L=1u W=2u m=5
+.model dm D(IS=1e-14 RS=10)
+.model nm NMOS(LEVEL=1 VTO=0.5 KP=100u LAMBDA=0.02)
+.dc V1 0 2 0.02
+.end

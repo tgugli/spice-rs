@@ -1,0 +1,13 @@
+Cross-coupled CMOS latch: the off flag on one NMOS picks the stored state
+* features: vsrc mos1 device_off op
+* xyce: skip, Xyce ignores off on level 1 MOSFETs and settles in the other state
+* golden: v(q) v(qb)
+Vdd vdd 0 DC 3
+M1 q qb 0 0 nm L=1u W=2u off
+M2 q qb vdd vdd pm L=1u W=4u
+M3 qb q 0 0 nm L=1u W=2u
+M4 qb q vdd vdd pm L=1u W=4u
+.model nm NMOS(LEVEL=1 VTO=0.6 KP=100u LAMBDA=0.02)
+.model pm PMOS(LEVEL=1 VTO=-0.6 KP=40u LAMBDA=0.02)
+.op
+.end

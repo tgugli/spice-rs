@@ -1,0 +1,10 @@
+NMOS pass gate sampling a sine onto a hold capacitor, with gate charge injection
+* features: cap vsrc src_sin src_pulse mos1 mos1_cap tran
+* golden: v(h)
+V1 in 0 SIN(1.5 1 100k)
+Vck ck 0 PULSE(0 5 0 2n 2n 0.5u 2u)
+M1 in ck h 0 ns L=1u W=10u
+Ch h 0 1p
+.model ns NMOS(LEVEL=1 VTO=0.8 KP=100u GAMMA=0.4 TOX=15n CGSO=0.4n CGDO=0.4n CJ=0.3m)
+.tran 2n 10u
+.end
