@@ -1,0 +1,11 @@
+Diode current found at a given forward voltage, from a sweep
+* features: res vsrc diode dc meas_dc
+* golden: v(a)
+V1 in 0 DC 0
+R1 in a 100
+D1 a 0 dd
+.model dd D(IS=1e-14 N=1 RS=1)
+.dc V1 0 3 0.01
+.meas dc va2 find v(a) at=2
+.meas dc vin_at when v(a)=0.65
+.end

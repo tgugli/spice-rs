@@ -1,0 +1,14 @@
+AC measurements of a two-pole low-pass: peak magnitude and the -3 dB frequency
+* features: res cap vsrc ac meas_ac
+* xyce: skip, Xyce reports vp() in degrees where ngspice uses radians
+* golden: v(out)
+V1 in 0 DC 0 AC 1
+R1 in a 1k
+C1 a 0 10n
+R2 a out 1k
+C2 out 0 10n
+.ac dec 50 100 10meg
+.meas ac vpk max vm(out)
+.meas ac f3db when vm(out)=0.70710678 fall=1
+.meas ac ph1k find vp(out) at=1k
+.end
