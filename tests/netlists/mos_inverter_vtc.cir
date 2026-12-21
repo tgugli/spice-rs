@@ -1,0 +1,12 @@
+Transfer curve of two CMOS inverters in a chain
+* golden: v(out1) v(out2) i(vdd)
+VDD vdd 0 5
+VIN in 0 0
+MP1 out1 in vdd vdd pm L=1u W=20u
+MN1 out1 in 0 0 nm L=1u W=10u
+MP2 out2 out1 vdd vdd pm L=1u W=20u
+MN2 out2 out1 0 0 nm L=1u W=10u
+.model nm NMOS(VTO=0.7 KP=110u GAMMA=0.4 PHI=0.65 LAMBDA=0.04)
+.model pm PMOS(VTO=-0.8 KP=50u GAMMA=0.5 PHI=0.7 LAMBDA=0.05)
+.dc VIN 0 5 0.02
+.end

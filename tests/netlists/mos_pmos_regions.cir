@@ -1,0 +1,19 @@
+PMOS level 1 gate sweeps through cutoff, saturation and linear: body effect, inverse mode, RD and RS
+* golden: i(vd1) i(vd2) i(vd3) i(vs4) i(vdd) i(vb) v(d5)
+VDD vdd 0 5
+VG g 0 5
+VD1 d1 0 4.5
+M1 d1 g vdd vdd pm L=2u W=20u
+VD2 d2 0 1
+M2 d2 g vdd vdd pm L=2u W=20u
+VB b 0 7
+VD3 d3 0 3
+M3 d3 g vdd b pm L=2u W=20u
+VS4 s4 0 4
+M4 vdd g s4 b pm
+R1 d5 0 5k
+M5 d5 g vdd vdd pr L=1u W=10u
+.model pm PMOS(VTO=-0.8 KP=50u GAMMA=0.5 PHI=0.7 LAMBDA=0.05)
+.model pr PMOS(VTO=-0.6 KP=40u GAMMA=0.3 LAMBDA=0.03 RD=100 RS=30)
+.dc VG 5 0 -0.05
+.end

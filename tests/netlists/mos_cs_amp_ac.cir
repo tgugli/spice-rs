@@ -1,0 +1,11 @@
+Common-source NMOS amplifier with source degeneration, body effect and a load capacitor
+* golden: v(out) v(src)
+VDD vdd 0 10
+VIN g 0 DC 2 AC 1
+RD vdd out 10k
+M1 out g src 0 nm L=2u W=20u
+RS src 0 500
+CL out 0 1n
+.model nm NMOS(VTO=0.7 KP=110u GAMMA=0.4 PHI=0.65 LAMBDA=0.04)
+.ac dec 10 1k 100meg
+.end
