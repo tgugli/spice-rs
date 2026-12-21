@@ -1,0 +1,9 @@
+POLY(2) VCVS: a constant, linear terms and a cross product of two inputs
+* features: res vsrc vcvs poly op
+* golden: v(out)
+V1 a 0 DC 1.2
+V2 b 0 DC -0.7
+E1 out 0 POLY(2) a 0 b 0 0.1 2 -1 0 0.5 0
+R1 out 0 1k
+.op
+.end

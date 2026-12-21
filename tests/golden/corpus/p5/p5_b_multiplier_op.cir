@@ -1,0 +1,11 @@
+Behavioral source multiplying two node voltages, and a current source scaled by one
+* features: res vsrc bsource op
+* golden: v(p) v(q) v(a) v(b)
+V1 a 0 DC 1.5
+V2 b 0 DC -2.5
+B1 p 0 V = v(a)*v(b) + 0.5
+R1 p 0 1k
+B2 0 q I = 2m*v(a)
+R2 q 0 1k
+.op
+.end

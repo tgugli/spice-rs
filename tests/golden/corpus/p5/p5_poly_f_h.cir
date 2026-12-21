@@ -1,0 +1,12 @@
+POLY forms of the current-controlled sources
+* features: res vsrc cccs ccvs poly op
+* golden: v(a) v(b)
+V1 in 0 DC 3
+R1 in m 1k
+Vs m 0 DC 0
+F1 0 a POLY(1) Vs 0.5m 2 100
+R2 a 0 1k
+H1 b 0 POLY(1) Vs 0.1 1k 1e5
+R3 b 0 1k
+.op
+.end
