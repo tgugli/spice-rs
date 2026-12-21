@@ -1,0 +1,11 @@
+F and H sensing a resistor current swept through zero
+* golden: v(o1) v(o2) i(vs) i(h1)
+V1 in 0 DC 0
+R1 in s 1k
+Vs s 0 DC 0
+F1 0 o1 vs 2
+R2 o1 0 1k
+H1 o2 0 vs -1k
+R3 o2 0 2k
+.dc V1 -2 2 0.25
+.end

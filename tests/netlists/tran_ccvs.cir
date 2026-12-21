@@ -1,0 +1,13 @@
+Pulse current through an RL branch, sensed by H driving an RC and by F
+* golden: v(o) v(f) v(m) i(vsense) i(h1)
+V1 in 0 PULSE(0 1 0.1m 10u 10u 0.8m 2m)
+R1 in a 1k
+L1 a s 100m
+Vsense s 0 DC 0
+H1 o 0 vsense -1k
+R2 o f 1k
+C2 f 0 200n
+F1 m 0 vsense 0.5
+Rm m 0 2k
+.tran 5u 3m
+.end
