@@ -400,35 +400,16 @@ mod tests {
 
     #[test]
     fn device_refusals_are_line_numbered_errors() {
-        // Lines the parser can split but the devices refuse: never
-        // simulated with the offending part ignored.
+        // A device's refusal reaches the caller as a line-numbered error from
+        // each place a device can refuse: building it, checking a model
+        // (used or not) and binding it to another element. What each device
+        // refuses is tested in its own module, so this list names no device
+        // that is still being implemented.
         for (body, line) in [
-            ("R1 a 0 0", 2),                          // zero resistance
-            ("R1 a 0 1k tc=1", 2),                    // unsupported parameter
-            ("R1 a 0 1k off", 2),                     // unsupported flag
-            ("D1 a 0 dm 2\n.model dm D", 2),          // area
-            ("D1 a 0 dm\n.model dm D(CJO=1p)", 3),    // unsupported model parameter
-            ("D1 a 0 dm\n.model dm D(IS=0)", 3),      // invalid model parameter
-            ("D1 a 0 qm\n.model qm NPN", 3),          // unimplemented model type
+            ("R1 a 0 0", 2),                          // build
+            ("D1 a 0 dm\n.model dm D(IS=0)", 3),      // model check
             ("R2 a 0 1k\n.model unused D(RS=-1)", 3), // unused but invalid model
-            (
-                "E1 a 0 b 0 2 m=2
-R2 b 0 1k",
-                2,
-            ), // unsupported parameter
-            (
-                "G1 a 0 b 0 1m off
-R2 b 0 1k",
-                2,
-            ), // unsupported flag
-            ("F1 a 0 vx 2", 2),                       // unknown controlling source
-            ("H1 a 0 r9 2", 2),                       // control not a V source
-            ("L1 a 0 1m\nL2 a 0 1m\nK1 L1 L2 0.5", 4), // unimplemented devices
-            ("S1 a 0 a 0 sm\n.model sm SW", 3),
-            ("W1 a 0 v1 wm\n.model wm CSW", 3),
-            ("J1 a a 0 jm\n.model jm NJF", 3),
-            ("M1 a a 0 0 mm\n.model mm NMOS", 3),
-            ("Q1 a a 0 qm\n.model qm NPN", 3),
+            ("F1 a 0 vx 2", 2),                       // bind: unknown controlling source
         ] {
             let src = format!("t\n{body}\nV1 a 0 1\nR9 a 0 1k\n.op\n.end\n");
             let n = spice_netlist::parse(&src).unwrap_or_else(|e| panic!("{body}: {e}"));
