@@ -1,0 +1,13 @@
+Pulse into L1, coupled to L2 (dotted) and L3 (reversed)
+* golden: v(p) v(s) v(t) i(l1) i(l2) i(l3)
+V1 in 0 PULSE(0 1 0 1u 1u 50u 100u)
+R1 in p 10
+L1 p 0 100u
+L2 s 0 100u
+R2 s 0 100
+L3 0 t 100u
+R3 t 0 50
+K1 L1 L2 0.9
+K2 L3 L1 0.3
+.tran 0.1u 200u
+.end

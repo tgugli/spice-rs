@@ -1,0 +1,10 @@
+Transformer, k = 0.98, 1:2 turns, 50 ohm source into a 1k load
+* golden: v(p) v(s) i(v1) i(l2)
+V1 in 0 AC 1
+R1 in p 50
+L1 p 0 1m
+L2 s 0 4m
+K1 L1 L2 0.98
+R2 s 0 1k
+.ac dec 20 100 1meg
+.end
