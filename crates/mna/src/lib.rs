@@ -498,11 +498,51 @@ impl Pattern {
 }
 
 /// What [`solve`] keeps from the last system it solved on this thread:
-/// its pattern, and its factorization to replay on the next one (see
-/// [`SparseLu::refactor`]).
+/// its pattern, its factorization to replay on the next one (see
+/// [`SparseLu::refactor`]), and, after [`solve_unverified`], the refined
+/// answer, to finish checking if [`solve`] is asked for the same system.
 struct Cache {
     pattern: Pattern,
     lu: Option<SparseLu>,
+    draft: Option<Draft>,
+}
+
+/// A refined answer that hasn't had the condition estimate and error bound,
+/// with the values of the system it answers (whose structure is the
+/// cache's pattern).
+struct Draft {
+    vals: Vec<u64>,
+    rhs_terms: Vec<(usize, u64)>,
+    refined: Refined,
+}
+
+impl Draft {
+    fn values(sys: &System) -> (Vec<u64>, Vec<(usize, u64)>) {
+        (
+            sys.terms.iter().map(|t| t.val.to_bits()).collect(),
+            sys.rhs_terms
+                .iter()
+                .map(|&(r, v)| (r, v.to_bits()))
+                .collect(),
+        )
+    }
+
+    /// Whether `sys`, which has the cache's pattern, has exactly (bit for
+    /// bit) the values this answers.
+    fn answers(&self, sys: &System) -> bool {
+        sys.terms.len() == self.vals.len()
+            && sys
+                .terms
+                .iter()
+                .zip(&self.vals)
+                .all(|(t, &v)| t.val.to_bits() == v)
+            && sys.rhs_terms.len() == self.rhs_terms.len()
+            && sys
+                .rhs_terms
+                .iter()
+                .zip(&self.rhs_terms)
+                .all(|(&(r, v), &(r2, v2))| r == r2 && v.to_bits() == v2)
+    }
 }
 
 thread_local! {
@@ -1126,50 +1166,160 @@ fn pow2_recip(m: f64) -> f64 {
 /// on the structure and pivot sequence alone is skipped. Every check above
 /// still runs on every call.
 pub fn solve(sys: &System) -> Result<Solution, SolveError> {
+    solve_cached(sys, Checks::All)
+}
+
+/// [`solve`] without its last two checks, the condition estimate and the
+/// error bound, for a Newton iterate that is only a step towards an
+/// answer: the iteration's own convergence test decides whether it is one.
+/// Everything else is the same: equilibration, the singular-pivot and
+/// non-finite checks, and iterative refinement, so the answer is exactly
+/// (bit for bit) the one [`solve`] gives for the same system when [`solve`]
+/// accepts it.
+///
+/// What this returns is not checked well enough to report. A caller that
+/// accepts an iterate as its result must solve that iterate's system with
+/// [`solve`] and use that answer, or its refusal. (The repeat costs little:
+/// it replays the factorization kept from this call.)
+pub fn solve_unverified(sys: &System) -> Result<Vec<f64>, SolveError> {
+    solve_cached(sys, Checks::Refined).map(|s| s.x)
+}
+
+/// How much of [`solve`]'s checking to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Checks {
+    /// Every check.
+    All,
+    /// All but the condition estimate and the error bound (see
+    /// [`solve_unverified`]).
+    Refined,
+}
+
+/// [`solve`], with the factorization cache, doing `checks`.
+fn solve_cached(sys: &System, checks: Checks) -> Result<Solution, SolveError> {
     if sys.n == 0 {
         return Err(SolveError::Empty);
     }
-    let (pattern, last_lu) = match LAST.with(|last| last.borrow_mut().take()) {
-        Some(c) if c.pattern.matches(sys) => (c.pattern, c.lu),
-        _ => (Pattern::of(sys), None),
+    let (pattern, last_lu, draft) = match LAST.with(|last| last.borrow_mut().take()) {
+        Some(c) if c.pattern.matches(sys) => (c.pattern, c.lu, c.draft),
+        _ => (Pattern::of(sys), None, None),
     };
-    let (result, lu) = solve_with(sys, pattern.assemble(sys), |a: &Csc| {
-        if let Some(mut lu) = last_lu {
-            if lu.refactor(a)? {
-                return Ok(lu);
+    // The full solve of the system just solved unverified: finish checking
+    // that answer, which is exactly what solving afresh would refine.
+    if checks == Checks::All {
+        if let (Some(d), Some(lu)) = (&draft, &last_lu) {
+            if d.answers(sys) {
+                let d = draft.expect("matched above");
+                let result = verify(sys, d.refined, lu);
+                LAST.with(|last| {
+                    *last.borrow_mut() = Some(Cache {
+                        pattern,
+                        lu: last_lu,
+                        draft: None,
+                    })
+                });
+                return result.map(|(solution, _)| solution);
             }
         }
-        SparseLu::factor(a, &pattern.order)
-    });
-    LAST.with(|last| *last.borrow_mut() = Some(Cache { pattern, lu }));
-    result.map(|(solution, _)| solution)
+    }
+    let mut lu = None;
+    let refined = refine(
+        sys,
+        pattern.assemble(sys),
+        |a: &Csc| {
+            if let Some(mut lu) = last_lu {
+                if lu.refactor(a)? {
+                    return Ok(lu);
+                }
+            }
+            SparseLu::factor(a, &pattern.order)
+        },
+        &mut lu,
+    );
+    let (result, draft) = match (refined, checks) {
+        (Err(e), _) => (Err(e), None),
+        (Ok(r), Checks::All) => (
+            verify(sys, r, lu.as_ref().expect("refining factored")).map(|(s, _)| s),
+            None,
+        ),
+        (Ok(r), Checks::Refined) => {
+            if r.x.iter().any(|v| !v.is_finite()) {
+                (
+                    Err(SolveError::Inaccurate {
+                        error_bound: f64::INFINITY,
+                    }),
+                    None,
+                )
+            } else {
+                let solution = Solution {
+                    x: r.x.clone(),
+                    condition: f64::NAN,
+                    error_bound: f64::NAN,
+                };
+                let (vals, rhs_terms) = Draft::values(sys);
+                let draft = Draft {
+                    vals,
+                    rhs_terms,
+                    refined: r,
+                };
+                (Ok(solution), Some(draft))
+            }
+        }
+    };
+    LAST.with(|last| *last.borrow_mut() = Some(Cache { pattern, lu, draft }));
+    result
 }
 
 /// A checked answer with its column scales (see [`solve_with`]), or why
 /// there is none.
+#[cfg(test)]
 type Checked = Result<(Solution, Vec<f64>), SolveError>;
 
 /// The checks of [`solve`] around a given factorization of the
 /// equilibrated matrix. `a` is the assembled matrix of `sys`. Also returns
 /// the column scales, which turn the answer into the equilibrated units the
 /// error bound is relative to, and the factorization, if there was one.
+/// ([`solve`] does the same with its cache; the tests use this with other
+/// factorizations.)
+#[cfg(test)]
 fn solve_with<F: Factorization>(
     sys: &System,
     a: Csc,
     factor: impl FnOnce(&Csc) -> Result<F, SolveError>,
 ) -> (Checked, Option<F>) {
     let mut lu = None;
-    let result = check_with(sys, a, factor, &mut lu);
+    let result = refine(sys, a, factor, &mut lu)
+        .and_then(|r| verify(sys, r, lu.as_ref().expect("refining factored")));
     (result, lu)
 }
 
-/// [`solve_with`], leaving the factorization in `keep`.
-fn check_with<F: Factorization>(
+/// The equilibrated matrix, its scales, and the refined answer: what
+/// [`refine`] leaves for [`verify`].
+struct Refined {
+    scaled: Csc,
+    rs: Vec<f64>,
+    cs: Vec<f64>,
+    x: Vec<f64>,
+    /// The last refinement correction, if `x` hasn't changed since.
+    correction: Option<Vec<f64>>,
+}
+
+/// `x` scaled into the equilibrated system, solved with `lu`, and scaled
+/// back.
+fn solve_scaled<F: Factorization>(lu: &F, rs: &[f64], cs: &[f64], rhs: &[f64]) -> Vec<f64> {
+    let rb: Vec<f64> = rhs.iter().zip(rs).map(|(v, s)| v * s).collect();
+    lu.solve(&rb).iter().zip(cs).map(|(y, s)| y * s).collect()
+}
+
+/// The first part of [`solve`]'s checks: the non-finite and singular
+/// checks, equilibration, factoring (leaving the factorization in `keep`)
+/// and iterative refinement.
+fn refine<F: Factorization>(
     sys: &System,
     a: Csc,
     factor: impl FnOnce(&Csc) -> Result<F, SolveError>,
     keep: &mut Option<F>,
-) -> Result<(Solution, Vec<f64>), SolveError> {
+) -> Result<Refined, SolveError> {
     let n = sys.n;
     let b = sys.rhs.as_slice();
     if n == 0 {
@@ -1219,10 +1369,7 @@ fn check_with<F: Factorization>(
     }
 
     let lu: &F = keep.insert(factor(&scaled)?);
-    let solve_scaled = |rhs: &[f64]| -> Vec<f64> {
-        let rb: Vec<f64> = rhs.iter().zip(&rs).map(|(v, s)| v * s).collect();
-        lu.solve(&rb).iter().zip(&cs).map(|(y, s)| y * s).collect()
-    };
+    let solve_scaled = |rhs: &[f64]| solve_scaled(lu, &rs, &cs, rhs);
     let mut x = solve_scaled(b);
     // Iterative refinement with the residual computed in double-double
     // from the stamped terms. Each step corrects x by the error the
@@ -1253,6 +1400,33 @@ fn check_with<F: Factorization>(
             break;
         }
     }
+
+    Ok(Refined {
+        scaled,
+        rs,
+        cs,
+        x,
+        correction,
+    })
+}
+
+/// The rest of [`solve`]'s checks on a refined answer: the condition
+/// estimate and the error bound. `lu` is the factorization it was refined
+/// with.
+fn verify<F: Factorization>(
+    sys: &System,
+    r: Refined,
+    lu: &F,
+) -> Result<(Solution, Vec<f64>), SolveError> {
+    let Refined {
+        scaled,
+        rs,
+        cs,
+        x,
+        correction,
+    } = r;
+    let n = sys.n;
+    let solve_scaled = |rhs: &[f64]| solve_scaled(lu, &rs, &cs, rhs);
 
     let condition = scaled.norm1() * inverse_norm1_estimate(n, lu);
     if condition.is_nan() || condition > MAX_CONDITION {
@@ -1947,6 +2121,42 @@ mod sparse_tests {
             }
         }
 
+        /// An unverified solve gives bit for bit the answer the full solve
+        /// gives whenever the full solve answers, and only refuses what
+        /// the full solve refuses too.
+        #[test]
+        fn unverified_solves_are_the_checked_answers(
+            (n, stamps) in system(),
+            k in magnitude(-6.0, 6.0, true),
+        ) {
+            for sys in [build(n, &stamps), build(n, &rescaled(&stamps, k))] {
+                let quick = solve_unverified(&sys);
+                let full = solve(&sys);
+                match (&quick, &full) {
+                    (Ok(q), Ok(f)) => prop_assert_eq!(exact_x(q), exact_x(&f.x)),
+                    // A non-finite answer is refused by both, though the
+                    // full solve may name ill-conditioning first.
+                    (Err(SolveError::Inaccurate { .. }), Err(_)) => {}
+                    (Err(e), _) => prop_assert_eq!(Err(e.clone()), full.map(|_| ())),
+                    (Ok(_), Err(_)) => {}
+                }
+            }
+        }
+
+        /// A full solve after an unverified one of another system (same
+        /// structure, other values) doesn't take the other system's answer.
+        #[test]
+        fn a_draft_only_answers_its_own_system(
+            (n, stamps) in system(),
+            k in magnitude(-6.0, 6.0, true),
+        ) {
+            let first = build(n, &stamps);
+            let second = build(n, &rescaled(&stamps, k));
+            let _ = solve_unverified(&first);
+            let fresh = solve_with_sparse_lu(&second).map(|(s, _)| s);
+            prop_assert_eq!(exact(&solve(&second)), exact(&fresh));
+        }
+
         /// Replaying a factorization on new values gives bit for bit the
         /// factors a fresh factorization gives, or declines; either way
         /// the solves are the fresh ones.
@@ -2011,6 +2221,10 @@ mod sparse_tests {
                 prop_assert!(inf(&r) <= tol, "residual {:e} > {tol:e}", inf(&r));
             }
         }
+    }
+
+    fn exact_x(x: &[f64]) -> Vec<u64> {
+        x.iter().map(|v| v.to_bits()).collect()
     }
 
     /// A factorization's values and pivot sequence, as bits.

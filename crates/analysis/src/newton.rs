@@ -14,6 +14,13 @@
 //! - has each device limit its next evaluation points
 //!   ([`spice_devices::Nonlinear::limit`], SPICE-style step limiting).
 //!
+//! Iterates on the way are solved with `spice_mna::solve_unverified`, which
+//! skips the solver's condition estimate and error bound (most of the cost
+//! of a solve). The iterate that is accepted has its system solved again
+//! with every check, and the answer is that solve's, or its refusal; one
+//! that never converges has its last system checked too, so a refusal is
+//! reported as such.
+//!
 //! An iteration has converged only if it was neither damped nor limited, its
 //! update is small (`RELTOL` relative plus `VNTOL` / `ABSTOL` absolute), and
 //! the circuit's own equations, with the nonlinear currents evaluated
@@ -166,17 +173,25 @@ pub(crate) fn solve(
         l.stamp(&mut sys);
     }
     let linear_part = sys.mark();
-    let mut linear_solve = |eval: &[f64]| -> Result<Vec<f64>, NewtonError> {
+    // Solve the circuit linearized at `eval`, with every check of
+    // `spice_mna::solve` if `verified`, or without the condition estimate
+    // and error bound (`spice_mna::solve_unverified`) for an iterate that
+    // isn't being accepted. The two give the same answer, bit for bit,
+    // when the full solve accepts it.
+    let mut linear_solve = |eval: &[f64], verified: bool| -> Result<Vec<f64>, NewtonError> {
         sys.reset(&linear_part);
         for (d, slot, _) in c.nonlinear() {
             d.load(&mut sys, &eval[slot]);
         }
-        spice_mna::solve(&sys)
-            .map(|s| s.x)
-            .map_err(|e| NewtonError::Solve(solve_error(e, &c.u, context, dc_hint)))
+        let x = if verified {
+            spice_mna::solve(&sys).map(|s| s.x)
+        } else {
+            spice_mna::solve_unverified(&sys)
+        };
+        x.map_err(|e| NewtonError::Solve(solve_error(e, &c.u, context, dc_hint)))
     };
     if c.nonlinear.is_empty() {
-        x.copy_from_slice(&linear_solve(eval)?);
+        x.copy_from_slice(&linear_solve(eval, true)?);
         return Ok(1);
     }
 
@@ -184,8 +199,11 @@ pub(crate) fn solve(
     let mut last = String::from("no iterations were allowed");
     // Whether the evaluation points of this iteration's solve were limited.
     let mut limited = false;
+    // The evaluation points each iteration's system was linearized at.
+    let mut used = eval.to_vec();
     for iteration in 1..=max_iterations {
-        let full = linear_solve(eval)?;
+        used.copy_from_slice(eval);
+        let full = linear_solve(eval, false)?;
 
         let mut damped = false;
         let mut x_new = full.clone();
@@ -235,7 +253,20 @@ pub(crate) fn solve(
         let balanced = worst_res <= 1.0;
 
         if update_small && balanced && !damped && !limited {
-            return Ok(iteration);
+            // Accept this iterate only as the fully checked solve of its
+            // system answers it: that solve refuses an ill-conditioned or
+            // inaccurate system, and otherwise gives this same answer.
+            let checked = linear_solve(&used, true)?;
+            if checked
+                .iter()
+                .zip(&full)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+            {
+                return Ok(iteration);
+            }
+            // (Unreachable as the solver is specified; if it ever happened,
+            // the iteration goes on from the checked answer.)
+            x.copy_from_slice(&checked);
         }
         last = format!(
             "after the last iteration {} moved by {delta:e}{}{}, and the equation at {} \
@@ -251,6 +282,11 @@ pub(crate) fn solve(
             f[worst_res_at],
             worst_res,
         );
+    }
+    // A refused solve says more than "no convergence": check the last
+    // iteration's system as every iteration's used to be.
+    if max_iterations > 0 {
+        linear_solve(&used, true)?;
     }
     Err(NewtonError::NoConvergence {
         iterations: max_iterations,
