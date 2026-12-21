@@ -1,0 +1,8 @@
+Delayed, exponentially damped sine through an RC low-pass
+* features: res cap vsrc src_sin tran
+* golden: v(in) v(out)
+V1 in 0 SIN(0.5 2 10k 20u 5k 45)
+R1 in out 1k
+C1 out 0 4.7n
+.tran 0.1u 500u
+.end

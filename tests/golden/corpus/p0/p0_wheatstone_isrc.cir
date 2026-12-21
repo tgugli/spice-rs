@@ -1,0 +1,12 @@
+Unbalanced Wheatstone bridge fed by a current source, with a galvanometer resistor
+* features: res isrc vsrc op
+* golden: v(top) v(a) v(b) i(vmeter)
+I1 0 top DC 2m
+R1 top a 1k
+R2 top b 1.2k
+R3 a 0 2.2k
+R4 b 0 1.8k
+Rg a m 50
+Vmeter m b DC 0
+.op
+.end

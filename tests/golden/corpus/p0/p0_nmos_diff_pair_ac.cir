@@ -1,0 +1,14 @@
+NMOS differential pair with resistor loads and an ideal tail current
+* features: res vsrc isrc mos1 ac
+* golden: v(d1) v(d2) v(s)
+Vdd vdd 0 DC 5
+V1 g1 0 DC 2 AC 1
+V2 g2 0 DC 2
+Rd1 vdd d1 10k
+Rd2 vdd d2 10k
+M1 d1 g1 s 0 nm L=2u W=20u
+M2 d2 g2 s 0 nm L=2u W=20u
+Itail s 0 DC 200u
+.model nm NMOS(LEVEL=1 VTO=0.6 KP=100u GAMMA=0.3 LAMBDA=0.02)
+.ac dec 10 1 1meg
+.end

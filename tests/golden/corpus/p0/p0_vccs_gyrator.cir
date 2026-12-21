@@ -1,0 +1,11 @@
+Gyrator from two VCCSs turning a capacitor into a 10 mH inductor, in a resonant tank
+* features: res cap vsrc vccs ac
+* golden: v(a) v(b)
+V1 in 0 DC 0 AC 1
+R1 in a 1k
+C1 a 0 100n
+G1 0 b a 0 1m
+G2 a 0 b 0 1m
+C2 b 0 10n
+.ac dec 40 1k 100k
+.end

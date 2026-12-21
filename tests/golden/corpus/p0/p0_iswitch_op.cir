@@ -1,0 +1,13 @@
+Current-controlled switch closed by the current through a sense source
+* features: res vsrc iswitch op
+* golden: v(a) v(b) i(vsense)
+V1 in 0 DC 1
+R1 in m 500
+Vsense m 0 DC 0
+V2 p 0 DC 5
+R2 p a 1k
+W1 a b Vsense wmod
+R3 b 0 1k
+.model wmod CSW(IT=1m IH=0.2m RON=5 ROFF=1meg)
+.op
+.end

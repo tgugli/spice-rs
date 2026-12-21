@@ -1,0 +1,14 @@
+Current mirror made of an F source feeding a transresistance H stage
+* features: res vsrc cccs ccvs op
+* golden: v(a) v(b) v(c) i(vsense) i(vs2)
+V1 in 0 DC 5
+R1 in a 2.2k
+Vsense a 0 DC 0
+F1 0 b Vsense 3
+R2 b 0 1k
+Vs2 b c DC 0
+R3 c 0 470
+H1 d 0 Vs2 2k
+R4 d 0 10k
+.op
+.end
