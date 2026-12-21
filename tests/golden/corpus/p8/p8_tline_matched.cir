@@ -1,0 +1,9 @@
+Lossless transmission line, matched at both ends, carrying a pulse
+* features: res vsrc src_pulse tline tran
+* golden: v(a) v(b)
+V1 in 0 PULSE(0 2 1n 0.5n 0.5n 5n 40n)
+Rs in a 50
+T1 a 0 b 0 Z0=50 TD=10n
+RL b 0 50
+.tran 0.05n 60n
+.end

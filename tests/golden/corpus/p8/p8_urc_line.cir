@@ -1,0 +1,9 @@
+Uniform distributed RC line (URC) low-pass, by frequency
+* features: res vsrc urc ac
+* golden: v(out)
+V1 in 0 DC 0 AC 1
+U1 in out 0 urcm L=100u
+RL out 0 1meg
+.model urcm URC(K=2 FMAX=1g RPERL=10k CPERL=1e-10)
+.ac dec 20 1k 1g
+.end

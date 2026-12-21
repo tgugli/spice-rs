@@ -1,0 +1,10 @@
+Lossy transmission line (LTRA, RLC) driven by a step into a matched load
+* features: res vsrc src_pulse ltra tran
+* golden: v(a) v(b)
+V1 in 0 PULSE(0 1 1n 0.5n 0.5n 50n 100n)
+Rs in a 50
+O1 a 0 b 0 lline
+RL b 0 50
+.model lline LTRA(R=0.5 L=250n C=100p LEN=1)
+.tran 0.05n 60n
+.end

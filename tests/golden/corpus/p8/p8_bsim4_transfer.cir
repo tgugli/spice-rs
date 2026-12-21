@@ -1,0 +1,9 @@
+BSIM4 NMOS transfer curve, mostly default parameters
+* features: vsrc mos1 bsim4 dc
+* golden: i(vd)
+Vg g 0 DC 0
+Vd d 0 DC 1
+M1 d g 0 0 nb4 L=0.1u W=1u
+.model nb4 NMOS(LEVEL=14 VERSION=4.8 TOXE=2.5n VTH0=0.35 U0=0.03)
+.dc Vg 0 1.2 0.01
+.end

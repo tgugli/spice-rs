@@ -1,0 +1,11 @@
+BSIM3v3 CMOS inverter transfer curve
+* features: vsrc mos1 mos1_cap bsim3 dc
+* golden: v(out)
+Vdd vdd 0 DC 1.8
+Vin in 0 DC 0
+M1 out in 0 0 nb3 L=0.18u W=1u AD=0.5p AS=0.5p PD=3u PS=3u
+M2 out in vdd vdd pb3 L=0.18u W=2.5u AD=1.2p AS=1.2p PD=6u PS=6u
+.model nb3 NMOS(LEVEL=8 VERSION=3.3 TOX=4n VTH0=0.4 U0=400 NCH=1.7e17)
+.model pb3 PMOS(LEVEL=8 VERSION=3.3 TOX=4n VTH0=-0.42 U0=120 NCH=1.7e17)
+.dc Vin 0 1.8 0.01
+.end

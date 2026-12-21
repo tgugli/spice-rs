@@ -1,0 +1,9 @@
+JFET level 2 (Parker-Skellern) output curves at one gate bias
+* features: vsrc jfet jfet2 dc
+* golden: i(vd)
+Vg g 0 DC -0.5
+Vd d 0 DC 0
+J1 d g 0 jp2
+.model jp2 NJF(LEVEL=2 VTO=-2 BETA=1m LAMBDA=0.02 RD=5 RS=5 VST=0.2 XI=10 MVST=0 Z=0.5)
+.dc Vd 0 8 0.05
+.end
