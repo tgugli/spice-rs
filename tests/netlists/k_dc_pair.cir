@@ -1,0 +1,11 @@
+Coupled inductors at DC: no effect, both inductors are shorts
+* golden: v(a) v(b) i(l1) i(l2)
+V1 in 0 5
+L1 in a 1m
+R1 a 0 1k
+L2 b 0 4m
+R2 b 0 1k
+I1 0 b 2m
+K1 L1 L2 0.5
+.op
+.end
