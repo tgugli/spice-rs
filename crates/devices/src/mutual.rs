@@ -22,7 +22,10 @@
 //!   truncation error control as part of the coupling too.
 //!
 //! An inductor may be coupled to any number of others, one K element per
-//! pair.
+//! pair: a second K on the same pair is refused. Each system of coupled
+//! inductors must also be physically possible as a whole: its inductance
+//! matrix must be positive semidefinite (see [`check_system`]), which
+//! `0 < k <= 1` on each pair alone doesn't ensure.
 
 use crate::device::reject_extras;
 use crate::{
@@ -30,7 +33,7 @@ use crate::{
     Step, Tran,
 };
 use spice_mna::System;
-use spice_netlist::Element;
+use spice_netlist::{Element, Netlist};
 
 pub struct Mutual {
     /// The two inductors' names, for `bind`.
@@ -43,9 +46,66 @@ pub struct Mutual {
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
     reject_extras(e, 1)?;
-    let mut inductance = [0.0; 2];
-    for (refname, l) in e.card.refs.iter().zip(&mut inductance) {
-        let Some(other) = b.netlist.element(refname) else {
+    let c = coupling(e, b.netlist)?;
+    // The other K elements that pass their own checks, in netlist order.
+    let all: Vec<(&Element, Coupling)> = b
+        .netlist
+        .elements
+        .iter()
+        .filter(|o| o.letter() == 'k')
+        .filter_map(|o| Some((o, coupling(o, b.netlist).ok()?)))
+        .collect();
+    if let Some((first, _)) = all
+        .iter()
+        .take_while(|(o, _)| o.name != e.name)
+        .find(|(_, o)| o.same_pair(&c))
+    {
+        return Err(DeviceError::at(
+            e.line,
+            format!(
+                "{}: {} and {} are already coupled by {}",
+                e.name, c.inductors[0], c.inductors[1], first.name
+            ),
+        ));
+    }
+    // Only the first K of each pair counts: a repeat is refused on its own
+    // line.
+    let mut unique: Vec<(&Element, Coupling)> = Vec::new();
+    for (o, oc) in all {
+        if !unique.iter().any(|(_, u)| u.same_pair(&oc)) {
+            unique.push((o, oc));
+        }
+    }
+    check_system(e, &c, &unique)?;
+    Ok(Box::new(Mutual {
+        k: [usize::MAX; 2],
+        henries: c.k * (c.henries[0] * c.henries[1]).sqrt(),
+        inductors: c.inductors,
+    }))
+}
+
+/// One K element's coupling, checked on its own.
+struct Coupling {
+    inductors: [String; 2],
+    henries: [f64; 2],
+    k: f64,
+}
+
+impl Coupling {
+    fn same_pair(&self, other: &Coupling) -> bool {
+        let [a, b] = &self.inductors;
+        let [c, d] = &other.inductors;
+        (a == c && b == d) || (a == d && b == c)
+    }
+}
+
+/// K element `e`'s coupling, or why it is refused on its own: an unknown
+/// or non-inductor reference, a self-coupling, `k` outside (0, 1], or an
+/// inductance that isn't positive.
+fn coupling(e: &Element, netlist: &Netlist) -> Result<Coupling, DeviceError> {
+    let mut henries = [0.0; 2];
+    for (refname, l) in e.card.refs.iter().zip(&mut henries) {
+        let Some(other) = netlist.element(refname) else {
             return Err(DeviceError::at(
                 e.line,
                 format!("{}: no inductor named {refname}", e.name),
@@ -75,8 +135,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
             format!("{}: coupling coefficient {k} is outside (0, 1]", e.name),
         ));
     }
-    let product = inductance[0] * inductance[1];
-    if product.is_nan() || product <= 0.0 {
+    if !henries.iter().all(|&l| l > 0.0) {
         return Err(DeviceError::at(
             e.line,
             format!(
@@ -85,11 +144,112 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
             ),
         ));
     }
-    Ok(Box::new(Mutual {
+    Ok(Coupling {
         inductors: [l1.clone(), l2.clone()],
-        k: [usize::MAX; 2],
-        henries: k * product.sqrt(),
-    }))
+        henries,
+        k,
+    })
+}
+
+/// Refuse `e` if the system of inductors it belongs to (every inductor
+/// linked to its own through the K elements of `all`) has couplings no
+/// physical set of inductors can have: an inductance matrix that is not
+/// positive semidefinite. Its stored energy could then be negative, and
+/// the transient grows without bound or the matrix is singular.
+///
+/// ngspice-42 makes the same check (`muttemp.c`) but only prints a
+/// warning and simulates anyway; here it is an error at the line of the
+/// system's first K element, which is built first. Unlike ngspice, a
+/// semidefinite matrix is accepted (a pair or a complete set of perfect,
+/// `k = 1`, couplings), and nothing else is exempt.
+fn check_system(
+    e: &Element,
+    c: &Coupling,
+    all: &[(&Element, Coupling)],
+) -> Result<(), DeviceError> {
+    // Grow the system from e's inductors.
+    let mut inductors: Vec<&str> = c.inductors.iter().map(String::as_str).collect();
+    let mut members: Vec<usize> = Vec::new();
+    loop {
+        let before = members.len();
+        for (i, (_, o)) in all.iter().enumerate() {
+            if !members.contains(&i) && o.inductors.iter().any(|l| inductors.contains(&l.as_str()))
+            {
+                members.push(i);
+                for l in &o.inductors {
+                    if !inductors.contains(&l.as_str()) {
+                        inductors.push(l);
+                    }
+                }
+            }
+        }
+        if members.len() == before {
+            break;
+        }
+    }
+    members.sort_unstable();
+    // The inductance matrix scaled to a unit diagonal: k on each coupled
+    // pair, 0 elsewhere.
+    let n = inductors.len();
+    let index = |l: &str| inductors.iter().position(|&x| x == l).expect("a member");
+    let mut a = vec![0.0; n * n];
+    for i in 0..n {
+        a[i * n + i] = 1.0;
+    }
+    for &m in &members {
+        let o = &all[m].1;
+        let (i, j) = (index(&o.inductors[0]), index(&o.inductors[1]));
+        a[i * n + j] = o.k;
+        a[j * n + i] = o.k;
+    }
+    if positive_semidefinite(&mut a, n) {
+        return Ok(());
+    }
+    let names = |v: Vec<&str>| v.join(", ");
+    Err(DeviceError::at(
+        e.line,
+        format!(
+            "{}: couplings {} of inductors {} are not physically possible: \
+             their inductance matrix is not positive semidefinite",
+            e.name,
+            names(members.iter().map(|&m| all[m].0.name.as_str()).collect()),
+            names(inductors.clone()),
+        ),
+    ))
+}
+
+/// Whether the symmetric `n` by `n` matrix `a` (row-major, unit diagonal)
+/// is positive semidefinite, by symmetric Gaussian elimination. A pivot
+/// within rounding of zero is accepted only if the rest of its column is
+/// too (as it must be in a semidefinite matrix). `a` is overwritten.
+fn positive_semidefinite(a: &mut [f64], n: usize) -> bool {
+    /// Rounding allowance on a pivot, relative to the unit diagonal.
+    const PIVOT_TOL: f64 = 1e-12;
+    /// Allowance on the rest of a zero pivot's column: in a semidefinite
+    /// matrix `a_ij^2 <= a_ii a_jj`, so it is about the square root.
+    const COLUMN_TOL: f64 = 1e-6;
+    for p in 0..n {
+        let pivot = a[p * n + p];
+        if pivot < -PIVOT_TOL {
+            return false;
+        }
+        if pivot <= PIVOT_TOL {
+            if (p + 1..n).any(|i| a[i * n + p].abs() > COLUMN_TOL) {
+                return false;
+            }
+            continue;
+        }
+        for i in p + 1..n {
+            let f = a[i * n + p] / pivot;
+            if f == 0.0 {
+                continue;
+            }
+            for j in p + 1..n {
+                a[i * n + j] -= f * a[p * n + j];
+            }
+        }
+    }
+    true
 }
 
 impl Mutual {
@@ -221,6 +381,85 @@ mod tests {
         // k = 1 is allowed.
         let b = bench(&format!("{ls}\nK1 L1 L2 1"));
         assert_eq!(b.devices.len(), 4);
+    }
+
+    /// The line and message of the refusal of `body`, built in netlist
+    /// order as the circuit does.
+    fn first_refusal(body: &str) -> Option<(usize, String)> {
+        let n = spice_netlist::parse(&format!("t\n{body}\n.end\n")).unwrap();
+        let node = |_: &str| Some(0);
+        let b = Build::new(&n, &node);
+        n.elements
+            .iter()
+            .find_map(|e| match crate::registry::build(e, &b) {
+                Err(DeviceError::Netlist { line, message }) => Some((line, message)),
+                Err(other) => panic!("{body}: {other}"),
+                Ok(_) => None,
+            })
+    }
+
+    const THREE: &str = "L1 a 0 1m\nL2 b 0 4m\nL3 c 0 9m\nR1 a b 1k\nR2 b c 1k";
+
+    #[test]
+    fn a_pair_coupled_twice_is_refused_at_the_repeat() {
+        // Two K elements on one pair would add M twice (k = 1.6 here).
+        for (k2, want) in [
+            ("K2 L1 L2 0.8", "k2: l1 and l2 are already coupled by k1"),
+            ("K2 L2 L1 0.8", "k2: l2 and l1 are already coupled by k1"),
+        ] {
+            let body = format!("{THREE}\nK1 L1 L2 0.8\n{k2}");
+            assert_eq!(first_refusal(&body), Some((8, want.to_owned())));
+        }
+    }
+
+    #[test]
+    fn impossible_systems_are_refused_at_their_first_k() {
+        for ks in [
+            // ngspice-42 warns "is not positive definite" for this one.
+            "K1 L1 L2 0.9\nK2 L2 L3 0.9\nK3 L1 L3 0.1",
+            // Perfect couplings in a chain without the closing pair.
+            "K1 L1 L2 1\nK2 L2 L3 1",
+            // Nearly perfect, with the third pair too weak.
+            "K1 L1 L2 0.99999999\nK2 L2 L3 1\nK3 L1 L3 0.99",
+        ] {
+            let (line, msg) = first_refusal(&format!("{THREE}\n{ks}")).expect(ks);
+            assert_eq!(line, 7, "{ks}: {msg}");
+            assert!(msg.starts_with("k1: couplings k1, k2"), "{ks}: {msg}");
+            assert!(msg.contains("of inductors l1, l2, l3"), "{ks}: {msg}");
+            assert!(msg.contains("not positive semidefinite"), "{ks}: {msg}");
+        }
+        // A system refused because of a K that comes after another system.
+        let body = format!(
+            "{THREE}\nL4 d 0 1m\nL5 e 0 1m\nK9 L4 L5 0.5\n\
+                            K1 L1 L2 1\nK2 L2 L3 1"
+        );
+        let (line, msg) = first_refusal(&body).expect("refused");
+        assert_eq!(line, 10, "{msg}");
+        assert!(msg.starts_with("k1: couplings k1, k2 of"), "{msg}");
+    }
+
+    #[test]
+    fn possible_systems_are_accepted() {
+        for ks in [
+            // Positive definite, though K1 and K2 alone are not.
+            "K1 L1 L2 0.9\nK2 L2 L3 0.9\nK3 L1 L3 0.9",
+            // Perfect couplings, complete: semidefinite.
+            "K1 L1 L2 1\nK2 L2 L3 1\nK3 L1 L3 1",
+            "K1 L1 L2 1",
+            // Two separate systems.
+            "K1 L1 L2 0.5\nL4 d 0 1m\nK2 L3 L4 1",
+        ] {
+            assert_eq!(first_refusal(&format!("{THREE}\n{ks}")), None, "{ks}");
+        }
+    }
+
+    #[test]
+    fn a_bad_k_is_refused_on_its_own_line_not_in_another_system() {
+        // K2 is invalid by itself; K1's system check leaves it out.
+        let (line, msg) =
+            first_refusal(&format!("{THREE}\nK1 L1 L2 0.9\nK2 L2 L3 1.5")).expect("refused");
+        assert_eq!(line, 8, "{msg}");
+        assert!(msg.contains("outside (0, 1]"), "{msg}");
     }
 
     /// Unknowns: a, b, i(l1), i(l2). M = 0.5 sqrt(1m 4m) = 1 mH.
