@@ -1,0 +1,8 @@
+N-channel JFET output curve, from inverse mode through zero to saturation, through RD and RS
+* golden: i(vds) i(vgs)
+VDS d 0 DC 0
+VGS g 0 DC -0.8
+J1 d g 0 jn
+.model jn NJF(VTO=-2.2 BETA=1.1m LAMBDA=0.03 B=0.7 PB=0.9 IS=5e-14 RD=12 RS=18)
+.dc VDS -0.5 10 0.05
+.end

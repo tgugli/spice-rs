@@ -1,22 +1,953 @@
-//! `Jxxx d g s model [area]` with `.model name NJF(...)` or `PJF(...)`, a
-//! JFET: not implemented yet.
+//! `Jxxx d g s model [area]` with `.model name NJF(...)` or `PJF(...)`: a
+//! junction field-effect transistor, ngspice's level 1 JFET (the Shichman
+//! and Hodges model with the Sydney University doping-tail extension).
 //!
-//! The parser already splits the line (see `spice_netlist::layout`), and the
-//! parser accepts `.model ... NJF` and `PJF`. Building one refuses the
-//! netlist with a line-numbered error. To implement the device, replace
-//! [`build`] and [`check_model`] with the real thing in this file only; the
-//! registry already points here.
+//! Supported input: three nodes, a model name and an optional area factor
+//! (default 1, positive), which scales `BETA`, `IS` and the conductances of
+//! `RD` and `RS`. No other values, parameters or flags.
+//!
+//! The model takes, with ngspice's defaults:
+//!
+//! | parameter      | meaning                               | default |
+//! |----------------|---------------------------------------|---------|
+//! | `VTO` (`VT0`)  | threshold (pinch-off) voltage, V      | -2      |
+//! | `BETA`         | transconductance parameter, A/V²      | 1e-4    |
+//! | `LAMBDA`       | channel-length modulation, 1/V        | 0       |
+//! | `B`            | doping-tail parameter                 | 1       |
+//! | `PB`           | gate junction potential, V            | 1       |
+//! | `IS`           | gate junction saturation current, A   | 1e-14   |
+//! | `RD`, `RS`     | drain and source resistance, ohms     | 0       |
+//!
+//! `BETA` must not be negative, `IS` must be positive, `RD` and `RS` must not
+//! be negative, and `PB` must differ from `VTO` (the doping tail divides by
+//! their difference). Any other model parameter is refused: there is no
+//! gate capacitance (`CGS`, `CGD`, `FC`) yet, and ngspice-42's level 1 JFET
+//! has no emission coefficient `N`, so the gate junctions use `vt`.
+//!
+//! The device is evaluated at 27 °C, ngspice's default, with `TNOM` equal to
+//! it, so no temperature adjustment applies. A `PJF` is an `NJF` with every
+//! voltage and current negated, as in ngspice: `VTO` is the same number for
+//! both (negative for a depletion device).
+//!
+//! In terms of `vgs` and `vgd` (each multiplied by -1 for a `PJF`) across the
+//! intrinsic device, between the internal drain and source nodes that `RD`
+//! and `RS` add when they are not zero (not reported):
+//!
+//! - each gate junction carries `IS (exp(v / vt) - 1) + GMIN v`, replaced
+//!   below `-3 vt` by ngspice's `-IS (1 + (3 vt / (e v))³) + GMIN v`;
+//! - the channel, for `vds >= 0` with `vgst = vgs - VTO`, carries nothing in
+//!   cutoff (`vgst <= 0`), and otherwise
+//!   `BETA (1 + LAMBDA vds) vds (vds (Bf vds - B) + vgst (2 B + 3 Bf (vgst -
+//!   vds)))` in the linear region (`vds <= vgst`) and
+//!   `BETA (1 + LAMBDA vds) vgst² (B + Bf vgst)` in saturation, with
+//!   `Bf = (1 - B) / (PB - VTO)`; for `vds < 0` the drain and source swap
+//!   roles (ngspice's inverse mode).
+//!
+//! - DC: Newton-Raphson on `vgs` and `vgd`, starting at -1 V each as ngspice
+//!   does, limited with `pnjlim` and then ngspice's `fetlim`
+//!   ([`pnjlim`](crate::device::pnjlim), [`fetlim`]); `RD` and `RS` are linear conductances.
+//! - AC: the small-signal conductances and transconductance at the
+//!   operating point. No gate capacitance yet.
+//! - Transient: as at DC, at each time point, starting from the last
+//!   accepted point. No charge storage yet.
 
-use crate::device::{model_not_supported_yet, not_supported_yet};
-use crate::{Build, Device, DeviceError};
+use crate::device::{pnjlim, reject_extras, voltage};
+use crate::{
+    ac, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear,
+    Reactive, Step, Tran, Unknowns, GMIN,
+};
+use spice_mna::System;
 use spice_netlist::{Element, Model};
 
-/// Refuses: the model type is not supported yet.
-pub fn check_model(name: &str, m: &Model) -> Result<(), DeviceError> {
-    Err(model_not_supported_yet(name, m))
+/// `.model <name> NJF(...)` or `PJF(...)`, with ngspice's defaults for
+/// omitted values.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JfetModel {
+    /// +1 for `NJF`, -1 for `PJF`.
+    pub polarity: f64,
+    /// Threshold voltage, V. Default -2.
+    pub vto: f64,
+    /// Transconductance parameter, A/V². Default 1e-4. Not negative.
+    pub beta: f64,
+    /// Channel-length modulation, 1/V. Default 0.
+    pub lambda: f64,
+    /// Doping-tail parameter. Default 1.
+    pub b: f64,
+    /// Gate junction potential, V. Default 1. Not equal to `vto`.
+    pub pb: f64,
+    /// Gate junction saturation current, A. Default 1e-14. Positive.
+    pub is: f64,
+    /// Drain resistance, ohms. Default 0. Not negative.
+    pub rd: f64,
+    /// Source resistance, ohms. Default 0. Not negative.
+    pub rs: f64,
 }
 
-/// Refuses: JFETs are not supported yet.
-pub fn build(e: &Element, _b: &Build) -> Result<Box<dyn Device>, DeviceError> {
-    Err(not_supported_yet(e, "JFETs"))
+impl JfetModel {
+    /// The model's parameters, each checked, with defaults for the rest.
+    pub fn from_model(m: &Model) -> Result<JfetModel, DeviceError> {
+        let polarity = match m.kind.as_str() {
+            "njf" => 1.0,
+            "pjf" => -1.0,
+            other => {
+                return Err(DeviceError::at(
+                    m.line,
+                    format!("type {} is not a JFET model", other.to_ascii_uppercase()),
+                ))
+            }
+        };
+        let mut j = JfetModel {
+            polarity,
+            vto: -2.0,
+            beta: 1e-4,
+            lambda: 0.0,
+            b: 1.0,
+            pb: 1.0,
+            is: 1e-14,
+            rd: 0.0,
+            rs: 0.0,
+        };
+        let bad = |msg: String| Err(DeviceError::at(m.line, msg));
+        for (p, v) in &m.params {
+            let v = *v;
+            match p.as_str() {
+                "vto" | "vt0" => j.vto = v,
+                "lambda" => j.lambda = v,
+                "b" => j.b = v,
+                "pb" => j.pb = v,
+                "is" if v > 0.0 => j.is = v,
+                "beta" if v >= 0.0 => j.beta = v,
+                "rd" if v >= 0.0 => j.rd = v,
+                "rs" if v >= 0.0 => j.rs = v,
+                "is" => return bad("is must be positive".into()),
+                "beta" | "rd" | "rs" => return bad(format!("{p} must not be negative")),
+                _ => {
+                    return bad(format!(
+                        "JFET model parameter {p:?} is not supported \
+                         (VTO, BETA, LAMBDA, B, PB, IS, RD, RS)"
+                    ))
+                }
+            }
+        }
+        if j.pb == j.vto {
+            return bad("pb must differ from vto (the doping tail divides by pb - vto)".into());
+        }
+        Ok(j)
+    }
+}
+
+/// Check a `.model ... NJF(...)` or `PJF(...)` card.
+pub fn check_model(_name: &str, m: &Model) -> Result<(), DeviceError> {
+    JfetModel::from_model(m).map(|_| ())
+}
+
+/// ngspice's FET gate voltage limiting (`DEVfetlim`): a new gate voltage
+/// `vnew` is kept from jumping far across the threshold `vto` from the
+/// previous evaluation point `vold`.
+pub fn fetlim(vnew: f64, vold: f64, vto: f64) -> f64 {
+    let vtsthi = (2.0 * (vold - vto)).abs() + 2.0;
+    let vtstlo = (vold - vto).abs() + 1.0;
+    let vtox = vto + 3.5;
+    let delv = vnew - vold;
+    if vold >= vto {
+        if vold >= vtox {
+            if delv <= 0.0 {
+                // Going off.
+                if vnew >= vtox {
+                    if -delv > vtstlo {
+                        return vold - vtstlo;
+                    }
+                    vnew
+                } else {
+                    vnew.max(vto + 2.0)
+                }
+            } else if delv >= vtsthi {
+                // Staying on.
+                vold + vtsthi
+            } else {
+                vnew
+            }
+        } else if delv <= 0.0 {
+            // Middle region, decreasing.
+            vnew.max(vto - 0.5)
+        } else {
+            // Middle region, increasing.
+            vnew.min(vto + 4.0)
+        }
+    } else if delv <= 0.0 {
+        // Off, going further off.
+        if -delv > vtsthi {
+            vold - vtsthi
+        } else {
+            vnew
+        }
+    } else {
+        // Off, turning on.
+        let vtemp = vto + 0.5;
+        if vnew <= vtemp {
+            if delv > vtstlo {
+                vold + vtstlo
+            } else {
+                vnew
+            }
+        } else {
+            vtemp
+        }
+    }
+}
+
+/// The intrinsic JFET of one instance, in the `NJF` frame (a `PJF`'s
+/// voltages and currents are negated around it), with the area factor
+/// applied.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Jfet {
+    pub vto: f64,
+    /// `BETA` times area.
+    pub beta: f64,
+    pub lambda: f64,
+    pub b: f64,
+    /// `(1 - B) / (PB - VTO)`.
+    pub bfac: f64,
+    /// `IS` times area.
+    pub csat: f64,
+    /// ngspice's `vcrit`, from `IS` without the area factor.
+    pub vcrit: f64,
+}
+
+/// The intrinsic JFET's currents and their derivatives at one point, in the
+/// `NJF` frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JfetOp {
+    /// Gate-source junction current, gate to source, A.
+    pub cgs: f64,
+    /// Its derivative with respect to `vgs`, S.
+    pub ggs: f64,
+    /// Gate-drain junction current, gate to drain, A.
+    pub cgd: f64,
+    /// Its derivative with respect to `vgd`, S.
+    pub ggd: f64,
+    /// Channel current, drain to source, A.
+    pub cdrain: f64,
+    /// Its derivative with respect to `vgs` at fixed `vds`, S.
+    pub gm: f64,
+    /// Its derivative with respect to `vds` at fixed `vgs`, S.
+    pub gds: f64,
+}
+
+impl JfetOp {
+    /// Current into each terminal from outside (gate, drain, source), in the
+    /// `NJF` frame, each with its derivatives with respect to `vgs` and
+    /// `vds`.
+    fn terminals(&self) -> [(f64, [f64; 2]); 3] {
+        let (ggs, ggd, gm, gds) = (self.ggs, self.ggd, self.gm, self.gds);
+        [
+            (self.cgs + self.cgd, [ggs + ggd, -ggd]),
+            (self.cdrain - self.cgd, [gm - ggd, gds + ggd]),
+            (-self.cdrain - self.cgs, [-gm - ggs, -gds]),
+        ]
+    }
+}
+
+impl Jfet {
+    /// The instance's intrinsic device from its model and area factor.
+    pub fn new(m: &JfetModel, area: f64) -> Jfet {
+        let vt = thermal_voltage();
+        Jfet {
+            vto: m.vto,
+            beta: m.beta * area,
+            lambda: m.lambda,
+            b: m.b,
+            bfac: (1.0 - m.b) / (m.pb - m.vto),
+            csat: m.is * area,
+            vcrit: vt * (vt / (std::f64::consts::SQRT_2 * m.is)).ln(),
+        }
+    }
+
+    /// One gate junction's current and its derivative (with [`GMIN`]) at
+    /// junction voltage `v`, as ngspice evaluates it: exponential down to
+    /// `-3 vt`, then approaching `-IS` as a cubic in `1 / v`.
+    pub fn junction(&self, v: f64) -> (f64, f64) {
+        let vt = thermal_voltage();
+        if v < -3.0 * vt {
+            let arg = 3.0 * vt / (v * std::f64::consts::E);
+            let arg = arg * arg * arg;
+            (
+                -self.csat * (1.0 + arg) + GMIN * v,
+                self.csat * 3.0 * arg / v + GMIN,
+            )
+        } else {
+            let ev = (v / vt).exp();
+            (
+                self.csat * (ev - 1.0) + GMIN * v,
+                self.csat * ev / vt + GMIN,
+            )
+        }
+    }
+
+    /// The channel current (drain to source) and its derivatives with
+    /// respect to `vgs` (at fixed `vds`) and `vds` (at fixed `vgs`), as
+    /// ngspice-42's `JFETload` computes them.
+    pub fn channel(&self, vgs: f64, vgd: f64) -> (f64, f64, f64) {
+        let vds = vgs - vgd;
+        let (beta, lambda, b) = (self.beta, self.lambda, self.b);
+        if vds >= 0.0 {
+            let vgst = vgs - self.vto;
+            if vgst <= 0.0 {
+                return (0.0, 0.0, 0.0);
+            }
+            let betap = beta * (1.0 + lambda * vds);
+            if vgst >= vds {
+                // Normal mode, linear region.
+                let apart = 2.0 * b + 3.0 * self.bfac * (vgst - vds);
+                let cpart = vds * (vds * (self.bfac * vds - b) + vgst * apart);
+                let gm = betap * vds * (apart + 3.0 * self.bfac * vgst);
+                let gds = betap * (vgst - vds) * apart + beta * lambda * cpart;
+                (betap * cpart, gm, gds)
+            } else {
+                // Normal mode, saturation region.
+                let bfac = vgst * self.bfac;
+                let gm = betap * vgst * (2.0 * b + 3.0 * bfac);
+                let cpart = vgst * vgst * (b + bfac);
+                (betap * cpart, gm, lambda * beta * cpart)
+            }
+        } else {
+            let vgdt = vgd - self.vto;
+            if vgdt <= 0.0 {
+                return (0.0, 0.0, 0.0);
+            }
+            let betap = beta * (1.0 - lambda * vds);
+            if vgdt + vds >= 0.0 {
+                // Inverse mode, linear region.
+                let apart = 2.0 * b + 3.0 * self.bfac * (vgdt + vds);
+                let cpart = vds * (-vds * (-self.bfac * vds - b) + vgdt * apart);
+                let gm = betap * vds * (apart + 3.0 * self.bfac * vgdt);
+                let gds = betap * (vgdt + vds) * apart - beta * lambda * cpart - gm;
+                (betap * cpart, gm, gds)
+            } else {
+                // Inverse mode, saturation region.
+                let bfac = vgdt * self.bfac;
+                let gm = -betap * vgdt * (2.0 * b + 3.0 * bfac);
+                let cpart = vgdt * vgdt * (b + bfac);
+                (-betap * cpart, gm, lambda * beta * cpart - gm)
+            }
+        }
+    }
+
+    /// Every current and derivative at `vgs`, `vgd`.
+    pub fn eval(&self, vgs: f64, vgd: f64) -> JfetOp {
+        let (cgs, ggs) = self.junction(vgs);
+        let (cgd, ggd) = self.junction(vgd);
+        let (cdrain, gm, gds) = self.channel(vgs, vgd);
+        JfetOp {
+            cgs,
+            ggs,
+            cgd,
+            ggd,
+            cdrain,
+            gm,
+            gds,
+        }
+    }
+
+    /// The next evaluation point for one gate junction voltage, from the
+    /// Newton iterate's `vnew` and the previous point `vold`: ngspice's
+    /// `pnjlim` (monotonic SPICE3 step, ngspice-42 floor), then `fetlim`. Returns whether it differs from `vnew`.
+    pub fn limit(&self, vnew: f64, vold: f64) -> (f64, bool) {
+        let (v, _) = pnjlim(vnew, vold, thermal_voltage(), self.vcrit);
+        let v = fetlim(v, vold, self.vto);
+        (v, v != vnew)
+    }
+}
+
+/// A JFET instance: `RD` from `drain` to `dp`, `RS` from `source` to `sp`,
+/// and the intrinsic device between `gate`, `dp` and `sp`.
+pub struct JfetDevice {
+    name: String,
+    /// +1 for `NJF`, -1 for `PJF`.
+    p: f64,
+    drain: Node,
+    gate: Node,
+    source: Node,
+    /// `drain` itself without `RD`; otherwise the internal node, set in
+    /// `bind`.
+    dp: Node,
+    /// `source` itself without `RS`; otherwise the internal node.
+    sp: Node,
+    fet: Jfet,
+    /// Conductance of `RD` (times area), S; 0 for none.
+    gdpr: f64,
+    /// Conductance of `RS` (times area), S; 0 for none.
+    gspr: f64,
+}
+
+pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
+    reject_extras(e, 1)?;
+    let (mname, m) = b
+        .model(e)
+        .ok_or_else(|| DeviceError::at(e.line, format!("{}: no model", e.name)))?;
+    if m.kind != "njf" && m.kind != "pjf" {
+        return Err(DeviceError::at(
+            e.line,
+            format!(
+                "{}: model {mname} is a {} model, not a JFET (NJF or PJF) model",
+                e.name,
+                m.kind.to_ascii_uppercase()
+            ),
+        ));
+    }
+    let area = e.card.values.first().copied().unwrap_or(1.0);
+    if area.is_nan() || area <= 0.0 {
+        return Err(DeviceError::at(
+            e.line,
+            format!("{}: area must be positive", e.name),
+        ));
+    }
+    let jm = JfetModel::from_model(m)?;
+    let conductance = |r: f64| if r > 0.0 { area / r } else { 0.0 };
+    let drain = b.node(&e.card.nodes[0]);
+    let source = b.node(&e.card.nodes[2]);
+    Ok(Box::new(JfetDevice {
+        name: e.name.clone(),
+        p: jm.polarity,
+        drain,
+        gate: b.node(&e.card.nodes[1]),
+        source,
+        dp: drain,
+        sp: source,
+        fet: Jfet::new(&jm, area),
+        gdpr: conductance(jm.rd),
+        gspr: conductance(jm.rs),
+    }))
+}
+
+impl JfetDevice {
+    /// `vgs` and `vgd` across the intrinsic device in solution `x`, in the
+    /// `NJF` frame.
+    fn vgs_vgd(&self, x: &[f64]) -> (f64, f64) {
+        (
+            self.p * voltage(x, self.gate, self.sp),
+            self.p * voltage(x, self.gate, self.dp),
+        )
+    }
+
+    /// The intrinsic terminals, in the order of [`JfetOp::terminals`].
+    fn terminal_nodes(&self) -> [Node; 3] {
+        [self.gate, self.dp, self.sp]
+    }
+
+    /// The conductance stamps of `RD` and `RS`.
+    fn resistor_lin(&self, out: &mut Vec<Lin>) {
+        for (a, b, g) in [
+            (self.drain, self.dp, self.gdpr),
+            (self.source, self.sp, self.gspr),
+        ] {
+            if g > 0.0 {
+                out.push(Lin::G { a, b, g });
+            }
+        }
+    }
+
+    /// Stamp the intrinsic device's small-signal conductances at `op` into
+    /// the rows and columns that `map` gives for its terminals (the
+    /// identity, or the imaginary half of an AC system).
+    fn stamp_matrix(&self, sys: &mut System, op: &JfetOp, map: impl Fn(Node) -> Node) {
+        let [g, d, s] = self.terminal_nodes();
+        for (node, (_, [cgs_, cds])) in self.terminal_nodes().into_iter().zip(op.terminals()) {
+            // vgs = p (v(g) - v(s)) and vds = p (v(d) - v(s)), and the
+            // current leaving the node is p times the NJF-frame current, so
+            // the polarity cancels in the matrix.
+            sys.add_group(
+                map(node),
+                &[(map(g), cgs_), (map(d), cds), (map(s), -cgs_ - cds)],
+            );
+        }
+    }
+}
+
+impl Device for JfetDevice {
+    fn unknowns(&self) -> Unknowns {
+        let mut u = Unknowns::default();
+        if self.gdpr > 0.0 {
+            u.internal.push(format!(
+                "the internal drain node of {} (between RD and the channel)",
+                self.name
+            ));
+        }
+        if self.gspr > 0.0 {
+            u.internal.push(format!(
+                "the internal source node of {} (between RS and the channel)",
+                self.name
+            ));
+        }
+        u
+    }
+
+    fn bind(&mut self, b: &Bind) -> Result<(), DeviceError> {
+        let mut internal = b.internal.iter();
+        if self.gdpr > 0.0 {
+            self.dp = internal.next().copied();
+        }
+        if self.gspr > 0.0 {
+            self.sp = internal.next().copied();
+        }
+        Ok(())
+    }
+
+    fn dc_linear(&self, _dc: &Dc, out: &mut Vec<Lin>) -> Result<(), DeviceError> {
+        self.resistor_lin(out);
+        Ok(())
+    }
+
+    fn nonlinear(&self) -> Option<&dyn Nonlinear> {
+        Some(self)
+    }
+
+    fn load_ac(&self, sys: &mut System, ac: &Ac) {
+        for (a, b, g) in [
+            (self.drain, self.dp, self.gdpr),
+            (self.source, self.sp, self.gspr),
+        ] {
+            if g > 0.0 {
+                ac::conductance(sys, ac.n, a, b, g);
+            }
+        }
+        let (vgs, vgd) = self.vgs_vgd(ac.x_op);
+        let op = self.fet.eval(vgs, vgd);
+        self.stamp_matrix(sys, &op, |k| k);
+        self.stamp_matrix(sys, &op, |k| ac::im(ac.n, k));
+    }
+
+    fn breakpoints(&self, _tran: &Tran) -> Result<Vec<f64>, DeviceError> {
+        Ok(Vec::new())
+    }
+
+    fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {
+        self.resistor_lin(out);
+        Ok(())
+    }
+
+    fn reactive(&self) -> Option<&dyn Reactive> {
+        None
+    }
+}
+
+impl Nonlinear for JfetDevice {
+    /// `vgs` and `vgd`, in the `NJF` frame.
+    fn eval_points(&self) -> usize {
+        2
+    }
+
+    fn dc_start(&self, eval: &mut [f64]) {
+        // ngspice's MODEINITJCT for a device that isn't `off`.
+        eval[0] = -1.0;
+        eval[1] = -1.0;
+    }
+
+    fn eval_from(&self, x: &[f64], _hist: &[History], eval: &mut [f64]) {
+        (eval[0], eval[1]) = self.vgs_vgd(x);
+    }
+
+    fn limit(&self, x: &[f64], eval: &mut [f64]) -> bool {
+        let (vgs, vgd) = self.vgs_vgd(x);
+        let (vgs, gs_limited) = self.fet.limit(vgs, eval[0]);
+        let (vgd, gd_limited) = self.fet.limit(vgd, eval[1]);
+        eval[0] = vgs;
+        eval[1] = vgd;
+        gs_limited || gd_limited
+    }
+
+    fn load(&self, sys: &mut System, eval: &[f64]) {
+        let (vgs, vgd) = (eval[0], eval[1]);
+        let vds = vgs - vgd;
+        let op = self.fet.eval(vgs, vgd);
+        self.stamp_matrix(sys, &op, |k| k);
+        // The linearization's constant part: each terminal current at the
+        // evaluation point less its tangent terms, back in the circuit's
+        // frame, moved to the right-hand side.
+        for (node, (i, [cgs_, cds])) in self.terminal_nodes().into_iter().zip(op.terminals()) {
+            sys.add_rhs(node, -self.p * (i - cgs_ * vgs - cds * vds));
+        }
+    }
+
+    fn currents(&self, x: &[f64], add: &mut dyn FnMut(Node, f64, f64)) {
+        let v = |n: Node| n.map_or(0.0, |i| x[i]);
+        let (vgs, vgd) = self.vgs_vgd(x);
+        let op = self.fet.eval(vgs, vgd);
+        let [g, d, s] = self.terminal_nodes();
+        let (vg, vd, vs) = (v(g).abs(), v(d).abs(), v(s).abs());
+        for (node, (i, [cgs_, cds])) in self.terminal_nodes().into_iter().zip(op.terminals()) {
+            let rounding = cgs_.abs() * (vg + vs) + cds.abs() * (vd + vs);
+            add(node, self.p * i, rounding);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::bench;
+
+    fn parse(body: &str) -> spice_netlist::Netlist {
+        spice_netlist::parse(&format!("t\n{body}\n.end\n")).unwrap()
+    }
+
+    fn model(params: &str) -> JfetModel {
+        JfetModel::from_model(&parse(&format!(".model jm NJF{params}")).models["jm"]).unwrap()
+    }
+
+    /// A device with a doping tail and channel-length modulation, so every
+    /// term of the channel equations is exercised.
+    fn fet() -> Jfet {
+        Jfet::new(
+            &model("(VTO=-2 BETA=1.3m LAMBDA=0.04 B=0.6 PB=0.8 IS=1e-13)"),
+            1.5,
+        )
+    }
+
+    /// Relative closeness, with an absolute floor for values near zero.
+    fn close(a: f64, b: f64, rel: f64, abs: f64) -> bool {
+        (a - b).abs() <= rel * a.abs().max(b.abs()) + abs
+    }
+
+    #[test]
+    fn channel_derivatives_match_finite_differences_in_every_region() {
+        let f = fet();
+        let h = 1e-6;
+        // (vgs, vds): normal linear, normal saturation, inverse linear,
+        // inverse saturation, cutoff both ways, and points on each side of
+        // the linear/saturation boundary.
+        for (vgs, vds) in [
+            (-1.0, 0.3),
+            (-0.5, 5.0),
+            (0.2, 1.0),
+            (-1.0, -0.3),
+            (-0.5, -4.0),
+            (0.2, -1.5),
+            (-3.0, 2.0),
+            (-3.0, -2.0),
+            (-1.0, 0.99),
+            (-1.0, 1.01),
+        ] {
+            let vgd = vgs - vds;
+            let (i, gm, gds) = f.channel(vgs, vgd);
+            let fd_gm = (f.channel(vgs + h, vgd + h).0 - f.channel(vgs - h, vgd - h).0) / (2.0 * h);
+            let fd_gds = (f.channel(vgs, vgd - h).0 - f.channel(vgs, vgd + h).0) / (2.0 * h);
+            assert!(
+                close(gm, fd_gm, 1e-6, 1e-12),
+                "gm at ({vgs}, {vds}): {gm} vs {fd_gm}"
+            );
+            assert!(
+                close(gds, fd_gds, 1e-6, 1e-12),
+                "gds at ({vgs}, {vds}): {gds} vs {fd_gds}"
+            );
+            if vgs - f.vto <= 0.0 && vgd - f.vto <= 0.0 {
+                assert_eq!((i, gm, gds), (0.0, 0.0, 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn channel_is_continuous_and_antisymmetric() {
+        let f = fet();
+        // Across the linear/saturation boundary vds = vgst.
+        let (a, b) = (
+            f.channel(-1.0, -1.0 - 0.999_999),
+            f.channel(-1.0, -2.000_001),
+        );
+        assert!(close(a.0, b.0, 1e-5, 0.0), "{a:?} {b:?}");
+        // Swapping drain and source negates the current (with LAMBDA, the
+        // inverse mode uses |vds| too).
+        for (vgs, vgd) in [(-1.0, -1.4), (0.1, -3.0), (-0.5, -0.5)] {
+            let fwd = f.channel(vgs, vgd).0;
+            let rev = f.channel(vgd, vgs).0;
+            assert!(close(fwd, -rev, 1e-14, 0.0), "{fwd} vs {rev}");
+        }
+        // Square law with B = 1 in saturation: BETA vgst² (1 + LAMBDA vds).
+        let sq = Jfet::new(&model("(VTO=-2 BETA=1m LAMBDA=0.02)"), 1.0);
+        let (i, ..) = sq.channel(-1.0, -6.0);
+        assert!(close(i, 1e-3 * 1.0 * (1.0 + 0.02 * 5.0), 1e-15, 0.0), "{i}");
+    }
+
+    #[test]
+    fn junction_matches_ngspice_and_its_derivative() {
+        let f = fet();
+        let vt = thermal_voltage();
+        let h = 1e-7;
+        for v in [
+            -10.0,
+            -1.0,
+            -3.0 * vt - 1e-4,
+            -3.0 * vt + 1e-4,
+            -0.01,
+            0.0,
+            0.4,
+            0.7,
+        ] {
+            let (_, g) = f.junction(v);
+            let fd = (f.junction(v + h).0 - f.junction(v - h).0) / (2.0 * h);
+            assert!(close(g, fd, 1e-6, 1e-20), "v={v}: {g} vs {fd}");
+        }
+        // Continuous at -3 vt, where the cubic takes over (ngspice's value
+        // and slope match there: (3 vt / (e v))³ = -1/e³ at v = -3 vt).
+        let v = -3.0 * vt;
+        let (below, above) = (f.junction(v - 1e-12).0, f.junction(v + 1e-12).0);
+        assert!(close(below, above, 1e-9, 0.0), "{below} vs {above}");
+        // Deep reverse bias: -IS (times area) plus GMIN v.
+        let (i, _) = f.junction(-10.0);
+        assert!(close(i, -1.5e-13 - 10.0 * GMIN, 1e-4, 0.0), "{i}");
+    }
+
+    #[test]
+    fn junction_limiting() {
+        let vt = thermal_voltage();
+        let vcrit = 0.6;
+        // Small steps, and steps that stay below vcrit and above the floor.
+        assert_eq!(pnjlim(0.5, 0.0, vt, vcrit), (0.5, false));
+        assert_eq!(pnjlim(-0.5, -1.0, vt, vcrit), (-0.5, false));
+        // A big forward step from forward bias: vold + vt ln(1 + dv / vt).
+        let (v, l) = pnjlim(5.0, 0.7, vt, vcrit);
+        assert!(l && (v - (0.7 + vt * (1.0 + 4.3 / vt).ln())).abs() < 1e-15);
+        // A big forward step from reverse bias: vt ln(vnew / vt).
+        let (v, l) = pnjlim(5.0, -1.0, vt, vcrit);
+        assert!(l && (v - vt * (5.0 / vt).ln()).abs() < 1e-15);
+        // Downward above vcrit by more than vt: to vcrit.
+        assert_eq!(pnjlim(0.65, 2.0, vt, vcrit), (vcrit, true));
+        // Reverse floors (ngspice-42's): -vold - 1 from forward bias,
+        // 2 vold - 1 from reverse bias.
+        assert_eq!(pnjlim(-10.0, 0.5, vt, vcrit), (-1.5, true));
+        assert_eq!(pnjlim(-10.0, -1.0, vt, vcrit), (-3.0, true));
+        // Monotonic: a step just over 2 vt from forward bias moves forward
+        // (ngspice-42's form would send 0.70 + 2.01 vt to about 0.633).
+        let (v, l) = pnjlim(0.70 + 2.01 * vt, 0.70, vt, 0.67);
+        assert!(l && (v - (0.70 + vt * 3.01f64.ln())).abs() < 1e-12);
+        assert!(v > 0.70 && v < 0.70 + 2.01 * vt, "{v}");
+        for dv in [2.001, 2.5, 5.0, 50.0, 500.0] {
+            let (v, _) = pnjlim(0.7 + dv * vt, 0.7, vt, 0.67);
+            assert!(v > 0.7, "{dv}: {v}");
+        }
+        // vcrit below zero (IS = 0.1 gives about -0.044): a step from reverse
+        // bias that ends in (vcrit, 0] is a reverse-bias step, not the log of
+        // a non-positive voltage (NaN in ngspice and Xyce).
+        let big = Jfet::new(&model("(IS=0.1)"), 1.0);
+        assert!(big.vcrit < 0.0, "{}", big.vcrit);
+        for vnew in [-0.01, 0.0] {
+            assert_eq!(pnjlim(vnew, -1.0, vt, big.vcrit), (vnew, false));
+            let (v, _) = big.limit(vnew, -1.0);
+            assert!(v.is_finite(), "{vnew}: {v}");
+        }
+        // From forward bias it is still a downward step above vcrit, and
+        // below vcrit the floor still applies.
+        assert_eq!(pnjlim(-0.01, 0.5, vt, -0.044), (-0.044, true));
+        assert_eq!(pnjlim(-5.0, -1.0, vt, -0.044), (-3.0, true));
+    }
+
+    #[test]
+    fn gate_limiting_follows_ngspice() {
+        let vto = -2.0;
+        // Off and turning on past vto + 0.5: stops there.
+        assert_eq!(fetlim(3.0, -4.0, vto), -1.5);
+        // Off, a rise that stays below vto + 0.5: unchanged (it can't be
+        // more than |vold - vto| + 1).
+        assert_eq!(fetlim(-3.0, -4.0, vto), -3.0);
+        assert_eq!(fetlim(-1.6, -6.0, vto), -1.6);
+        // Off, falling by more than 2 |vold - vto| + 2.
+        assert_eq!(fetlim(-20.0, -3.0, vto), -3.0 - 4.0);
+        // Middle region: no lower than vto - 0.5, no higher than vto + 4.
+        assert_eq!(fetlim(-10.0, -1.0, vto), -2.5);
+        assert_eq!(fetlim(10.0, -1.0, vto), 2.0);
+        // Fully on: falling below vto + 3.5 stops at vto + 2; a big rise is
+        // cut to 2 |vold - vto| + 2.
+        assert_eq!(fetlim(-5.0, 2.0, vto), 0.0);
+        assert_eq!(fetlim(30.0, 2.0, vto), 2.0 + 10.0);
+        assert_eq!(fetlim(2.5, 2.0, vto), 2.5);
+    }
+
+    #[test]
+    fn model_parameters_are_checked() {
+        let m = model("(VT0=-1.5 BETA=2m LAMBDA=0.01 B=0.8 PB=0.9 IS=1f RD=10 RS=20)");
+        assert_eq!(
+            m,
+            JfetModel {
+                polarity: 1.0,
+                vto: -1.5,
+                beta: 2e-3,
+                lambda: 0.01,
+                b: 0.8,
+                pb: 0.9,
+                is: 1e-15,
+                rd: 10.0,
+                rs: 20.0,
+            }
+        );
+        let p = JfetModel::from_model(&parse(".model pm PJF").models["pm"]).unwrap();
+        assert_eq!((p.polarity, p.vto, p.beta, p.is), (-1.0, -2.0, 1e-4, 1e-14));
+        for params in [
+            "(CGS=1p)",
+            "(N=1.5)",
+            "(IS=0)",
+            "(BETA=-1m)",
+            "(RD=-1)",
+            "(RS=-1)",
+            "(VTO=1 PB=1)",
+        ] {
+            let n = parse(&format!(".model jm NJF{params}"));
+            let e = JfetModel::from_model(&n.models["jm"]).unwrap_err();
+            assert!(
+                matches!(e, DeviceError::Netlist { line: 2, .. }),
+                "{params}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn extras_and_a_wrong_model_type_are_refused() {
+        for body in [
+            "J1 d g s dm\n.model dm D",
+            "J1 d g s jm 0\n.model jm NJF",
+            "J1 d g s jm 1 2\n.model jm NJF",
+            "J1 d g s jm off\n.model jm NJF",
+            "J1 d g s jm m=2\n.model jm NJF",
+        ] {
+            let n = spice_netlist::parse(&format!("t\n{body}\n.end\n"));
+            let Ok(n) = n else { continue }; // the parser refused it itself
+            let node = |_: &str| Some(0);
+            let b = Build::new(&n, &node);
+            let e = build(&n.elements[0], &b).err().expect(body);
+            assert!(
+                matches!(e, DeviceError::Netlist { line: 2, .. }),
+                "{body}: {e}"
+            );
+        }
+    }
+
+    /// The stamped linearization's current at `x` leaving each node, from
+    /// the system's matrix and right-hand side, against the exact currents,
+    /// for both polarities and with and without RD and RS.
+    #[test]
+    fn stamp_is_tangent_to_the_exact_currents_for_both_polarities() {
+        for kind in ["NJF", "PJF"] {
+            for res in ["", " RD=15 RS=25"] {
+                let b = bench(&format!(
+                    "J1 d g s jm 2\n.model jm {kind}(VTO=-1.8 BETA=1m LAMBDA=0.03 B=0.7{res})"
+                ));
+                let d = &b.devices[0];
+                let nl = d.nonlinear().unwrap();
+                let p = if kind == "NJF" { 1.0 } else { -1.0 };
+                // Node order: d, g, s, then internal nodes; every region.
+                for (vd, vg, vs) in [
+                    (5.0, -0.5, 0.0),
+                    (0.3, 0.0, 0.0),
+                    (-0.4, -0.2, 0.0),
+                    (-5.0, -1.0, 0.0),
+                    (3.0, -4.0, 0.0),
+                    (0.1, 0.65, 0.0),
+                ] {
+                    let mut x = vec![0.0; b.n];
+                    x[0] = p * vd;
+                    x[1] = p * vg;
+                    x[2] = p * vs;
+                    // Put the internal nodes a little off their terminals.
+                    for (k, xi) in x.iter_mut().enumerate().skip(3) {
+                        *xi = p
+                            * (if k == 3 && !res.is_empty() {
+                                vd - 0.01
+                            } else {
+                                0.02
+                            });
+                    }
+                    let mut eval = vec![0.0; 2];
+                    nl.eval_from(&x, &[], &mut eval);
+                    let mut sys = System::new(b.n);
+                    nl.load(&mut sys, &eval);
+                    let ax = sys.matrix().mul(&x);
+                    let mut exact = vec![0.0; b.n];
+                    nl.currents(&x, &mut |k, i, _| {
+                        if let Some(k) = k {
+                            exact[k] += i;
+                        }
+                    });
+                    for k in 0..b.n {
+                        let stamped = ax[k] - sys.rhs()[k];
+                        assert!(
+                            close(stamped, exact[k], 1e-9, 1e-18),
+                            "{kind}{res} at {:?}, row {k}: {stamped} vs {}",
+                            (vd, vg, vs),
+                            exact[k]
+                        );
+                    }
+                    // And the matrix is the Jacobian of the exact currents.
+                    for col in 0..b.n {
+                        let h = 1e-6;
+                        let mut xp = x.clone();
+                        let mut xm = x.clone();
+                        xp[col] += h;
+                        xm[col] -= h;
+                        let cur = |x: &[f64]| {
+                            let mut c = vec![0.0; b.n];
+                            nl.currents(x, &mut |k, i, _| {
+                                if let Some(k) = k {
+                                    c[k] += i;
+                                }
+                            });
+                            c
+                        };
+                        let (cp, cm) = (cur(&xp), cur(&xm));
+                        let jac = sys.matrix();
+                        for row in 0..b.n {
+                            let fd = (cp[row] - cm[row]) / (2.0 * h);
+                            let a = jac.get(row, col);
+                            assert!(
+                                close(a, fd, 1e-5, 1e-12),
+                                "{kind}{res} at {:?}: d row {row} / d col {col}: {a} vs {fd}",
+                                (vd, vg, vs)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pjf_mirrors_an_njf() {
+        let n = bench("J1 d g s jm\n.model jm NJF(VTO=-2 BETA=1m)");
+        let p = bench("J1 d g s jm\n.model jm PJF(VTO=-2 BETA=1m)");
+        let x = [4.0, -1.0, 0.0];
+        let xm = x.map(|v| -v);
+        let cur = |b: &crate::testing::Bench, x: &[f64]| {
+            let mut c = vec![0.0; 3];
+            b.devices[0]
+                .nonlinear()
+                .unwrap()
+                .currents(x, &mut |k, i, _| {
+                    if let Some(k) = k {
+                        c[k] += i;
+                    }
+                });
+            c
+        };
+        let (cn, cp) = (cur(&n, &x), cur(&p, &xm));
+        // Saturation: BETA vgst² = 1 mA into the drain, out of the source.
+        assert!(close(cn[0], 1e-3, 1e-6, 0.0), "{cn:?}");
+        for k in 0..3 {
+            assert!(close(cn[k], -cp[k], 1e-15, 0.0), "{cn:?} vs {cp:?}");
+        }
+    }
+
+    #[test]
+    fn limiting_starts_at_minus_one_and_reports_changes() {
+        let b = bench("J1 d g 0 jm\n.model jm NJF(VTO=-2 BETA=1m)");
+        let nl = b.devices[0].nonlinear().unwrap();
+        let mut eval = [0.0; 2];
+        nl.dc_start(&mut eval);
+        assert_eq!(eval, [-1.0, -1.0]);
+        // A gate driven to 5 V forward from -1 V: limited.
+        let x = [10.0, 5.0];
+        assert!(nl.limit(&x, &mut eval));
+        assert!(eval[0] < 1.0, "{eval:?}");
+        // Once at the iterate, a small step is not limited.
+        let mut eval = [-1.0, -11.0];
+        assert!(!nl.limit(&[10.0, -1.0 + 1e-3], &mut eval));
+        assert_eq!(eval, [-1.0 + 1e-3, -11.0 + 1e-3]);
+    }
 }

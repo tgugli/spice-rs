@@ -1,0 +1,14 @@
+N-channel JFET source follower, small-signal response with coupling capacitors
+* golden: v(out) v(s) v(g)
+VDD vdd 0 DC 15
+VIN in 0 DC 0 AC 1
+RSIG in a 600
+C1 a g 100n
+RG g 0 1meg
+J1 vdd g s jn
+RS s 0 2.2k
+C2 s out 10u
+RL out 0 10k
+.model jn NJF(VTO=-2 BETA=1.3m LAMBDA=0.04 B=0.6 PB=0.8 IS=1e-13 RD=20 RS=30)
+.ac dec 10 1 10meg
+.end
