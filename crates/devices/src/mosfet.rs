@@ -41,12 +41,13 @@
 //! - DC: Newton-Raphson on `vgs`, `vds` and `vbs`, starting where ngspice
 //!   does (`vgs = VTO`, `vds = 0`, `vbs = -1`) and limited as ngspice does:
 //!   `fetlim` on `vgs` (or `vgd` in inverse mode), `limvds` on `vds`, and
-//!   `pnjlim` on the forward junction.
+//!   and the crate's shared `pnjlim` (see [`crate::device::pnjlim`]) on
+//!   the forward bulk junction.
 //! - AC: the conductances and transconductances at the operating point,
 //!   and `RD`, `RS`. No capacitances.
 //! - Transient: as at DC, at each time point. No charge storage.
 
-use crate::device::voltage;
+use crate::device::{pnjlim, voltage};
 use crate::{
     ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step,
     Tran, Unknowns, GMIN,
@@ -411,53 +412,6 @@ pub fn limvds(vnew: f64, vold: f64) -> (f64, bool) {
     match limited {
         Some(v) => (v, true),
         None => (vnew, false),
-    }
-}
-
-/// ngspice's `DEVpnjlim`, including its limiting of large reverse steps:
-/// limit a junction voltage's step from `vold` to `vnew`, with thermal
-/// voltage `vt` and critical voltage `vcrit`. Returns the limited voltage
-/// and whether it was limited.
-pub fn pnjlim(vnew: f64, vold: f64, vt: f64, vcrit: f64) -> (f64, bool) {
-    if vnew > vcrit && (vnew - vold).abs() > vt + vt {
-        let v = if vold > 0.0 {
-            let arg = (vnew - vold) / vt;
-            if arg > 0.0 {
-                vold + vt * (2.0 + (arg - 2.0).ln())
-            } else {
-                vold - vt * (2.0 + (2.0 - arg).ln())
-            }
-        } else if vnew > 0.0 {
-            vt * (vnew / vt).ln()
-        } else {
-            // Only reachable when IS is so large that vcrit is negative: the
-            // log needs a positive voltage (ngspice takes it anyway and gets
-            // a NaN), so a step that ends at or below 0 is left to the
-            // reverse-step clamp below.
-            return pnjlim_reverse(vnew, vold);
-        };
-        (v, true)
-    } else {
-        pnjlim_reverse(vnew, vold)
-    }
-}
-
-/// `DEVpnjlim`'s clamp on large reverse steps: to `2 vold - 1` from reverse
-/// bias, to `-vold - 1` from forward bias.
-fn pnjlim_reverse(vnew: f64, vold: f64) -> (f64, bool) {
-    if vnew < 0.0 {
-        let arg = if vold > 0.0 {
-            -vold - 1.0
-        } else {
-            2.0 * vold - 1.0
-        };
-        if vnew < arg {
-            (arg, true)
-        } else {
-            (vnew, false)
-        }
-    } else {
-        (vnew, false)
     }
 }
 
@@ -1018,9 +972,10 @@ mod tests {
         let m = nmos();
         let (vt, vcrit) = (m.vt, m.vcrit());
         assert!((0.6..0.8).contains(&vcrit), "{vcrit}");
+        // The shared limiter, with the bulk junctions' vt and vcrit.
         // Forward, from a forward junction: logarithmic.
         let (v, l) = pnjlim(5.0, 0.7, vt, vcrit);
-        assert!(l && (v - (0.7 + vt * (2.0 + ((5.0 - 0.7) / vt - 2.0).ln()))).abs() < 1e-15);
+        assert!(l && (v - (0.7 + vt * (1.0 + (5.0 - 0.7) / vt).ln())).abs() < 1e-15);
         // Forward, from reverse: vt ln(vnew / vt).
         let (v, l) = pnjlim(5.0, -1.0, vt, vcrit);
         assert!(l && (v - vt * (5.0 / vt).ln()).abs() < 1e-15);
