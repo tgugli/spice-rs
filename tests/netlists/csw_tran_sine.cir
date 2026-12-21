@@ -1,0 +1,12 @@
+Current-controlled switch with hysteresis driven by a sine current
+* golden: v(out) i(vs)
+* The control current swings +-2 mA; the switch turns on above 1 mA and off
+* below -1 mA (IT=0, IH=1m), with a resistive load so the output steps.
+V1 in 0 5
+I1 0 a SIN(0 2m 1k)
+VS a 0 0
+R1 in out 1k
+W1 out 0 VS wmod
+.model wmod CSW(IT=0 IH=1m RON=10 ROFF=100k)
+.tran 2u 3m
+.end

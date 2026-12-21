@@ -1,0 +1,26 @@
+Voltage-controlled switches at an operating point, in every state
+* golden: v(o1) v(o2) v(o3) v(o4) v(o5) v(o6) i(v1)
+* Control 1.2 V; band 0.5..1.5 V for smod. S1 is below its band, S2 above
+* it, S3 and S4 inside it (S4 starts on), S5 has no hysteresis, and S6 uses
+* the model defaults (on above 0 V, RON 1, ROFF 1e12).
+V1 in 0 5
+VC c 0 1.2
+VL lo 0 0.2
+VH hi 0 1.8
+R1 in o1 1k
+S1 o1 0 lo 0 smod
+R2 in o2 1k
+S2 o2 0 hi 0 smod
+R3 in o3 1k
+S3 o3 0 c 0 smod
+R4 in o4 1k
+S4 o4 0 c 0 smod ON
+R5 in o5 1k
+S5 o5 0 0 c zmod
+R6 in o6 1k
+S6 0 o6 c 0 dmod
+.model smod SW(VT=1 VH=0.5 RON=10 ROFF=1meg)
+.model zmod SW(VT=-1 RON=100 ROFF=10k)
+.model dmod SW
+.op
+.end

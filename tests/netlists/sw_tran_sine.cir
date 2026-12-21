@@ -1,0 +1,11 @@
+Voltage-controlled switch with hysteresis driven by a sine
+* golden: v(out) v(c) i(v1)
+* The control swings +-2 V; the switch turns on above 1.5 V and off below
+* 0.5 V, twice a period each, with a resistive load so the output steps.
+V1 in 0 5
+VC c 0 SIN(0 2 1k)
+R1 in out 1k
+S1 out 0 c 0 smod
+.model smod SW(VT=1 VH=0.5 RON=10 ROFF=100k)
+.tran 2u 3m
+.end
