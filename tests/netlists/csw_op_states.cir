@@ -1,0 +1,25 @@
+Current-controlled switches at an operating point, in both states
+* golden: v(o1) v(o2) v(o3) v(o4) i(vs1) i(vs2)
+* VS1 carries 2 mA and VS2 -2 mA (into their + node, as i() reports). W1
+* is above its band (1m +- 0.5m) and W2 below it. W3 is inside its band
+* (1.8m +- 0.5m): ngspice's CSW keeps the previous state there, which is off
+* throughout an operating point, so it is off despite ON. W4 has no
+* hysteresis and a negative threshold, which -2 mA is below.
+V1 in 0 5
+I1 0 a 2m
+VS1 a 0 0
+I2 b 0 2m
+VS2 b 0 0
+R1 in o1 1k
+W1 o1 0 VS1 wmod
+R2 in o2 1k
+W2 o2 0 VS2 wmod
+R3 in o3 1k
+W3 o3 0 VS1 wband ON
+R4 in o4 1k
+W4 o4 0 VS2 wneg
+.model wmod CSW(IT=1m IH=0.5m RON=10 ROFF=1meg)
+.model wband CSW(IT=1.8m IH=0.5m RON=10 ROFF=1meg)
+.model wneg CSW(IT=-1m RON=10 ROFF=1meg)
+.op
+.end

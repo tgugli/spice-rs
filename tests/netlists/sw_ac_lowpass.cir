@@ -1,0 +1,18 @@
+RC low-pass loaded by open switches
+* golden: v(out) v(o2)
+* Both switches are off at the operating point, so each is its ROFF in the
+* small-signal circuit. (ngspice-42 uses ROFF for every switch in .ac, even
+* one that is on at the operating point, so only off switches are compared.)
+V1 in 0 DC 1 AC 1
+VC c 0 0.2
+R1 in out 1k
+C1 out 0 1u
+S1 out 0 c 0 smod
+VS in s 0
+R2 s o2 1k
+C2 o2 0 100n
+W1 o2 0 VS wmod
+.model smod SW(VT=1 VH=0.5 RON=10 ROFF=2k)
+.model wmod CSW(IT=1 IH=0.1 RON=10 ROFF=5k)
+.ac dec 10 10 100k
+.end

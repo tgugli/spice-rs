@@ -34,8 +34,14 @@ pub(crate) fn decade_points(points: u32, fstart: f64, fstop: f64) -> Vec<f64> {
     out
 }
 
-/// The AC sweep of `c` linearized at operating point `x_op`.
-pub(crate) fn sweep(c: &Circuit, x_op: &[f64], freqs: Vec<f64>) -> Result<AcSweep, SimError> {
+/// The AC sweep of `c` linearized at operating point `x_op`, where the
+/// nonlinear devices' evaluation points are `eval_op`.
+pub(crate) fn sweep(
+    c: &Circuit,
+    x_op: &[f64],
+    eval_op: &[f64],
+    freqs: Vec<f64>,
+) -> Result<AcSweep, SimError> {
     let n = c.u.len();
     if n == 0 {
         // Nothing but ground: nothing to report, as for an operating point.
@@ -48,8 +54,13 @@ pub(crate) fn sweep(c: &Circuit, x_op: &[f64], freqs: Vec<f64>) -> Result<AcSwee
     for &f in &freqs {
         let omega = 2.0 * std::f64::consts::PI * f;
         let mut sys = System::new(2 * n);
-        let ac = Ac { n, omega, x_op };
-        for d in &c.devices {
+        for (d, slot) in c.devices.iter().zip(&c.slots) {
+            let ac = Ac {
+                n,
+                omega,
+                x_op,
+                eval_op: &eval_op[slot.eval.clone()],
+            };
             d.load_ac(&mut sys, &ac);
         }
         let x = spice_mna::solve(&sys)

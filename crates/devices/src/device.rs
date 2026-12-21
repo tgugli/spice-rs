@@ -213,6 +213,9 @@ pub struct Ac<'a> {
     pub omega: f64,
     /// The DC operating point, every unknown.
     pub x_op: &'a [f64],
+    /// The device's own evaluation points at the operating point, as
+    /// Newton-Raphson converged on them (empty for a linear device).
+    pub eval_op: &'a [f64],
 }
 
 /// The integration formula for a transient step.
@@ -350,6 +353,23 @@ pub trait Nonlinear {
     /// how much that current moves when its node voltages move by one
     /// relative unit (for the residual test's rounding allowance).
     fn currents(&self, x: &[f64], add: &mut dyn FnMut(Node, f64, f64));
+
+    /// Whether a transient step that started its iteration at evaluation
+    /// points `start` (from [`Nonlinear::eval_from`]) and converged at `end`
+    /// went through a discrete change, such as a switch changing state. The
+    /// transient then locates the change in time and restarts integration
+    /// there, as at a breakpoint.
+    fn discrete_change(&self, _start: &[f64], _end: &[f64]) -> bool {
+        false
+    }
+
+    /// Record what the converged evaluation points `eval` say in the
+    /// device's transient state history `hist` (empty unless
+    /// [`Device::reactive`] is `Some`): at the transient run's operating
+    /// point, after [`Reactive::tran_init`], and once each step is
+    /// accepted, after [`Reactive::tran_accept`]. For state the solution
+    /// alone doesn't determine, such as a switch's with hysteresis.
+    fn accept(&self, _eval: &[f64], _hist: &mut [History]) {}
 }
 
 /// The transient state of a device: state variables under local truncation

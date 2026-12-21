@@ -134,6 +134,7 @@ mod tests {
             n,
             omega: 1e3,
             x_op: &x_op,
+            eval_op: &[],
         };
         for d in &b.devices {
             d.load_ac(&mut s, &ac);

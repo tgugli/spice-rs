@@ -193,7 +193,7 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
         .iter()
         .map(|a| match *a {
             Analysis::Op => {
-                let x = dc_solution(&circuit, options, DcMode::Op)?;
+                let (x, _) = dc_solution(&circuit, options, DcMode::Op)?;
                 Ok(AnalysisResult::Op(op_point(&circuit, &x)))
             }
             Analysis::Dc(ref sweep) => sweep::run(netlist, sweep, options).map(AnalysisResult::Dc),
@@ -208,24 +208,26 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
                         ".tran with tstart = {tstart:e} s: only tstart = 0 is supported"
                     )));
                 }
-                let x = dc_solution(&circuit, options, DcMode::TranOp)?;
-                tran::run(&circuit, &x, tstep, tstop, tmax, options).map(AnalysisResult::Tran)
+                let (x, eval) = dc_solution(&circuit, options, DcMode::TranOp)?;
+                tran::run(&circuit, &x, &eval, tstep, tstop, tmax, options)
+                    .map(AnalysisResult::Tran)
             }
             Analysis::AcDec {
                 points_per_decade,
                 fstart,
                 fstop,
             } => {
-                let x = dc_solution(&circuit, options, DcMode::Op)?;
+                let (x, eval) = dc_solution(&circuit, options, DcMode::Op)?;
                 let freqs = ac::decade_points(points_per_decade, fstart, fstop);
-                ac::sweep(&circuit, &x, freqs).map(AnalysisResult::Ac)
+                ac::sweep(&circuit, &x, &eval, freqs).map(AnalysisResult::Ac)
             }
         })
         .collect()
 }
 
 /// The DC operating point, as a vector of every unknown (internal nodes
-/// included), in DC mode `mode`. Linear circuits take one linear solve;
+/// included), and every nonlinear device's evaluation points there, in DC
+/// mode `mode`. Linear circuits take one linear solve;
 /// circuits with nonlinear devices use Newton-Raphson, starting from each
 /// device's own starting evaluation points (`vcrit` for a pn junction, as
 /// SPICE does).
@@ -233,10 +235,10 @@ pub(crate) fn dc_solution(
     c: &Circuit,
     options: &Options,
     mode: DcMode,
-) -> Result<Vec<f64>, SimError> {
+) -> Result<(Vec<f64>, Vec<f64>), SimError> {
     let n = c.u.len();
     if n == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let lin = c.dc_stamps(mode)?;
     let mut x = vec![0.0; n];
@@ -250,7 +252,7 @@ pub(crate) fn dc_solution(
         "in the DC operating point",
         "op",
     )?;
-    Ok(x)
+    Ok((x, eval))
 }
 
 /// Every nonlinear device's starting evaluation points for a DC solution
@@ -963,5 +965,34 @@ mod tests {
         )
         .unwrap();
         assert!(w.voltages["a"].iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn a_switch_holds_the_state_it_converged_to() {
+        // S1 clamps its own control: once on (above 1.5 V) it pulls v(c) to
+        // v(in) / 2, back inside its band, where it stays on. Each time
+        // point must keep the state Newton converged to; re-deriving it from
+        // the solution gave "off", so every step was a new switching event
+        // and the run crawled at the event resolution.
+        let w = tran(
+            "t\nV1 in 0 PULSE(0 5 0 1m 1m 1m 4m)\nR1 in c 1k\nS1 c 0 c 0 smod\n\
+             .model smod SW(VT=1 VH=0.5 RON=1k ROFF=1meg)\n.tran 10u 3m\n.end\n",
+            &Options::default(),
+        )
+        .unwrap();
+        assert!(w.time.len() < 2000, "{} time points", w.time.len());
+        let (vin, vc) = (&w.voltages["in"], &w.voltages["c"]);
+        for (k, &t) in w.time.iter().enumerate() {
+            // On from v(in) = 1.5 V on the rise until v(c) = v(in) / 2 falls
+            // below 0.5 V, at 2.8 ms; off (ROFF against R1) before and after.
+            let want = if (0.31e-3..2.79e-3).contains(&t) {
+                vin[k] * 1e3 / 2e3
+            } else if t < 0.29e-3 || t > 2.81e-3 {
+                vin[k] * 1e6 / (1e6 + 1e3)
+            } else {
+                continue;
+            };
+            assert!((vc[k] - want).abs() < 1e-9, "t={t:e}: {} vs {want}", vc[k]);
+        }
     }
 }

@@ -858,6 +858,7 @@ mod tests {
                     n,
                     omega: 1e3,
                     x_op: &x_op,
+                    eval_op: &[],
                 },
             );
             let m = sys.matrix();
