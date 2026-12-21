@@ -1,0 +1,33 @@
+N-channel JFETs in every region at one operating point
+* golden: v(d1) v(d2) v(d3) v(d4) v(g4) v(s4) v(d5) v(s6) i(vd1) i(vd2) i(vd3) i(vg4) i(vd4) i(vd5) i(vd6)
+* J1 cutoff: the gate beyond pinch-off.
+VD1 d1 0 DC 5
+VG1 g1 0 DC -2.5
+J1 d1 g1 0 jn
+* J2 linear: small vds, through RD and RS (internal nodes) and area 2.
+VD2 d2 0 DC 0.4
+VG2 g2 0 DC -0.6
+J2 d2 g2 0 jr 2
+* J3 saturation: drain load resistor.
+VD3 vdd3 0 DC 12
+RL3 vdd3 d3 2k
+VG3 g3 0 DC -1
+J3 d3 g3 0 jn
+* J4 forward-biased gate, driven through a resistor.
+VG4 vg4 0 DC 3
+RG4 vg4 g4 10k
+VD4 vdd4 0 DC 9
+RL4 vdd4 d4 1k
+RS4 s4 0 100
+J4 d4 g4 s4 jr
+* J5 inverse mode (drain and source swapped), linear region.
+VD5 d5 0 DC -0.3
+J5 d5 0 0 jn
+* J6 inverse mode, saturation region: the source terminal pulled away through a resistor.
+VD6 vdd6 0 DC 10
+RS6 vdd6 s6 470
+J6 0 0 s6 jn
+.model jn NJF(VTO=-2 BETA=1.3m LAMBDA=0.04 B=0.6 PB=0.8 IS=1e-13)
+.model jr NJF(VTO=-1.5 BETA=0.8m LAMBDA=0.02 IS=2e-14 RD=15 RS=25)
+.op
+.end

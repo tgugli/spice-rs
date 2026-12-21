@@ -1,0 +1,13 @@
+P-channel JFET common-source amplifier driven by a sine large enough to reach cutoff and the linear region
+* golden: v(d) v(s) i(vdd)
+VDD vdd 0 DC -15
+VIN in 0 SIN(0 1.5 1k)
+C1 in g 1u
+RG g 0 470k
+J1 d g s jp
+RD d vdd 3.3k
+RS s 0 1k
+CS s 0 47u
+.model jp PJF(VTO=-2.5 BETA=0.9m LAMBDA=0.02 B=0.8 PB=0.7 IS=1e-14 RD=10 RS=15)
+.tran 5u 4m
+.end

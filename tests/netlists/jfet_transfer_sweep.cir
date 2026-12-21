@@ -1,0 +1,10 @@
+P-channel JFET transfer curve, from cutoff to a slightly forward-biased gate
+* golden: v(s) i(vdd) i(vg)
+VDD vdd 0 DC -9
+RD vdd d 470
+VG g 0 DC 0
+J1 d g s jp
+RS s 0 47
+.model jp PJF(VTO=-2.5 BETA=0.9m LAMBDA=0.02 B=0.8 PB=0.7 IS=1e-14)
+.dc VG 3.5 -0.4 -0.05
+.end
