@@ -1,0 +1,8 @@
+Piecewise-linear ramp, hold and fall into an RC low-pass
+* features: res cap vsrc src_pwl tran
+* golden: v(in) v(out)
+V1 in 0 PWL(0 0 10u 0 30u 2 60u 2 70u -1 100u -1 110u 0)
+R1 in out 2k
+C1 out 0 5n
+.tran 0.1u 150u
+.end

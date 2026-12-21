@@ -1,0 +1,9 @@
+NPN output characteristics: collector voltage swept inside a base-current sweep
+* features: vsrc isrc bjt dc_nested dc
+* golden: i(vc) v(b)
+Ib 0 b DC 10u
+Vc c 0 DC 0
+Q1 c b 0 qn
+.model qn NPN(IS=1e-15 BF=150 VAF=50)
+.dc Vc 0 5 0.1 Ib 10u 50u 10u
+.end

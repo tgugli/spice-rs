@@ -1,0 +1,8 @@
+PWL waveform delayed with td=
+* features: res cap vsrc src_pwl src_pwl_repeat tran
+* golden: v(in) v(out)
+V1 in 0 PWL(0 0 5u 2 10u 2 15u 0 20u 0) td=7u
+R1 in out 500
+C1 out 0 4n
+.tran 50n 80u
+.end

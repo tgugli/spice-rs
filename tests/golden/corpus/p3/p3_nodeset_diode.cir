@@ -1,0 +1,12 @@
+.nodeset as an initial guess that doesn't change a unique answer
+* features: res vsrc diode nodeset op
+* golden: v(a) v(b) i(v1)
+V1 in 0 DC 12
+R1 in a 1k
+D1 a b dd
+D2 b 0 dd
+R2 b 0 5k
+.model dd D(IS=1e-14 N=1)
+.nodeset v(b)=1.2
+.op
+.end

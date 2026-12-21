@@ -1,0 +1,9 @@
+Piecewise-linear current into an inductor with a parallel resistor
+* features: res ind isrc src_pwl tran
+* golden: v(a) i(l1)
+I1 0 a PWL(0 0 1m 10m 2m 10m 2.5m -5m 4m 0)
+L1 a b 100m
+R1 b 0 50
+R2 a 0 1k
+.tran 2u 5m
+.end

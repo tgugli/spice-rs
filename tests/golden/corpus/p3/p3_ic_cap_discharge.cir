@@ -1,0 +1,7 @@
+Capacitor charged by IC= discharging through a resistor from t = 0 (uic)
+* features: res cap ic_element uic tran
+* golden: v(a)
+C1 a 0 1u IC=5
+R1 a 0 1k
+.tran 10u 5m uic
+.end

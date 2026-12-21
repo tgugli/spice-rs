@@ -1,0 +1,16 @@
+BJT and diode junction initial conditions used as the starting state (uic)
+* features: res cap vsrc bjt diode device_ic uic tran
+* golden: v(c) v(b) v(a)
+Vcc vcc 0 DC 5
+Rc vcc c 1k
+Rb vcc b 100k
+Q1 c b 0 qn ic=0.2,3
+C1 b 0 100p
+C2 c 0 100p
+R1 vcc a 1k
+D1 a 0 dd ic=0.3
+C3 a 0 1n
+.model qn NPN(IS=1e-15 BF=100)
+.model dd D(IS=1e-14)
+.tran 5n 2u uic
+.end

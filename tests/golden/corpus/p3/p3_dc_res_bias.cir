@@ -1,0 +1,12 @@
+DC sweep of a BJT stage's emitter resistor
+* features: res vsrc bjt dc_res dc
+* golden: v(c) v(e)
+Vcc vcc 0 DC 12
+R1 vcc b 47k
+R2 b 0 10k
+Rc vcc c 3.3k
+Re e 0 1k
+Q1 c b e qn
+.model qn NPN(IS=1e-15 BF=150 VAF=80)
+.dc Re 100 3k 50
+.end

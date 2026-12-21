@@ -1,0 +1,11 @@
+.ic holding a node for the operating point, then released into the transient
+* features: res cap vsrc dot_ic tran
+* golden: v(out) v(mid)
+V1 in 0 DC 1
+R1 in mid 1k
+R2 mid out 1k
+C1 out 0 1u
+R3 out 0 10k
+.ic v(out)=3
+.tran 5u 10m
+.end

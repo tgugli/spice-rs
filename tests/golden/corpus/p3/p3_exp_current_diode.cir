@@ -1,0 +1,10 @@
+Exponential current pulse into a diode and capacitor in parallel
+* features: res cap isrc diode src_exp tran
+* golden: v(a)
+I1 0 a EXP(0 5m 1u 2u 10u 5u)
+D1 a 0 dd
+C1 a 0 1n
+R1 a 0 10k
+.model dd D(IS=1e-14 N=1.2)
+.tran 20n 40u
+.end

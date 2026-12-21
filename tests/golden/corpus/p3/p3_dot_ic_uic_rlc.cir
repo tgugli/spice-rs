@@ -1,0 +1,10 @@
+.ic node voltages used directly as the starting state (uic) of a series RLC
+* features: res cap ind dot_ic uic tran
+* golden: v(a) v(b) i(l1)
+L1 a b 10m
+C1 b 0 1u
+R1 a 0 20
+R2 b 0 1meg
+.ic v(b)=5 v(a)=0
+.tran 2u 5m uic
+.end
