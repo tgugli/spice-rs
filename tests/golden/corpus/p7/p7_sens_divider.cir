@@ -1,0 +1,10 @@
+DC sensitivity of a divider's output to each resistor and the source
+* features: res vsrc sens
+* golden: r1 r2 r3 v1
+V1 in 0 DC 10
+R1 in a 1k
+R2 a 0 2k
+R3 a out 1k
+R4 out 0 4k
+.sens v(out)
+.end

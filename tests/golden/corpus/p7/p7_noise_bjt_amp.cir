@@ -1,0 +1,16 @@
+Output and input-referred noise of a common-emitter amplifier
+* features: res cap vsrc bjt noise
+* golden: onoise_spectrum inoise_spectrum
+Vcc vcc 0 DC 12
+V1 in 0 DC 0 AC 1
+Rs in s 600
+Cin s b 10u
+R1 vcc b 82k
+R2 b 0 15k
+Rc vcc c 4.7k
+Re e 0 1k
+Ce e 0 100u
+Q1 c b e qn
+.model qn NPN(IS=1e-15 BF=150 VAF=80 RB=200)
+.noise v(c) V1 dec 5 10 1meg
+.end

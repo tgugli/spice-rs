@@ -1,0 +1,9 @@
+DC transfer function, input and output resistance of a loaded divider
+* features: res vsrc tf
+V1 in 0 DC 1
+R1 in a 1k
+R2 a 0 3k
+R3 a out 500
+R4 out 0 2k
+.tf v(out) V1
+.end

@@ -1,0 +1,10 @@
+DC sensitivity of a diode bias point to its resistors and source
+* features: res vsrc diode sens
+* golden: r1 r2 v1
+V1 in 0 DC 5
+R1 in a 1k
+D1 a b dd
+R2 b 0 500
+.model dd D(IS=1e-14 N=1)
+.sens v(b)
+.end

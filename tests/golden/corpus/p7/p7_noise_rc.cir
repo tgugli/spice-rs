@@ -1,0 +1,9 @@
+Thermal noise of a resistor shaped by an RC low-pass
+* features: res cap vsrc noise
+* golden: onoise_spectrum inoise_spectrum
+V1 in 0 DC 0 AC 1
+R1 in out 10k
+C1 out 0 1n
+R2 out 0 100k
+.noise v(out) V1 dec 10 10 10meg
+.end
