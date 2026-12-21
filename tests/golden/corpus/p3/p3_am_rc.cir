@@ -1,7 +1,7 @@
 Amplitude-modulated sine (AM) through an RC low-pass
 * features: res cap vsrc src_am tran
 * golden: v(in) v(out)
-V1 in 0 AM(1 0.5 5k 100k 0)
+V1 in 0 AM(0 0.5 1 5k 100k 0)
 R1 in out 1k
 C1 out 0 500p
 .tran 20n 400u

@@ -7,7 +7,7 @@ rewrites xcheck.csv, which says where the two agree. See README.md for the
 file formats and the rules a reference must pass.
 
 Usage: tests/golden/corpus/generate.py [--no-xyce] [name ...]
-(default: every netlist). Needs ngspice-42 on PATH; Xyce is used if
+(default: every netlist). Needs ngspice-47 on PATH; Xyce is used if
 `Xyce` is on PATH or XYCE names it. Standard library only.
 """
 
@@ -42,6 +42,11 @@ XYCE_OPTIONS = [
     ".options timeint reltol=1e-6 abstol=1e-12",
 ]
 
+# The ngspice release every reference comes from: the one tests/golden/
+# generate.sh requires, so the corpus and the goldens move together.
+NGSPICE_VERSION = re.search(
+    r"^REQUIRED=(\S+)", (HERE.parent / "generate.sh").read_text(), re.M
+).group(1)
 MAIN_KINDS = ["op", "dc", "tran", "ac", "noise", "tf", "sens", "pz"]
 # ngspice log lines that make a run unusable as a reference.
 PROBLEMS = re.compile(r"error|warning|singular|too small|nan\b|timestep", re.I)
@@ -201,10 +206,15 @@ def meas_names(meas_lines):
     return [l.split()[2] for l in meas_lines]
 
 
-def ngspice(n, options, check_stepping=True):
+OFF_FLAG = re.compile(r"^([dqjm]\S*\s.*?)\s+off\b", re.I)
+
+
+def ngspice(n, options, check_stepping=True, strip_off=False):
     """Run n through ngspice with `options`; returns the blocks. Unless
     `check_stepping` is off, the run must use gmin and source stepping
-    exactly when the netlist declares them."""
+    exactly when the netlist declares them, except that ngspice-47 always
+    steps gmin for an `off` device: main() then checks that the answer is
+    the one found with the off flags taken out (`strip_off`)."""
     with tempfile.TemporaryDirectory() as work:
         work = Path(work)
         data = work / "data.txt"
@@ -224,9 +234,12 @@ def ngspice(n, options, check_stepping=True):
         for f in n.four:
             ctl.append("fourier " + " ".join(f.split()[1:]))
         deck = work / "deck.cir"
+        body = n.body(drop_cards=(".meas", ".measure", ".four", ".fourier"))
+        if strip_off:
+            body = [OFF_FLAG.sub(r"\1", l) for l in body]
         deck.write_text(
             "\n".join(
-                n.body(drop_cards=(".meas", ".measure", ".four", ".fourier"))
+                body
                 + [options, ".control"]
                 + ctl
                 + [".endc", ".end", ""]
@@ -239,6 +252,7 @@ def ngspice(n, options, check_stepping=True):
             l
             for l in log.splitlines()
             if PROBLEMS.search(l)
+            and not (n.kind == "sens" and sens_noise(l, n.vectors))
             and "init file" not in l.lower()
             and "<<NAN, error" not in l  # unset model parameters in .op listings
             and not l.startswith("GET ERROR")  # .sens probing parameters a model lacks
@@ -248,7 +262,15 @@ def ngspice(n, options, check_stepping=True):
             raise Reject("ngspice reported problems:\n" + "\n".join(bad))
         for feat, r in STEPPING.items():
             used = bool(r.search(log))
-            if check_stepping and used != (feat in n.features):
+            if (
+                check_stepping
+                and feat == "gmin_stepping"
+                and used
+                and "device_off" in n.features
+                and feat not in n.features
+            ):
+                n.off_stepped = True
+            elif check_stepping and used != (feat in n.features):
                 raise Reject(
                     f"ngspice {'used' if used else 'did not use'} {feat.replace('_', ' ')}"
                     f" but the netlist {'does not declare' if used else 'declares'} {feat}"
@@ -303,6 +325,17 @@ def ngspice(n, options, check_stepping=True):
                 raise Reject("no Fourier tables in the log")
             blocks.append(four_block(tables))
         return blocks
+
+
+def sens_noise(line, recorded):
+    """`.sens` perturbs every model parameter, including ones the netlist
+    leaves at a default that disables them (diode IKF, IKR, IKP in
+    ngspice-47). That warns and gives NaN for those parameters alone, which
+    don't matter if they aren't recorded."""
+    if "model effect disabled" in line:
+        return True
+    m = PRINT_LINE.match(line) or re.match(r"^\s*(\S+)\s*=\s*-?nan", line)
+    return bool(m) and m.group(1).lower() not in recorded
 
 
 def pz_key(k):
@@ -382,6 +415,8 @@ def xyce_temperature(n):
 
 
 def xyce(n, exe, ref):
+    """Xyce's blocks for n. `ref` is ngspice's, or None for a netlist only
+    Xyce can make a reference for."""
     skip = directive(n.text, "xyce")
     if skip:
         raise Reject(f"netlist says: xyce: {skip[0]}")
@@ -416,6 +451,8 @@ def xyce(n, exe, ref):
             if n.kind == "dc":
                 # Xyce doesn't print the sweep value: take the swept points
                 # from ngspice, which steps the same card the same way.
+                if ref is None:
+                    raise Reject("a .dc reference from Xyce alone has no sweep values")
                 scale_name = ref[0]["columns"][0]
                 scale = [r[0] for r in ref[0]["rows"]]
                 if len(scale) != len(rows):
@@ -608,7 +645,8 @@ def xcheck_row(n):
         why = directive(n.text, "xyce")
         return [n.name, n.path.parent.name, "ngspice-only", "", why[0] if why else ""]
     if xy.is_file():
-        return [n.name, n.path.parent.name, "xyce-only", "", ""]
+        why = directive(n.text, "ngspice")
+        return [n.name, n.path.parent.name, "xyce-only", "", why[0] if why else ""]
     return [n.name, n.path.parent.name, "none", "", ""]
 
 
@@ -619,6 +657,14 @@ def main():
     args = ap.parse_args()
     if not shutil.which("ngspice"):
         sys.exit("ngspice not found")
+    v = subprocess.run(["ngspice", "-v"], capture_output=True, text=True).stdout
+    version = next((l.strip(" *") for l in v.splitlines() if "ngspice-" in l), "ngspice")
+    found = re.search(r"ngspice-[0-9.]*", version)
+    if not found or found.group(0) != NGSPICE_VERSION:
+        sys.exit(
+            f"generate.py needs {NGSPICE_VERSION}, found {found.group(0) if found else 'an unknown version'}"
+            " (see tests/golden/build-ngspice.sh)"
+        )
     xyce_exe = None if args.no_xyce else (os.environ.get("XYCE") or shutil.which("Xyce"))
     paths = all_netlists()
     if args.names:
@@ -630,6 +676,27 @@ def main():
     for p in paths:
         try:
             n = Netlist(p)
+        except Reject as e:
+            failed.append(p.stem)
+            print(f"{p.stem}: REJECTED: {e}", file=sys.stderr)
+            continue
+        skip = directive(n.text, "ngspice")
+        if skip:
+            # ngspice can't give this netlist's answer: Xyce alone, or nothing.
+            p.with_suffix(".ngspice.csv").unlink(missing_ok=True)
+            reason = re.sub(r"^skip\s*,\s*", "", skip[0])
+            ref, msg = None, f"ngspice skipped ({reason})"
+            if not xyce_exe:
+                print(f"{p.stem}: {msg}; needs Xyce, left as it was")
+                continue
+            try:
+                write_reference(p.with_suffix(".xyce.csv"), xyce(n, xyce_exe, None))
+                print(f"{p.stem}: {msg}, xyce ok")
+            except Reject as e:
+                failed.append(p.stem)
+                print(f"{p.stem}: REJECTED: {msg}, and Xyce failed: {e}", file=sys.stderr)
+            continue
+        try:
             ref = ngspice(n, NGSPICE_OPTIONS)
             tight, why = None, ""
             for opts in NGSPICE_TIGHT:
@@ -645,8 +712,19 @@ def main():
                 raise Reject(
                     f"unstable: a tighter ngspice run moves {where} by {w:.3g} of the tolerance"
                 )
-            write_reference(p.with_suffix(".ngspice.csv"), ref)
             msg = f"ngspice ok (stability {w:.2g})"
+            if getattr(n, "off_stepped", False):
+                # The off flags only seed the first guess here: the answer
+                # must be the one ngspice finds without them, unstepped.
+                plain = ngspice(n, NGSPICE_OPTIONS, check_stepping=False, strip_off=True)
+                w, where = blocks_worst(plain, ref)
+                if w > STABLE_FRACTION:
+                    raise Reject(
+                        f"off picks the answer: without the off flags {where} moves by {w:.3g}"
+                        " of the tolerance, and ngspice-47 reaches it only by gmin stepping"
+                    )
+                msg += f", off-free run agrees ({w:.2g}) though ngspice-47 stepped gmin for off"
+            write_reference(p.with_suffix(".ngspice.csv"), ref)
         except Reject as e:
             failed.append(p.stem)
             print(f"{p.stem}: REJECTED: {e}", file=sys.stderr)
@@ -670,8 +748,6 @@ def main():
         except Reject:
             rows.append([p.stem, p.parent.name, "none", "", ""])
     (HERE / "xcheck.csv").write_text("\n".join(",".join(r) for r in rows) + "\n")
-    v = subprocess.run(["ngspice", "-v"], capture_output=True, text=True).stdout
-    version = next((l.strip(" *") for l in v.splitlines() if "ngspice-" in l), "ngspice")
     lines = [version, NGSPICE_OPTIONS]
     if xyce_exe:
         xv = subprocess.run([xyce_exe, "-v"], capture_output=True, text=True).stdout.strip()

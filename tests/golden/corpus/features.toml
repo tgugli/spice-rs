@@ -294,12 +294,12 @@ detect = ['^[vi]\S*\s.*\bexp\b']
 
 [feature.src_sffm]
 phase = 3
-summary = "SFFM(...) on V and I"
+summary = "SFFM(VO VA FC MDI FS TD ...) on V and I; from ngspice-47 the value is 0 up to TD, t = 0 included"
 detect = ['^[vi]\S*\s.*\bsffm\b']
 
 [feature.src_am]
 phase = 3
-summary = "AM(...) on V and I"
+summary = "AM(VO VMO VMA FM FC TD PHASEM PHASEC) on V and I, in ngspice-47's form: VO + (VMO + VMA sin 2πFM t) sin 2πFC t, and 0 up to TD"
 detect = ['^[vi]\S*\s.*\bam\s*\(']
 
 [feature.ic_element]

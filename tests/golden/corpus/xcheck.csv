@@ -10,11 +10,11 @@ p0_diode_antiparallel_dc,p0,disagree,64.8,dc: i(v1) at row 179
 p0_diode_clipper_sine,p0,agree,0.00625,tran: i(vlo) at row 157
 p0_iswitch_op,p0,agree,1.51e-08,op: v(b) at row 0
 p0_jfet_follower_dc,p0,agree,0.0183,dc: v(s) at row 44
-p0_lc_tank_kick,p0,agree,0.178,tran: v(t) at row 4160
+p0_lc_tank_kick,p0,agree,0.178,tran: v(t) at row 4161
 p0_nmos_cs_tran,p0,agree,0.00166,tran: v(g) at row 420
 p0_nmos_diff_pair_ac,p0,agree,0.00321,ac: v(d2) at row 0
 p0_rc_ladder_ac,p0,agree,3.76e-08,ac: v(n1) at row 98
-p0_rl_current_pulse,p0,agree,0.00357,tran: v(b) at row 376
+p0_rl_current_pulse,p0,agree,0.00338,tran: v(b) at row 380
 p0_rlc_bandpass_ac,p0,agree,9.8e-08,ac: v(t) at row 118
 p0_transformer_sine,p0,agree,0.845,tran: v(s) at row 325
 p0_vccs_gyrator,p0,agree,8.95e-08,ac: v(b) at row 78
@@ -34,7 +34,7 @@ p1_options_gmin,p1,ngspice-only,,skip, the netlist tests ngspice .options that t
 p1_options_ignored,p1,agree,0.0062,tran: v(out) at row 32
 p1_param_divider,p1,agree,5.93e-10,op: i(v1) at row 0
 p1_param_functions,p1,agree,8.44e-10,op: i(v1) at row 0
-p1_param_rc_step,p1,agree,0.00167,tran: v(out) at row 147
+p1_param_rc_step,p1,agree,0.00168,tran: v(out) at row 149
 p1_param_sallen_key,p1,agree,1.34e-09,ac: v(out) at row 66
 p1_param_suffix_expr,p1,agree,1.31e-08,ac: v(out) at row 28
 p1_subckt_local_model,p1,agree,0.0083,tran: v(out2) at row 1230
@@ -43,28 +43,28 @@ p1_subckt_node_scope,p1,agree,8.02e-10,op: v(a) at row 0
 p1_subckt_opamp,p1,agree,0.00012,ac: v(o1) at row 67
 p1_subckt_params_nested,p1,agree,1.26e-06,ac: v(o) at row 80
 p1_subckt_params_override,p1,agree,0,
-p1_subckt_params_rc_tran,p1,agree,0.00171,tran: v(o1) at row 215
+p1_subckt_params_rc_tran,p1,agree,0.00173,tran: v(o1) at row 209
 p1_subckt_rc_ladder,p1,agree,2.44e-08,ac: v(n2) at row 79
 p2_area_bjt_diode,p2,disagree,27.9,op: v(a2) at row 0
 p2_area_jfet_sweep,p2,agree,0.0115,dc: i(vd1) at row 2
 p2_bjt_ce_bandwidth,p2,disagree,43.3,ac: v(c) at row 66
 p2_bjt_ft_rolloff,p2,disagree,11.4,ac: i(vc) at row 39
 p2_bjt_rbm,p2,disagree,5.62e+03,dc: v(b) at row 0
-p2_bjt_saturating_switch,p2,agree,0.0234,tran: v(b) at row 2015
-p2_bjt_substrate_cap,p2,agree,0.186,tran: v(c) at row 805
-p2_cmos_chain_tran,p2,agree,0.0218,tran: v(o3) at row 2216
+p2_bjt_saturating_switch,p2,agree,0.0232,tran: v(b) at row 2012
+p2_bjt_substrate_cap,p2,agree,0.186,tran: v(c) at row 810
+p2_cmos_chain_tran,p2,agree,0.0216,tran: v(o3) at row 509
 p2_diode_forward_cap_ac,p2,disagree,73.4,ac: v(a) at row 90
 p2_diode_ikf,p2,disagree,3.47e+05,dc: i(v1) at row 65
 p2_diode_recombination,p2,disagree,728,dc: i(v1) at row 145
-p2_diode_recovery,p2,agree,0.0508,tran: v(a) at row 657
+p2_diode_recovery,p2,agree,0.0498,tran: v(a) at row 656
 p2_jfet_amp_ac,p2,agree,0.000947,ac: v(d) at row 43
 p2_jfet_switch_tran,p2,agree,0.226,tran: v(d) at row 12
 p2_mos_miller_ac,p2,agree,0.00385,ac: v(d) at row 14
-p2_mos_sample_hold,p2,agree,0.0194,tran: v(h) at row 3128
+p2_mos_sample_hold,p2,agree,0.0191,tran: v(h) at row 3126
 p2_multiplier_devices,p2,disagree,25.5,dc: v(a) at row 71
 p2_multiplier_passives_ac,p2,agree,5.59e-07,ac: v(b) at row 89
-p2_off_bjt_latch,p2,disagree,29.5,op: v(c2) at row 0
-p2_off_mos_latch,p2,ngspice-only,,skip, Xyce ignores off on level 1 MOSFETs and settles in the other state
+p2_off_bjt_latch,p2,xyce-only,,skip, ngspice-47 fails direct Newton, its gmin stepping drops off, and it settles at the metastable point (c1 = c2)
+p2_off_mos_bias,p2,agree,0.00378,op: v(d) at row 0
 p2_varactor_tank_ac,p2,agree,3.95e-06,ac: v(t) at row 70
 p2_zener_clipper,p2,agree,0.00253,tran: v(out) at row 1384
 p2_zener_regulator,p2,disagree,75.5,dc: i(v1) at row 45
@@ -83,15 +83,15 @@ p3_dot_ic_uic_rlc,p3,agree,0.105,tran: v(a) at row 114
 p3_exp_current_diode,p3,agree,0.0146,tran: v(a) at row 280
 p3_exp_rc,p3,agree,0.00218,tran: v(out) at row 357
 p3_ic_cap_discharge,p3,disagree,495,tran: v(a) at row 0
-p3_ic_lc_ring,p3,agree,0.0567,tran: v(a) at row 3025
+p3_ic_lc_ring,p3,agree,0.0567,tran: v(a) at row 3027
 p3_nodeset_diode,p3,disagree,28.1,op: v(a) at row 0
 p3_nodeset_latch,p3,ngspice-only,,skip, Xyce does not take the state .nodeset suggests and settles in the other one
 p3_pwl_current_rl,p3,agree,0.0328,tran: v(a) at row 61
-p3_pwl_delay,p3,agree,0.00482,tran: v(out) at row 532
-p3_pwl_ramp_rc,p3,agree,0.0025,tran: v(out) at row 811
+p3_pwl_delay,p3,agree,0.00479,tran: v(out) at row 534
+p3_pwl_ramp_rc,p3,agree,0.00234,tran: v(out) at row 810
 p3_pwl_repeat_triangle,p3,agree,0.0348,tran: v(out) at row 45
-p3_pwl_staircase_diode,p3,agree,0.0104,tran: v(a) at row 1526
-p3_sffm_rc,p3,agree,0.0366,tran: v(out) at row 8
+p3_pwl_staircase_diode,p3,agree,0.0104,tran: v(a) at row 1525
+p3_sffm_rc,p3,agree,0.0433,tran: v(out) at row 42
 p3_tstart_diode_tran,p3,agree,0.0049,tran: v(out) at row 646
 p3_tstart_rc_sine,p3,agree,0.0118,tran: v(out) at row 176
 p3_uic_step,p3,disagree,495,tran: v(a) at row 0
@@ -151,12 +151,12 @@ p7_tf_divider,p7,ngspice-only,,
 p7_tf_vcvs_amp,p7,ngspice-only,,
 p8_bsim3_inverter,p8,disagree,1.38,dc: v(out) at row 124
 p8_bsim3_transfer,p8,disagree,1.44,dc: i(vd) at row 54
-p8_bsim4_inverter_tran,p8,agree,0.00937,tran: v(out) at row 919
+p8_bsim4_inverter_tran,p8,agree,0.00936,tran: v(out) at row 915
 p8_bsim4_transfer,p8,agree,0.0109,dc: i(vd) at row 1
 p8_jfet2_output,p8,disagree,9.06e+05,dc: i(vd) at row 143
-p8_ltra_rc,p8,agree,0.503,tran: v(b) at row 38
+p8_ltra_rc,p8,agree,0.514,tran: v(b) at row 68
 p8_ltra_rlc,p8,ngspice-only,,
-p8_mos2_inverter,p8,disagree,24.6,tran: v(out) at row 2914
+p8_mos2_inverter,p8,disagree,24.6,tran: v(out) at row 2902
 p8_mos2_output,p8,agree,0.00334,dc: i(vd) at row 100
 p8_mos3_amp_ac,p8,disagree,1.24e+05,ac: v(d) at row 0
 p8_mos3_output,p8,agree,0.716,dc: i(vd) at row 100

@@ -37,6 +37,9 @@ Comment lines after the title carry directives:
 - `* xyce: skip, <reason>`: Xyce runs the netlist but reads it differently
   from ngspice (an option it doesn't take, a function it evaluates
   differently), so its result is not a reference.
+- `* ngspice: skip, <reason>`: ngspice can't give the netlist's answer, so
+  Xyce's result is its only reference (`p2_off_bjt_latch`: ngspice-47 drops
+  `off` and settles at the latch's metastable point).
 
 A netlist has exactly one main analysis (`.op`, `.dc`, `.tran`, `.ac`,
 `.noise`, `.tf`, `.sens` or `.pz`), plus any `.meas` and `.four` cards.
@@ -86,7 +89,8 @@ question about what the right answer is.
 tests/golden/corpus/generate.py [--no-xyce] [name ...]
 ```
 
-needs ngspice-42 on `PATH`, and uses Xyce if `Xyce` is on `PATH` or `XYCE`
+needs ngspice-47 on `PATH`, the version `../generate.sh` requires (it refuses
+any other; `../build-ngspice.sh` builds it), and uses Xyce if `Xyce` is on `PATH` or `XYCE`
 names it. For each netlist it:
 
 1. runs ngspice with tighter options than its defaults (see `VERSIONS`),
@@ -96,12 +100,15 @@ names it. For each netlist it:
    of the tolerance (the result depends on the solver, not the circuit);
 3. rejects it if ngspice needed gmin or source stepping and the netlist
    doesn't declare `gmin_stepping` or `source_stepping`, or the other way
-   round;
+   round. ngspice-47 always steps gmin when a device is `off`: a netlist
+   tagged `device_off` passes this check only if ngspice, run again with the
+   `off` flags taken out, finds the same answer without stepping;
 4. translates the netlist to Xyce's dialect (switch model names, BSIM3's
    level, braces around B-source expressions, `.temp` and temperature
    options), runs it, and records the same vectors, unless the netlist says
    `* xyce: skip` or the analysis is one this script doesn't read from Xyce
-   (`.tf`, `.sens`, `.pz`, `.four`);
+   (`.tf`, `.sens`, `.pz`, `.four`). A netlist that says `* ngspice: skip`
+   skips steps 1 to 3 and gets a Xyce reference only;
 5. rewrites `xcheck.csv` from every pair of references.
 
 Never edit a reference by hand: change the netlist and regenerate it. CI
