@@ -1,0 +1,19 @@
+BJT bias points in saturation, NPN and PNP: base overdriven, collector load too large
+* golden: v(nb) v(nc) v(pb) v(pc) i(vcc) i(vsn) i(vsp)
+VCC vcc 0 DC 5
+* NPN: about 0.43 mA into the base, but the 1k load allows only 5 mA.
+R1 vcc nb 10k
+R2 vcc nx 1k
+VSN nx nc DC 0
+Q1 nc nb 0 qn
+* PNP: the same, mirrored about the supply.
+R3 pb 0 10k
+Q2 pc pb vcc qp
+VSP pc px DC 0
+R4 px 0 1k
+.model qn NPN(IS=1e-15 BF=200 BR=4 NF=1.01 NR=1.02 VAF=80 VAR=10 IKF=50m IKR=5m
++ ISE=1e-13 NE=1.6 ISC=2e-13 NC=1.8 RB=50 RC=2 RE=0.5)
+.model qp PNP(IS=2e-15 BF=120 BR=3 VAF=50 VAR=8 IKF=30m IKR=3m ISE=5e-14 NE=1.5
++ ISC=1e-13 NC=2 RB=80 RC=3 RE=1)
+.op
+.end

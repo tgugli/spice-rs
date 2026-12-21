@@ -1,0 +1,23 @@
+BJT bias points in forward active, NPN and PNP, with every DC model effect
+* golden: v(nb) v(nem) v(nc) v(pb) v(pe) v(pc) i(vcc) i(vsn) i(vsp)
+VCC vcc 0 DC 12
+* NPN: divider bias with emitter degeneration; VSN senses the collector current.
+R1 vcc nb 47k
+R2 nb 0 10k
+R3 vcc nx 2.2k
+VSN nx nc DC 0
+Q1 nc nb nem qn
+R4 nem 0 1k
+* PNP: the same, mirrored about the supply.
+R5 vcc pb 10k
+R6 pb 0 47k
+R7 vcc pe 1k
+Q2 pc pb pe qp
+VSP pc px DC 0
+R8 px 0 2.2k
+.model qn NPN(IS=1e-15 BF=200 BR=4 NF=1.01 NR=1.02 VAF=80 VAR=10 IKF=50m IKR=5m
++ ISE=1e-13 NE=1.6 ISC=2e-13 NC=1.8 RB=50 RC=2 RE=0.5)
+.model qp PNP(IS=2e-15 BF=120 BR=3 VAF=50 VAR=8 IKF=30m IKR=3m ISE=5e-14 NE=1.5
++ ISC=1e-13 NC=2 RB=80 RC=3 RE=1)
+.op
+.end

@@ -1,0 +1,30 @@
+BJT bias points in cutoff, NPN and PNP: base at the emitter, or reverse biased
+* golden: v(nc1) v(nc2) v(pc1) v(pc2) i(vsn1) i(vsn2) i(vsp1) i(vsp2) i(vbias)
+VCC vcc 0 DC 10
+VBIAS nrev 0 DC -2
+* NPN with its base tied to the emitter through 10k.
+R1 nb1 0 10k
+R2 vcc nx1 1k
+VSN1 nx1 nc1 DC 0
+Q1 nc1 nb1 0 qn
+* NPN with its base reverse biased.
+R3 nrev nb2 10k
+R4 vcc nx2 1k
+VSN2 nx2 nc2 DC 0
+Q2 nc2 nb2 0 qn
+* PNPs, mirrored: base tied to the emitter at the supply, and base above it.
+VUP pup 0 DC 12
+R5 pb1 vcc 10k
+Q3 pc1 pb1 vcc qp
+VSP1 pc1 px1 DC 0
+R6 px1 0 1k
+R7 pup pb2 10k
+Q4 pc2 pb2 vcc qp
+VSP2 pc2 px2 DC 0
+R8 px2 0 1k
+.model qn NPN(IS=1e-15 BF=200 BR=4 NF=1.01 NR=1.02 VAF=80 VAR=10 IKF=50m IKR=5m
++ ISE=1e-13 NE=1.6 ISC=2e-13 NC=1.8 RB=50 RC=2 RE=0.5)
+.model qp PNP(IS=2e-15 BF=120 BR=3 VAF=50 VAR=8 IKF=30m IKR=3m ISE=5e-14 NE=1.5
++ ISC=1e-13 NC=2 RB=80 RC=3 RE=1)
+.op
+.end

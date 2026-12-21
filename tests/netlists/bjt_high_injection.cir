@@ -1,0 +1,9 @@
+NPN base current sweep into high injection: beta falls as Ic passes IKF
+* golden: v(b) v(e) i(vc)
+IB 0 b DC 0
+VC c 0 DC 5
+Q1 c b e qhi
+RE e 0 1
+.model qhi NPN(IS=1e-14 BF=150 IKF=5m VAF=60 ISE=1e-13 NE=1.7 RB=20 RC=1)
+.dc IB 0 2m 10u
+.end

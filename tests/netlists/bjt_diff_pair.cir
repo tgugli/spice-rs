@@ -1,0 +1,18 @@
+NPN differential pair with a tail current source, 10 mV differential input
+* golden: v(c1) v(c2) v(e) v(b1) v(b2) i(vcc) i(vee)
+VCC vcc 0 DC 10
+VEE vee 0 DC -10
+VIN1 in1 0 DC 5m
+VIN2 in2 0 DC -5m
+RS1 in1 b1 1k
+RS2 in2 b2 1k
+RC1 vcc c1 5k
+RC2 vcc c2 5k
+* Four-terminal form: the substrates sit at the negative supply.
+Q1 c1 b1 e vee qn
+Q2 c2 b2 e vee qn
+ITAIL e vee DC 1m
+.model qn NPN(IS=1e-15 BF=200 BR=4 NF=1.01 NR=1.02 VAF=80 VAR=10 IKF=50m IKR=5m
++ ISE=1e-13 NE=1.6 ISC=2e-13 NC=1.8 RB=50 RC=2 RE=0.5)
+.op
+.end
