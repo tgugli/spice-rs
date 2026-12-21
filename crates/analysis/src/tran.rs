@@ -6,7 +6,11 @@
 //! step has every device stamp its companion model for the step
 //! ([`spice_devices::Device::tran_linear`]) and solves the resulting
 //! circuit with Newton-Raphson, as at the operating point but without node
-//! damping (as in ngspice).
+//! damping (as in ngspice). Newton starts from the straight line through
+//! the segment's last two accepted points, extended to the new time (from
+//! the last point alone right after a breakpoint, where slopes can jump):
+//! a better first guess saves iterations, and the convergence test, not the
+//! guess, decides the answer.
 //!
 //! Step control:
 //! - Every device's corner ([`spice_devices::Device::breakpoints`]) is a
@@ -83,17 +87,23 @@ fn lte_abstol(q: Quantity) -> f64 {
     }
 }
 
+/// The most points a divided difference here takes.
+const MAX_POINTS: usize = 4;
+
 /// The divided difference `y[z0, ..., zm]` of the points `(ts, ys)`, at
-/// distinct times.
+/// distinct times; at most [`MAX_POINTS`] of them. (Computed in place: it
+/// runs for every state and signal at every step.)
 fn divided_difference(z: &[f64], f: &[f64]) -> f64 {
     let m = z.len();
-    let mut dd: Vec<f64> = (0..m - 1)
-        .map(|i| (f[i + 1] - f[i]) / (z[i + 1] - z[i]))
-        .collect();
+    assert!((2..=MAX_POINTS).contains(&m) && f.len() == m);
+    let mut dd = [0.0; MAX_POINTS];
+    for i in 0..m - 1 {
+        dd[i] = (f[i + 1] - f[i]) / (z[i + 1] - z[i]);
+    }
     for k in 2..m {
-        dd = (0..m - k)
-            .map(|i| (dd[i + 1] - dd[i]) / (z[i + k] - z[i]))
-            .collect();
+        for i in 0..m - k {
+            dd[i] = (dd[i + 1] - dd[i]) / (z[i + k] - z[i]);
+        }
     }
     dd[0]
 }
@@ -169,22 +179,14 @@ pub(crate) fn run(
     }
     let mut state_peak: Vec<f64> = hist.iter().map(|h| h.y.abs()).collect();
 
-    let mut w = Waveform {
-        time: vec![0.0],
-        voltages: c
-            .u
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(i, name)| (name.clone(), vec![x_op[i]]))
-            .collect(),
-        currents: c
-            .u
-            .branches
-            .iter()
-            .map(|(name, k)| (name.clone(), vec![x_op[*k]]))
-            .collect::<BTreeMap<_, _>>(),
-    };
+    // The accepted time points, and every reported unknown at each: node
+    // voltages in node order, then branch currents in branch order (put
+    // into the waveform's maps at the end).
+    let reported_at: Vec<usize> = (0..c.u.nodes.len())
+        .chain(c.u.branches.iter().map(|&(_, k)| k))
+        .collect();
+    let mut time = vec![0.0];
+    let mut columns: Vec<Vec<f64>> = reported_at.iter().map(|&k| vec![x_op[k]]).collect();
 
     let mut t = 0.0;
     let mut x = x_op.to_vec();
@@ -254,9 +256,16 @@ pub(crate) fn run(
         }
 
         let mut x_new = x.clone();
+        if let [.., x0, x1] = &seg_x[..] {
+            let (t0, t1) = (seg_t[seg_t.len() - 2], seg_t[seg_t.len() - 1]);
+            let r = (t_new - t1) / (t1 - t0);
+            for ((p, a), b) in x_new.iter_mut().zip(x0).zip(x1) {
+                *p = b + r * (b - a);
+            }
+        }
         let mut eval = vec![0.0; c.eval_len];
         for (d, slot, states) in c.nonlinear() {
-            d.eval_from(&x, &hist[states], &mut eval[slot]);
+            d.eval_from(&x_new, &hist[states], &mut eval[slot]);
         }
         let context = format!("in the transient analysis at t={t_new:e}");
         let params = newton::Params {
@@ -297,13 +306,20 @@ pub(crate) fn run(
         // The newest `points - 1` points of the segment before the new one;
         // the first step after a breakpoint has only one.
         if seg_t.len() >= points - 1 {
-            let mut ts: Vec<f64> = vec![t_new];
-            ts.extend(seg_t.iter().rev().take(points - 1));
+            let mut ts = [0.0; MAX_POINTS];
+            ts[0] = t_new;
+            for (slot, &t) in ts[1..points].iter_mut().zip(seg_t.iter().rev()) {
+                *slot = t;
+            }
+            let ts = &ts[..points];
             for (j, h) in hist.iter().enumerate() {
                 let y_new = state_value(c, j, &x_new);
-                let mut ys = vec![y_new];
-                ys.extend(seg_y.iter().rev().take(points - 1).map(|y| y[j]));
-                let dd = divided_difference(&ts, &ys).abs();
+                let mut ys = [0.0; MAX_POINTS];
+                ys[0] = y_new;
+                for (slot, y) in ys[1..points].iter_mut().zip(seg_y.iter().rev()) {
+                    *slot = y[j];
+                }
+                let dd = divided_difference(ts, &ys[..points]).abs();
                 let lte = match method {
                     Method::BackwardEuler => step * step * dd,
                     Method::Trapezoidal => step * step * step / 2.0 * dd,
@@ -325,8 +341,8 @@ pub(crate) fn run(
             hist = snapshot.hist.clone();
             state_peak = snapshot.state_peak.clone();
             peak = snapshot.peak.clone();
-            w.time.truncate(snapshot.len);
-            for v in w.voltages.values_mut().chain(w.currents.values_mut()) {
+            time.truncate(snapshot.len);
+            for v in &mut columns {
                 v.truncate(snapshot.len);
             }
             t = seg_t[0];
@@ -392,12 +408,9 @@ pub(crate) fn run(
         for (p, v) in peak.iter_mut().zip(&x) {
             *p = p.max(v.abs());
         }
-        w.time.push(t);
-        for (i, name) in c.u.nodes.iter().enumerate() {
-            w.voltages.get_mut(name).expect("every node").push(x[i]);
-        }
-        for (name, k) in &c.u.branches {
-            w.currents.get_mut(name).expect("every branch").push(x[*k]);
+        time.push(t);
+        for (v, &k) in columns.iter_mut().zip(&reported_at) {
+            v.push(x[k]);
         }
         h = step * factor.min(MAX_GROWTH);
         if hits {
@@ -410,7 +423,7 @@ pub(crate) fn run(
                 hist: hist.clone(),
                 state_peak: state_peak.clone(),
                 peak: peak.clone(),
-                len: w.time.len(),
+                len: time.len(),
             };
             if let Some(&next) = breaks.get(next_break) {
                 h = h.min(0.1 * (next - t));
@@ -430,5 +443,18 @@ pub(crate) fn run(
             }
         }
     }
-    Ok(w)
+    let mut columns = columns.into_iter();
+    let voltages: BTreeMap<String, Vec<f64>> =
+        c.u.nodes.iter().cloned().zip(columns.by_ref()).collect();
+    let currents: BTreeMap<String, Vec<f64>> =
+        c.u.branches
+            .iter()
+            .map(|(name, _)| name.clone())
+            .zip(columns)
+            .collect();
+    Ok(Waveform {
+        time,
+        voltages,
+        currents,
+    })
 }

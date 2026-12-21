@@ -26,16 +26,29 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 /// `x` as ngspice's `wrdata` writes it with 15 digits: `1.000000000000000e+01`.
+#[cfg(test)]
+fn format_value(x: f64) -> String {
+    let mut s = String::new();
+    format_value_into(x, &mut s);
+    s
+}
+
+/// Write `x` into `buf`, replacing what it held, as ngspice's `wrdata`
+/// writes it with 15 digits: `1.000000000000000e+01`. The CSV formats every
+/// value through one buffer instead of allocating for each.
 ///
 /// That is 16 significant digits, one short of what an exact `f64` round trip
 /// can need, so a value read back may differ by up to 5e-16 relative: far
 /// below every tolerance in `tests/acceptance/tolerances.toml`.
-fn format_value(x: f64) -> String {
-    let s = format!("{x:.15e}");
-    let (mantissa, exp) = s.split_once('e').expect("{:e} always has an exponent");
-    let exp: i32 = exp.parse().expect("{:e} exponent is an integer");
-    let sign = if exp < 0 { '-' } else { '+' };
-    format!("{mantissa}e{sign}{:02}", exp.abs())
+fn format_value_into(x: f64, buf: &mut String) {
+    use std::fmt::Write as _;
+    buf.clear();
+    write!(buf, "{x:.15e}").expect("formatting into a String can't fail");
+    let at = buf.find('e').expect("{:e} always has an exponent");
+    let exp: i32 = buf[at + 1..].parse().expect("{:e} exponent is an integer");
+    buf.truncate(at + 1);
+    buf.push(if exp < 0 { '-' } else { '+' });
+    write!(buf, "{:02}", exp.abs()).expect("formatting into a String can't fail");
 }
 
 /// The signals of a result in output order: voltages, then currents, each
@@ -61,6 +74,8 @@ struct Csv<W: Write> {
     dry: bool,
     /// The first write error, reported once the block is done.
     io: io::Result<()>,
+    /// Where each value is formatted.
+    buf: String,
 }
 
 impl<W: Write> Csv<W> {
@@ -69,6 +84,7 @@ impl<W: Write> Csv<W> {
             out,
             dry,
             io: Ok(()),
+            buf: String::new(),
         }
     }
 
@@ -85,8 +101,9 @@ impl<W: Write> Csv<W> {
         if !x.is_finite() {
             return Err(format!("{} is {x}, not a finite number", what()));
         }
-        if !self.dry {
-            self.text(&format_value(x));
+        if !self.dry && self.io.is_ok() {
+            format_value_into(x, &mut self.buf);
+            self.io = self.out.write_all(self.buf.as_bytes());
         }
         Ok(())
     }
