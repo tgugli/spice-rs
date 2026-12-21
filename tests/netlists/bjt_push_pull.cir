@@ -1,0 +1,15 @@
+Complementary emitter follower driven by a sine: NPN and PNP each conduct half a cycle
+* golden: v(out) i(vcc) i(vee)
+VCC vcc 0 DC 5
+VEE vee 0 DC -5
+VIN in 0 SIN(0 3 1k)
+RS in b 100
+Q1 vcc b out qn
+Q2 vee b out qp
+RL out 0 1k
+.model qn NPN(IS=1e-15 BF=200 BR=4 NF=1.01 NR=1.02 VAF=80 VAR=10 IKF=50m IKR=5m
++ ISE=1e-13 NE=1.6 ISC=2e-13 NC=1.8 RB=50 RC=2 RE=0.5)
+.model qp PNP(IS=2e-15 BF=120 BR=3 VAF=50 VAR=8 IKF=30m IKR=3m ISE=5e-14 NE=1.5
++ ISC=1e-13 NC=2 RB=80 RC=3 RE=1)
+.tran 5u 2m
+.end

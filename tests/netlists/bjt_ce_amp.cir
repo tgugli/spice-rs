@@ -1,0 +1,18 @@
+Common-emitter amplifier with coupling and bypass capacitors, small-signal gain
+* golden: v(out) v(c) v(b)
+VCC vcc 0 DC 12
+VIN in 0 DC 0 AC 1
+RS in s 600
+C1 s b 10u
+R1 vcc b 56k
+R2 b 0 12k
+RC vcc c 3.9k
+Q1 c b e qn
+RE e 0 1k
+CE e 0 100u
+C2 c out 10u
+RL out 0 10k
+.model qn NPN(IS=1e-15 BF=200 BR=4 NF=1.01 NR=1.02 VAF=80 VAR=10 IKF=50m IKR=5m
++ ISE=1e-13 NE=1.6 ISC=2e-13 NC=1.8 RB=50 RC=2 RE=0.5)
+.ac dec 10 1 100meg
+.end
