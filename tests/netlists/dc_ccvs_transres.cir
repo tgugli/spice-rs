@@ -1,0 +1,12 @@
+Transresistance stage with H, grounded and floating, sensed by a 0.5 V source
+* golden: v(in) v(x) v(o) v(p) v(q) i(vsense) i(h1) i(h2)
+I1 0 in DC 1m
+Vsense in x DC 0.5
+R1 x 0 1k
+H1 o 0 vsense 10k
+RL o 0 5k
+H2 p q vsense -2.2k
+R2 p 0 1k
+R3 q 0 3k
+.op
+.end

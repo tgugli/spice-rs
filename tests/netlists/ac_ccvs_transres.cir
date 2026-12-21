@@ -1,0 +1,14 @@
+Transresistance amplifier with H and a current mirror with F, AC
+* golden: v(in) v(o) v(f) v(m) i(vsense) i(h1)
+I1 0 in DC 0 AC 1m
+Cin in 0 10n
+Rin in x 1k
+Vsense x 0 DC 0
+H1 o 0 vsense 100k
+R1 o f 1k
+C1 f 0 100n
+F1 0 m vsense 3
+Rm m 0 1k
+Cm m 0 1u
+.ac dec 10 10 10meg
+.end
