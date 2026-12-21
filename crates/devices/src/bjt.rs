@@ -839,6 +839,42 @@ mod tests {
         }
     }
 
+    /// The substrate GMIN is in the AC stamps too (ngspice's bjtacld.c
+    /// leaves it out), so a substrate node connected only to its BJT still
+    /// has a row and column in the AC matrix and the circuit solves (ngspice-42
+    /// stops with a singular matrix there).
+    #[test]
+    fn ac_keeps_the_substrate_gmin() {
+        for (kind, contact) in [("NPN", 0), ("PNP", 1)] {
+            // c, b, e, s: the substrate contact is the collector of an NPN
+            // and the base of a PNP.
+            let b = bench(&format!("Q1 c b e s qm\n.model qm {kind}"));
+            let n = b.n;
+            let mut sys = System::new(2 * n);
+            let x_op = vec![0.0; n];
+            b.devices[0].load_ac(
+                &mut sys,
+                &Ac {
+                    n,
+                    omega: 1e3,
+                    x_op: &x_op,
+                },
+            );
+            let m = sys.matrix();
+            for half in [0, n] {
+                let (s, c) = (3 + half, contact + half);
+                assert_eq!(m.get(s, s), GMIN, "{kind}");
+                assert_eq!(m.get(s, c), -GMIN, "{kind}");
+                assert_eq!(m.get(c, s), -GMIN, "{kind}");
+                let others: f64 = (0..2 * n)
+                    .filter(|&j| j != s && j != c)
+                    .map(|j| m.get(s, j).abs())
+                    .sum();
+                assert_eq!(others, 0.0, "{kind}");
+            }
+        }
+    }
+
     #[test]
     fn limiting_starts_at_vcrit_and_holds_steps() {
         let b = bench("Q1 c b 0 qm\n.model qm NPN");
