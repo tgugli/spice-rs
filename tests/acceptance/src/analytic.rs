@@ -2,10 +2,12 @@
 
 use spice_analysis::Complex64;
 
-/// Boltzmann constant, J/K (CODATA 2018, exact).
-pub const BOLTZMANN: f64 = 1.380_649e-23;
-/// Elementary charge, C (CODATA 2018, exact).
-pub const CHARGE: f64 = 1.602_176_634e-19;
+/// Boltzmann constant, J/K (CODATA 2014, as ngspice-42 uses, not the exact
+/// 2019 SI value).
+pub const BOLTZMANN: f64 = 1.380_648_52e-23;
+/// Elementary charge, C (CODATA 2014, as ngspice-42 uses, not the exact 2019
+/// SI value).
+pub const CHARGE: f64 = 1.602_176_620_8e-19;
 /// The default simulation temperature, 27 °C, as ngspice uses.
 pub const T_NOMINAL: f64 = 300.15;
 /// Junction conductance ngspice adds across every diode by default, S.
