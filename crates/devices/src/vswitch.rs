@@ -25,11 +25,11 @@
 //! - Transient: the state is held per accepted time point: each time point
 //!   starts from the last accepted state and is re-decided at every Newton
 //!   iteration, as at DC. The switch adds no truncation error of its own
-//!   (ngspice's `SWtrunc` step limit is not copied). The transient's step
-//!   control doesn't yet locate a switching instant: a step across one makes
-//!   a switched signal jump, which the interpolation check keeps rejecting
-//!   until the step falls below the minimum, so a run in which a switch
-//!   changes state fails with that error rather than giving an answer.
+//!   (ngspice's `SWtrunc` step limit is not copied). A step in which the
+//!   switch turns on or off is a discrete change
+//!   ([`Nonlinear::discrete_change`]): the transient retakes it shorter
+//!   until the switching instant is located, and restarts integration
+//!   there as at a breakpoint.
 //!
 //! The state machine's differences from ngspice are only where the device
 //! interface hides what ngspice looks at: the converged state is
@@ -437,6 +437,10 @@ impl Nonlinear for SwitchDevice {
         let s = State::from_f64(eval[0]);
         self.stamped.store(s.code(), Ordering::Relaxed);
         sys.conductance(self.pos, self.neg, self.sw.g(s));
+    }
+
+    fn discrete_change(&self, start: &[f64], end: &[f64]) -> bool {
+        State::from_f64(start[0]).is_on() != State::from_f64(end[0]).is_on()
     }
 
     fn currents(&self, x: &[f64], add: &mut dyn FnMut(Node, f64, f64)) {

@@ -40,6 +40,12 @@
 //!   `INTERP_RELTOL` of the signal's scale. Integration error alone allows
 //!   coarse steps where a non-state signal bends sharply, such as a
 //!   current that switches on abruptly.
+//! - A step in which a device changes discretely (a switch turning on or
+//!   off, [`spice_devices::Nonlinear::discrete_change`]) is retaken at half
+//!   the length until it is at most `EVENT_RES` of `tmax`, which locates
+//!   the change in time; that step is accepted without the interpolation
+//!   check (a switched signal jumps across it), and its end point starts a
+//!   new segment, as a breakpoint does.
 //! - Steps never exceed `tmax` (default `min(tstep, tstop / 50)`, as ngspice).
 //! - A time point where Newton-Raphson doesn't converge is retried with an
 //!   eighth of the step. A step that would fall below `1e-11 tmax` (ngspice's
@@ -78,6 +84,9 @@ const MAX_SHRINK: f64 = 0.25;
 const SAFETY: f64 = 0.9;
 /// The step is cut by this factor when Newton-Raphson fails at a time point.
 const NEWTON_CUT: f64 = 8.0;
+/// A step in which a device changes discretely (a switch) is retaken
+/// shorter until it is at most this long, relative to the largest step.
+const EVENT_RES: f64 = 1e-6;
 
 /// The absolute floor of the allowed local truncation error of a state.
 fn lte_abstol(q: Quantity) -> f64 {
@@ -267,6 +276,7 @@ pub(crate) fn run(
         for (d, slot, states) in c.nonlinear() {
             d.eval_from(&x_new, &hist[states], &mut eval[slot]);
         }
+        let eval_start = eval.clone();
         let context = format!("in the transient analysis at t={t_new:e}");
         let params = newton::Params {
             max_iterations: options.tran_max_iterations,
@@ -291,6 +301,14 @@ pub(crate) fn run(
                 }
                 continue;
             }
+        }
+
+        let event = c
+            .nonlinear()
+            .any(|(d, slot, _)| d.discrete_change(&eval_start[slot.clone()], &eval[slot]));
+        if event && step > EVENT_RES * h_max {
+            h = step / 2.0;
+            continue;
         }
 
         // Local truncation error, as a multiple of what is allowed.
@@ -366,7 +384,7 @@ pub(crate) fn run(
         // difference over the last three points of the segment (none yet
         // right after a breakpoint, where a kink at a sample point is
         // represented exactly anyway).
-        if seg_x.len() >= 2 {
+        if seg_x.len() >= 2 && !event {
             let (x1, x0) = (&seg_x[seg_x.len() - 1], &seg_x[seg_x.len() - 2]);
             let (t1, t0) = (seg_t[seg_t.len() - 1], seg_t[seg_t.len() - 2]);
             let mut interp: f64 = 0.0;
@@ -413,7 +431,21 @@ pub(crate) fn run(
             v.push(x[k]);
         }
         h = step * factor.min(MAX_GROWTH);
-        if hits {
+        if event && !hits {
+            // A discrete change: start a new segment here, as at a
+            // breakpoint, with a step a tenth of the way to the next one.
+            seg_t = vec![t];
+            seg_y = vec![hist.iter().map(|h| h.y).collect()];
+            seg_x = vec![x.clone()];
+            snapshot = Snapshot {
+                x: x.clone(),
+                hist: hist.clone(),
+                state_peak: state_peak.clone(),
+                peak: peak.clone(),
+                len: time.len(),
+            };
+            h = (0.1 * (breaks[next_break] - t)).min(h_max);
+        } else if hits {
             next_break += 1;
             seg_t = vec![t];
             seg_y = vec![hist.iter().map(|h| h.y).collect()];

@@ -350,6 +350,15 @@ pub trait Nonlinear {
     /// how much that current moves when its node voltages move by one
     /// relative unit (for the residual test's rounding allowance).
     fn currents(&self, x: &[f64], add: &mut dyn FnMut(Node, f64, f64));
+
+    /// Whether a transient step that started its iteration at evaluation
+    /// points `start` (from [`Nonlinear::eval_from`]) and converged at `end`
+    /// went through a discrete change, such as a switch changing state. The
+    /// transient then locates the change in time and restarts integration
+    /// there, as at a breakpoint.
+    fn discrete_change(&self, _start: &[f64], _end: &[f64]) -> bool {
+        false
+    }
 }
 
 /// The transient state of a device: state variables under local truncation
