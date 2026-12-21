@@ -445,9 +445,18 @@ mod tests {
 
     /// `(vs - v) / r = is (exp(v / (n vt)) - 1) + GMIN v` by bisection, which
     /// can't land on a wrong root: the left side falls and the right rises.
+    /// Below `-3 n vt` the junction follows ngspice's reverse formula,
+    /// `-is (1 + (3 n vt / (e v))^3)`, instead of the exponential.
     fn shockley(vs: f64, r: f64, is: f64, n: f64) -> f64 {
         let vt = n * spice_devices::thermal_voltage();
-        let f = |v: f64| (vs - v) / r - is * (v / vt).exp_m1() - spice_devices::GMIN * v;
+        let junction = |v: f64| {
+            if v >= -3.0 * vt {
+                is * (v / vt).exp_m1()
+            } else {
+                -is * (1.0 + (3.0 * vt / (v * std::f64::consts::E)).powi(3))
+            }
+        };
+        let f = |v: f64| (vs - v) / r - junction(v) - spice_devices::GMIN * v;
         let (mut lo, mut hi) = (-vs.abs() - 1.0, vs.abs() + 1.0);
         for _ in 0..200 {
             let mid = 0.5 * (lo + hi);

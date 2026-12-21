@@ -7,8 +7,11 @@
 //! (series resistance, ohms, default 0, not negative); any other model
 //! parameter is refused.
 //!
-//! The junction is `i = IS (exp(v / (N vt)) - 1) + GMIN v` at 27 °C, with
-//! ngspice's default `GMIN` across it (part of the reported currents). A
+//! The junction is `i = IS (exp(v / (N vt)) - 1) + GMIN v` at 27 °C down to
+//! `-3 N vt`, and ngspice's reverse formula `-IS (1 + (3 N vt / (e v))^3) +
+//! GMIN v` below it, with ngspice's default `GMIN` across it (part of the
+//! reported currents). The thermal voltage uses ngspice-42's CODATA 2014
+//! constants, so results match ngspice's references. A
 //! series resistance adds an internal node between it and the junction,
 //! which is not reported.
 //!
@@ -28,10 +31,12 @@ use crate::{
 use spice_mna::System;
 use spice_netlist::{Element, Model};
 
-/// Boltzmann constant, J/K (CODATA 2018, exact).
-pub const BOLTZMANN: f64 = 1.380_649e-23;
-/// Elementary charge, C (CODATA 2018, exact).
-pub const CHARGE: f64 = 1.602_176_634e-19;
+/// Boltzmann constant, J/K (CODATA 2014, as ngspice-42 uses, not the exact
+/// 2019 SI value).
+pub const BOLTZMANN: f64 = 1.380_648_52e-23;
+/// Elementary charge, C (CODATA 2014, as ngspice-42 uses, not the exact 2019
+/// SI value).
+pub const CHARGE: f64 = 1.602_176_620_8e-19;
 /// The simulation temperature, 27 °C, as ngspice uses by default.
 pub const T_NOMINAL: f64 = 300.15;
 /// The conductance ngspice puts across every junction by default, S. It is
@@ -43,8 +48,10 @@ pub fn thermal_voltage() -> f64 {
     BOLTZMANN * T_NOMINAL / CHARGE
 }
 
-/// The junction of a diode: `i = IS (exp(v / (N vt)) - 1) + GMIN v`, with
-/// `v` the voltage from anode to cathode across the junction. A series
+/// The junction of a diode: `i = IS (exp(v / (N vt)) - 1) + GMIN v` for `v >=
+/// -3 N vt`, and `i = -IS (1 + (3 N vt / (e v))^3) + GMIN v` below (ngspice's
+/// reverse formula, which meets the exponential's value there), with `v` the
+/// voltage from anode to cathode across the junction. A series
 /// resistance `RS` is a separate resistor, stamped by the caller.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Diode {
@@ -70,14 +77,19 @@ impl Diode {
     }
 
     /// Junction current and its derivative (the small-signal conductance),
-    /// both including [`GMIN`], at junction voltage `v`. Either is infinite
-    /// if `exp` overflows; callers keep `v` bounded with [`Diode::limit`].
+    /// both including [`GMIN`], at junction voltage `v`, as ngspice's
+    /// `dioload.c` computes them without breakdown. Either is infinite if
+    /// `exp` overflows; callers keep `v` bounded with [`Diode::limit`].
     pub fn eval(&self, v: f64) -> (f64, f64) {
         let vte = self.vte();
-        let arg = v / vte;
-        let i = self.is * arg.exp_m1() + GMIN * v;
-        let g = self.is * arg.exp() / vte + GMIN;
-        (i, g)
+        let (i, g) = if v >= -3.0 * vte {
+            let arg = v / vte;
+            (self.is * arg.exp_m1(), self.is * arg.exp() / vte)
+        } else {
+            let arg = (3.0 * vte / (v * std::f64::consts::E)).powi(3);
+            (-self.is * (1.0 + arg), self.is * 3.0 * arg / v)
+        };
+        (i + GMIN * v, g + GMIN)
     }
 
     /// SPICE's junction voltage limiting (`pnjlim`): a new junction voltage
@@ -313,16 +325,60 @@ mod tests {
     #[test]
     fn diode_conductance_is_the_derivative() {
         let d = Diode { is: 1e-14, n: 1.5 };
-        for v in [-5.0, -0.1, 0.0, 0.3, 0.6, 0.9] {
+        // -3 N vt is about -0.116 V here: both sides of it are covered.
+        for v in [-5.0, -0.5, -0.2, -0.1, 0.0, 0.3, 0.6, 0.9] {
             let (_, g) = d.eval(v);
             let dv = 1e-6;
             let fd = (d.eval(v + dv).0 - d.eval(v - dv).0) / (2.0 * dv);
             assert!((g - fd).abs() <= 1e-6 * g, "v={v}: {g} vs {fd}");
         }
-        // gmin is part of the model: the reverse current is -IS + GMIN v.
+        // Reverse bias, without GMIN, to see the junction's own part.
+        let junction = |v: f64| {
+            let (i, g) = d.eval(v);
+            (i - GMIN * v, g - GMIN)
+        };
+        for v in [-0.5, -0.2, -0.13] {
+            let (_, g) = junction(v);
+            // -5 V is checked against the closed form below instead: there
+            // the slope is too small for a finite difference to resolve.
+            // A wide step: the current hardly changes, so rounding dominates
+            // a narrow one, and the truncation error is O((dv / v)^2).
+            let dv = 1e-4;
+            let fd = (junction(v + dv).0 - junction(v - dv).0) / (2.0 * dv);
+            assert!((g - fd).abs() <= 1e-5 * g, "v={v}: {g} vs {fd}");
+        }
+        // The two formulas meet at -3 N vt in value and slope.
+        let vb = -3.0 * d.vte();
+        let (below, above) = (junction(vb * (1.0 + 1e-12)), junction(vb * (1.0 - 1e-12)));
+        assert!(
+            (below.0 - above.0).abs() <= 1e-10 * above.0.abs(),
+            "{below:?} {above:?}"
+        );
+        assert!(
+            (below.1 - above.1).abs() <= 1e-10 * above.1,
+            "{below:?} {above:?}"
+        );
+        // ngspice's reverse formula, with gmin as part of the model.
         let (i, g) = d.eval(-5.0);
-        assert!((i - (-1e-14 - 5.0 * GMIN)).abs() < 1e-27);
-        assert!((g - GMIN).abs() < 1e-24);
+        let arg = (3.0 * d.vte() / (-5.0 * std::f64::consts::E)).powi(3);
+        assert!((i - (-1e-14 * (1.0 + arg) - 5.0 * GMIN)).abs() < 1e-27);
+        assert!((g - (1e-14 * 3.0 * arg / -5.0 + GMIN)).abs() < 1e-24);
+        // It approaches -IS deep in reverse bias, and is not the exponential.
+        assert!((i + 5.0 * GMIN + 1e-14).abs() < 1e-20);
+        let (i, _) = junction(-0.2);
+        let shockley = 1e-14 * (-0.2 / d.vte()).exp_m1();
+        assert!(
+            (i - shockley).abs() > 1e-4 * shockley.abs(),
+            "{i} {shockley}"
+        );
+    }
+
+    #[test]
+    fn thermal_voltage_uses_ngspice_constants() {
+        // ngspice-42: CONSTKoverQ * (27 + 273.15) with CODATA 2014 k and q.
+        let vt = 1.380_648_52e-23 / 1.602_176_620_8e-19 * 300.15;
+        assert_eq!(thermal_voltage(), BOLTZMANN * T_NOMINAL / CHARGE);
+        assert!((thermal_voltage() - vt).abs() <= 1e-15 * vt);
     }
 
     #[test]
