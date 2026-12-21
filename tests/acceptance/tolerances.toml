@@ -45,3 +45,38 @@ tellegen_rel = 1e-9      # |sum of branch powers| vs sum of |branch powers|
 
 [parser]
 value_rel = 1e-14  # parse_value results vs exact decimal values
+
+# The test corpus (tests/golden/corpus/) uses [dc] for op and dc blocks,
+# [ac] for ac and [tran] for tran. The kinds below have only corpus tests.
+# A value passes when |actual - expected| <= abs + rel * |expected|.
+[corpus.tf]
+# .tf: gain, input and output resistance, exact small-signal quantities.
+rel = 1e-6
+abs = 1e-12
+
+[corpus.noise]
+# .noise: output and input noise spectral densities (V/sqrt(Hz) or
+# A/sqrt(Hz)) at each frequency, and the integrated totals.
+rel = 1e-5
+abs = 1e-21
+
+[corpus.pz]
+# .pz: each pole and zero, against its magnitude (rad/s).
+rel = 1e-6
+abs = 1e-9
+
+[corpus.sens]
+# .sens: ngspice computes DC sensitivities by perturbing each parameter,
+# so its references carry finite-difference error.
+rel = 1e-3
+abs = 1e-12
+
+[corpus.meas]
+# .meas results from a transient run carry the waveform's time-step error.
+rel = 2e-3
+abs = 1e-9
+
+[corpus.four]
+# .four: harmonic magnitudes and phases from a transient run.
+rel = 2e-3
+abs = 1e-9

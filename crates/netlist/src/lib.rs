@@ -882,6 +882,20 @@ fn statements(src: &str) -> Result<(String, Vec<Statement>), ParseError> {
     Ok((title, out))
 }
 
+/// Read and parse the netlist file at `path`.
+///
+/// Files a netlist pulls in (`.include`, `.lib`) are found relative to
+/// `path`'s directory, as in ngspice, once those cards are supported; until
+/// then this is [`parse`] of the file's text. A file that can't be read is a
+/// [`ParseError`] at line 0.
+pub fn parse_file(path: &std::path::Path) -> Result<Netlist, ParseError> {
+    let src = std::fs::read_to_string(path).map_err(|e| ParseError {
+        line: 0,
+        message: format!("reading {}: {e}", path.display()),
+    })?;
+    parse(&src)
+}
+
 /// Parse netlist text into a [`Netlist`].
 ///
 /// Models are read first, so an element can be split knowing which words
