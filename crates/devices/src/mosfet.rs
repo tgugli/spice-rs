@@ -427,11 +427,25 @@ pub fn pnjlim(vnew: f64, vold: f64, vt: f64, vcrit: f64) -> (f64, bool) {
             } else {
                 vold - vt * (2.0 + (2.0 - arg).ln())
             }
-        } else {
+        } else if vnew > 0.0 {
             vt * (vnew / vt).ln()
+        } else {
+            // Only reachable when IS is so large that vcrit is negative: the
+            // log needs a positive voltage (ngspice takes it anyway and gets
+            // a NaN), so a step that ends at or below 0 is left to the
+            // reverse-step clamp below.
+            return pnjlim_reverse(vnew, vold);
         };
         (v, true)
-    } else if vnew < 0.0 {
+    } else {
+        pnjlim_reverse(vnew, vold)
+    }
+}
+
+/// `DEVpnjlim`'s clamp on large reverse steps: to `2 vold - 1` from reverse
+/// bias, to `-vold - 1` from forward bias.
+fn pnjlim_reverse(vnew: f64, vold: f64) -> (f64, bool) {
+    if vnew < 0.0 {
         let arg = if vold > 0.0 {
             -vold - 1.0
         } else {
@@ -1016,6 +1030,21 @@ mod tests {
         assert_eq!(pnjlim(-20.0, 0.5, vt, vcrit), (-1.5, true));
         assert_eq!(pnjlim(-2.0, -1.0, vt, vcrit), (-2.0, false));
         assert_eq!(pnjlim(0.3, 0.0, vt, vcrit), (0.3, false));
+        // An IS so large that vcrit is negative: no log of a non-positive
+        // voltage; a step ending at or below 0 only gets the reverse clamp.
+        let big = Mos1::new(&model("NMOS", "IS=0.1"), 1e-6, 1e-6);
+        let vcrit = big.vcrit();
+        assert!(vcrit < 0.0);
+        for (vnew, vold, want) in [
+            (-0.01, -1.0, (-0.01, false)),
+            (0.0, -1.0, (0.0, false)),
+            (-0.01, -0.001, (-0.01, false)),
+            (vcrit / 2.0, -10.0, (vcrit / 2.0, false)),
+        ] {
+            assert_eq!(pnjlim(vnew, vold, vt, vcrit), want, "{vnew} from {vold}");
+        }
+        let (v, l) = big.limit([1.0, 1.0, -0.01], [1.0, 1.0, -1.0]);
+        assert!(v.iter().all(|x| x.is_finite()) && !l, "{v:?}");
     }
 
     #[test]
