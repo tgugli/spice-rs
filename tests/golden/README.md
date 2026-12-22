@@ -12,8 +12,5 @@ acceptance suite compares spice-rs against these within
   `generate.sh <name>` with ngspice-47 on `PATH`. `generate.sh` refuses any
   other version. Distribution packages are older (Ubuntu 24.04 ships 42), so
   `build-ngspice.sh` builds 47 from its release tarball.
-- ngspice's last digits depend on the machine it was built on, so CI checks
-  that regenerating reproduces these files within a small fraction of the
-  acceptance tolerance (`compare.py`), not byte for byte.
 - CI fails a PR that changes anything here until the owner adds the
   `approved-reference-change` label.
