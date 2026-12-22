@@ -5,7 +5,8 @@ and peak memory on generated circuits that scale from tens to thousands of
 nodes.
 
 ```sh
-sudo apt install ngspice                              # or your platform's package
+tests/golden/build-ngspice.sh                         # ngspice-47, the golden version
+export PATH="$HOME/.local/ngspice-47/bin:$PATH"       # (or: sudo apt install ngspice, an older one)
 cargo run --release -p spice-bench                    # default sizes, a few minutes
 cargo run --release -p spice-bench -- --quick         # small sizes, under a minute
 cargo run --release -p spice-bench -- --large         # adds a larger size per family
