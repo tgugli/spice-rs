@@ -71,7 +71,6 @@ p2_zener_regulator,p2,disagree,75.5,dc: i(v1) at row 45
 p3_ac_lin_notch,p3,agree,2.51e-07,ac: v(out) at row 100
 p3_ac_lin_rlc,p3,agree,8.15e-08,ac: v(b) at row 51
 p3_ac_oct_rc,p3,agree,3.95e-07,ac: v(out) at row 104
-p3_am_rc,p3,ngspice-only,,
 p3_dc_nested_bjt,p3,disagree,88,dc: i(vc) at row 205
 p3_dc_nested_mos,p3,agree,0.0218,dc: i(vd) at row 60
 p3_dc_res_bias,p3,disagree,67.3,dc: v(c) at row 6
