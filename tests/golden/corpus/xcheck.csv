@@ -20,7 +20,7 @@ p0_transformer_sine,p0,agree,0.845,tran: v(s) at row 325
 p0_vccs_gyrator,p0,agree,8.95e-08,ac: v(b) at row 78
 p0_vcvs_inverting_amp,p0,agree,6.94e-08,ac: v(out) at row 109
 p0_voltage_doubler,p0,agree,0.0404,tran: i(v1) at row 2010
-p0_vswitch_chopper,p0,disagree,290,tran: v(sw) at row 139
+p0_vswitch_chopper,p0,ngspice-only,,skip, its switch changes resistance smoothly instead of at a threshold
 p0_wheatstone_isrc,p0,agree,2.59e-08,op: i(vmeter) at row 0
 p1_func_cutoff,p1,agree,3.42e-07,ac: v(out) at row 78
 p1_func_parallel,p1,ngspice-only,,skip, Xyce 7.10 evaluates the nested .func calls wrongly (v(b) comes out 0)
