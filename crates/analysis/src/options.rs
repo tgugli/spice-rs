@@ -11,7 +11,10 @@
 //!   simulator's own adaptive steps. The tolerances and
 //!   caps only ever ask for more than the built-in values, which are
 //!   already tighter and larger than ngspice's defaults in most cases: a
-//!   netlist's `reltol=1e-3` doesn't make an answer worse.
+//!   netlist's `reltol=1e-3` doesn't make an answer worse. `vrefmin`, the
+//!   top of the lowest voltage bin in transient step control (this simulator's
+//!   own option, see the `tran` module), is taken as given: lower is more
+//!   accurate for small signals, higher is faster.
 //! - **Harmless** ([`HARMLESS`]): options that control ngspice's own solver,
 //!   error estimates or printing. They can't change a correct answer, so
 //!   they are accepted and do nothing.
@@ -118,6 +121,14 @@ pub(crate) fn apply(
             "reltol" => out.reltol = out.reltol.min(positive()?),
             "vntol" => out.vntol = out.vntol.min(positive()?),
             "abstol" => out.abstol = out.abstol.min(positive()?),
+            "vrefmin" => match value {
+                OptionValue::Number(v) if *v >= 0.0 && v.is_finite() => out.vrefmin = *v,
+                _ => {
+                    return Err(SimError::Unsupported(
+                        ".options vrefmin must be a number of volts, 0 or more".into(),
+                    ))
+                }
+            },
             // (A float to integer cast saturates.)
             "itl1" => out.dc_max_iterations = out.dc_max_iterations.max(positive()? as usize),
             "itl4" => out.tran_max_iterations = out.tran_max_iterations.max(positive()? as usize),
@@ -156,6 +167,21 @@ mod tests {
             (tight.dc_max_iterations, tight.tran_max_iterations),
             (500, 60)
         );
+    }
+
+    #[test]
+    fn vrefmin_is_taken_as_given() {
+        assert_eq!(applied("noacct").unwrap().vrefmin, 0.5);
+        for (card, want) in [
+            ("vrefmin=10m", 0.01),
+            ("VREFMIN=5", 5.0),
+            ("vrefmin=0", 0.0),
+        ] {
+            assert_eq!(applied(card).unwrap().vrefmin, want, "{card}");
+        }
+        for card in ["vrefmin=-1", "vrefmin", "vrefmin=low"] {
+            assert!(applied(card).is_err(), "{card}");
+        }
     }
 
     #[test]
