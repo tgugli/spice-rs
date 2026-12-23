@@ -20,7 +20,9 @@
 //!   netlist;
 //! - `.ic v(node)=volts ...` and `.nodeset v(node)=volts ...` become
 //!   [`NodeVoltage`]s; what they do is up to the analyses;
-//! - `.options name[=value] ...` entries are kept in [`Netlist::options`].
+//! - `.options name[=value] ...` entries are kept in [`Netlist::options`];
+//! - `.meas` and `.four` cards say what to compute from an analysis's result
+//!   (see [`measure`]).
 //!
 //! Which letters, parameters and values each device accepts, and what they
 //! mean, is up to the device's own module in `spice-devices`: it rejects
@@ -36,10 +38,13 @@
 pub mod behavioral;
 pub mod expr;
 pub mod layout;
+pub mod measure;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+
+use measure::{Fourier, Measure};
 
 /// The name ground is stored under (`0` and `gnd` in the input).
 pub const GROUND: &str = "0";
@@ -63,6 +68,12 @@ pub struct Netlist {
     pub initial_voltages: Vec<NodeVoltage>,
     /// `.nodeset` node voltages, in netlist order, likewise.
     pub nodesets: Vec<NodeVoltage>,
+    /// `.meas` cards in netlist order. Names are unique, and the analysis
+    /// each reads is in `analyses` exactly once.
+    pub measures: Vec<Measure>,
+    /// `.four` cards in netlist order. `analyses` has exactly one `.tran`
+    /// if there are any.
+    pub fouriers: Vec<Fourier>,
     /// Every `.options` (or `.option`, `.opt`) entry by lowercase name. The
     /// last card to give a name wins; a name repeated on one card is an
     /// error, because there ngspice takes the first. Which ones are supported
@@ -711,6 +722,8 @@ enum Parsed {
     Analysis(Analysis),
     InitialVoltages(Vec<NodeVoltage>),
     Nodesets(Vec<NodeVoltage>),
+    Measure(Box<Measure>),
+    Fourier(Fourier),
     End,
 }
 
@@ -1155,6 +1168,8 @@ fn parse_card(card: &str, c: &mut Cursor) -> Result<Parsed, ParseError> {
             }
             Ok(Parsed::Options(options))
         }
+        "meas" | "measure" => measure::parse_measure(c).map(|m| Parsed::Measure(Box::new(m))),
+        "four" | "fourier" => measure::parse_four(c).map(Parsed::Fourier),
         "model" => {
             let name = c.word("model name")?.to_owned();
             let kind = c.word("model type")?.to_owned();
@@ -1270,6 +1285,8 @@ pub fn parse(src: &str) -> Result<Netlist, ParseError> {
     let mut analyses = Vec::new();
     let mut initial_voltages = Vec::new();
     let mut nodesets = Vec::new();
+    let mut measures: Vec<Measure> = Vec::new();
+    let mut fouriers = Vec::new();
     let mut names = HashSet::new();
     let mut options = BTreeMap::new();
     for st in &stmts {
@@ -1285,6 +1302,13 @@ pub fn parse(src: &str) -> Result<Netlist, ParseError> {
             Parsed::Analysis(a) => analyses.push(a),
             Parsed::InitialVoltages(v) => initial_voltages.extend(v),
             Parsed::Nodesets(v) => nodesets.extend(v),
+            Parsed::Measure(m) => {
+                if measures.iter().any(|other| other.name == m.name) {
+                    return err(m.line, format!("measurement {} is defined twice", m.name));
+                }
+                measures.push(*m);
+            }
+            Parsed::Fourier(f) => fouriers.push(f),
             Parsed::End => break,
         }
     }
@@ -1335,6 +1359,7 @@ pub fn parse(src: &str) -> Result<Netlist, ParseError> {
     for (card, voltages) in [(".ic", &initial_voltages), (".nodeset", &nodesets)] {
         check_node_voltages(card, voltages, &elements)?;
     }
+    measure::check_analyses(&measures, &fouriers, &analyses)?;
     Ok(Netlist {
         title,
         elements,
@@ -1343,6 +1368,8 @@ pub fn parse(src: &str) -> Result<Netlist, ParseError> {
         initial_voltages,
         nodesets,
         options,
+        measures,
+        fouriers,
     })
 }
 

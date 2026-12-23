@@ -130,6 +130,56 @@ fn errors_go_to_stderr_with_nothing_on_stdout() {
     assert_eq!(out.status.code(), Some(2), "no arguments is a usage error");
 }
 
+#[test]
+fn measurements_and_harmonics_follow_the_analyses() {
+    let deck = |card: &str| {
+        format!(
+            "a sine\n.meas tran peak max v(a)\nV1 a 0 SIN(0.5 2 1k)\nR1 a 0 1k\n\
+             .four 1k v(a) i(v1)\n{card}\n.op\n.tran 1u 2m\n.end\n"
+        )
+    };
+    let good = TempNetlist::new("measured", &deck(".meas tran t when v(a)=0.5 fall=1"));
+    let out = spice_rs(good.0.to_str().unwrap());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    let blocks: Vec<&str> = text.split("\n\n").collect();
+    assert_eq!(blocks.len(), 4, "op, tran, meas and four:\n{text}");
+    let (names, values) = csv(blocks[2]);
+    assert_eq!(names, ["peak", "t"]);
+    assert!((values[0] - 2.5).abs() < 1e-3, "{values:?}");
+    assert!((values[1] - 0.5e-3).abs() < 1e-7, "{values:?}");
+    let four = Golden::parse(blocks[3]).unwrap();
+    assert_eq!(
+        four.columns,
+        [
+            "frequency",
+            "v(a).mag",
+            "v(a).phase",
+            "i(v1).mag",
+            "i(v1).phase"
+        ]
+    );
+    assert_eq!(four.rows.len(), 10);
+    assert_eq!((four.rows[0][0], four.rows[3][0]), (0.0, 3e3));
+    assert!((four.rows[0][1] - 0.5).abs() < 1e-3, "{:?}", four.rows[0]);
+    assert!((four.rows[1][1] - 2.0).abs() < 1e-3, "{:?}", four.rows[1]);
+    assert!(four.rows[1][2].abs() < 0.1, "{:?}", four.rows[1]);
+
+    // A measurement with no answer fails the run, naming its line.
+    let bad = TempNetlist::new("unmeasured", &deck(".meas tran t when v(a)=9"));
+    let out = spice_rs(bad.0.to_str().unwrap());
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let e = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        e.contains("line 6") && e.contains("v(a) crosses 9e0 0 times"),
+        "{e}"
+    );
+}
+
 // ------------------------------------------- DC sweep, transient and AC output
 
 /// The CLI's CSV for one `.dc`, `.tran` or `.ac` card, read back into the
