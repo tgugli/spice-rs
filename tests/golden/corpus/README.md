@@ -56,7 +56,7 @@ column names and rows of numbers:
 | `tran`  | `.tran`            | `time`                  | one row per time point |
 | `ac`    | `.ac`              | `frequency`             | `<vec>.re`, `<vec>.im` |
 | `noise` | `.noise`           | `frequency`             | `onoise_spectrum`, `inoise_spectrum` (V or A per root hertz) |
-| `tf`    | `.tf`              | (none)                  | `transfer_function`, `output_impedance`, `input_impedance` |
+| `tf`    | `.tf`              | (none)                  | `transfer_function`, `output_impedance`, `input_impedance`; no `output_impedance` when the output is a current, which ngspice-47 gets wrong (always 1e20) |
 | `sens`  | `.sens`            | (none)                  | one column per element named on the `* golden:` line: d(output)/d(element value) |
 | `pz`    | `.pz`              | (none)                  | `pole(k).re`, `pole(k).im`, `zero(k).re`, `zero(k).im` |
 | `meas`  | `.meas` cards      | (none)                  | one column per measurement, by name |
