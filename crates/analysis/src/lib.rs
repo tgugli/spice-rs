@@ -746,12 +746,7 @@ mod tests {
         let i = r.voltages["b"] / 100.0;
         assert!((r.currents["v1"] + i).abs() <= 1e-12 * i, "{r:?}");
         let vj = r.voltages["a"] - r.voltages["b"] - 0.568 * i;
-        let d = spice_devices::Diode {
-            is: 2.52e-9,
-            n: 1.752,
-            vt: spice_devices::thermal_voltage(),
-            gmin: spice_devices::GMIN,
-        };
+        let d = spice_devices::Diode::new(2.52e-9, 1.752);
         assert!((d.eval(vj).0 - i).abs() <= 1e-9 * i, "{r:?}");
     }
 
@@ -949,14 +944,7 @@ mod tests {
                     .ac dec 1 1 10\n.end\n")
         .unwrap();
         let vd = shockley(2.0, 1e3, 1e-14, 1.0);
-        let gd = spice_devices::Diode {
-            is: 1e-14,
-            n: 1.0,
-            vt: spice_devices::thermal_voltage(),
-            gmin: spice_devices::GMIN,
-        }
-        .eval(vd)
-        .1;
+        let gd = spice_devices::Diode::new(1e-14, 1.0).eval(vd).1;
         let want = 1.0 / (1.0 + 1e3 * gd);
         for v in &s.voltages["a"] {
             assert!((v - want).norm() <= 1e-9 * want, "{v} vs {want}");

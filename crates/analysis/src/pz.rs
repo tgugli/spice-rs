@@ -107,16 +107,20 @@ pub(crate) fn run(
             d.load_ac(&mut sys, &l.ac(i, omega));
             sys.entries()
         };
-        let (one, two) = (stamps(1.0), stamps(2.0));
+        // Far apart, so that a delay as short as a transistor's excess
+        // phase shows.
+        const HIGH: f64 = 1e12;
+        let (one, high) = (stamps(1.0), stamps(HIGH));
         // Row r + n, column c of [G, -B; B, G] is B, which is s C at s = j.
-        let proportional = one.len() == two.len()
-            && one.iter().zip(&two).all(|(a, b)| {
-                let scale = if (a.0 < n) == (a.1 < n) { 1.0 } else { 2.0 };
+        let proportional = one.len() == high.len()
+            && one.iter().zip(&high).all(|(a, b)| {
+                let scale = if (a.0 < n) == (a.1 < n) { 1.0 } else { HIGH };
                 (a.0, a.1) == (b.0, b.1) && (scale * a.2 - b.2).abs() <= 1e-12 * b.2.abs()
             });
         if !proportional {
             return Err(error(format!(
-                "{} is not made of resistances, capacitances and inductances alone",
+                "{} is not made of resistances, capacitances and inductances alone (a \
+                 delay, such as a BJT's PTF, has no finite set of poles)",
                 e.name
             )));
         }

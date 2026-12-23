@@ -392,6 +392,38 @@ fn pz_refuses_a_line_however_short() {
     }
 }
 
+/// Excess phase delays a transistor's current, by as little as 40 ps here.
+#[test]
+fn pz_refuses_excess_phase_and_takes_junction_capacitance() {
+    let amp = |ptf: &str| {
+        format!(
+            "V1 in 0 0.7 AC 1\nR1 in b 1k\nVc vc 0 5\nR2 vc c 1k\nQ1 c b 0 qn\n\
+             .model qn NPN(CJC=1p TF=0.5n {ptf})\n.pz in 0 c 0 vol pz"
+        )
+    };
+    error(&amp("PTF=5"), "a BJT's PTF");
+    assert_eq!(pz(&amp("")).poles.unwrap().len(), 2);
+    // An unbiased diode is its CJO.
+    let p = pz("V1 a 0 AC 1\nR1 a b 1\nD1 b 0 dm\n.model dm D(CJO=1u)\n.pz a 0 b 0 vol pz");
+    roots(&p.poles, &[(-1e6, 0.0)]);
+}
+
+/// A base resistance that depends on the bias is as noisy as a constant one
+/// of the same value.
+#[test]
+fn noise_of_a_bias_dependent_base_resistance() {
+    let out = |rbm: &str| {
+        noise(&format!(
+            "V1 in 0 0.75 AC 1\nR1 in b 100\nVc vc 0 5\nR2 vc c 1k\nQ1 c b 0 qn\n\
+             .model qn NPN(RB=400 VAF=50 {rbm})\n.noise v(c) V1 dec 1 1k 10k"
+        ))
+        .output[0]
+    };
+    close(out("RBM=399.99999"), out(""), 1e-6);
+    // High injection at the same bias lowers it, and its noise with it.
+    assert!(out("RBM=40 IRB=1u") < 0.9 * out("RBM=399.99999 IRB=1u"));
+}
+
 #[test]
 fn pz_refusals() {
     error(

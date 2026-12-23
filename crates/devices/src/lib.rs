@@ -184,6 +184,30 @@ pub mod ac {
         sys.add_group(bi, &[(b, b_), (a, -b_)]);
     }
 
+    /// A current from `from` to `to` that `v(p) - v(q)` controls through the
+    /// admittance `g + jB`.
+    pub fn transadmittance(
+        sys: &mut System,
+        n: usize,
+        (from, to): (Node, Node),
+        (p, q): (Node, Node),
+        g: f64,
+        b: f64,
+    ) {
+        let (pi, qi) = (im(n, p), im(n, q));
+        for (row, sign) in [(from, 1.0), (to, -1.0)] {
+            let (g, b) = (sign * g, sign * b);
+            if g != 0.0 {
+                sys.add_group(row, &[(p, g), (q, -g)]);
+                sys.add_group(im(n, row), &[(pi, g), (qi, -g)]);
+            }
+            if b != 0.0 {
+                sys.add_group(row, &[(pi, -b), (qi, b)]);
+                sys.add_group(im(n, row), &[(p, b), (q, -b)]);
+            }
+        }
+    }
+
     /// The incidence of branch current `k` in both halves (see
     /// [`System::branch`]).
     pub fn branch(sys: &mut System, n: usize, pos: Node, neg: Node, k: usize) {
@@ -197,13 +221,85 @@ pub(crate) mod testing {
     //! A minimal circuit harness for device unit tests: build devices from
     //! netlist text and number their unknowns as the analyses do.
 
-    use crate::{registry, Bind, Build, Device};
+    use crate::{registry, Bind, Build, Device, History, Method, Node, Step, Tran};
+    use spice_mna::System;
     use spice_netlist::{parse, GROUND};
 
     pub struct Bench {
         pub devices: Vec<Box<dyn Device>>,
         /// Total unknowns.
         pub n: usize,
+    }
+
+    /// Check a device's transient charges at solution `x`, over a step from
+    /// a nearby bias: with its static part, what it stamps equals what it
+    /// reports there, and the matrix is the derivative of the reported
+    /// currents. And that from a steady state at `x` the charges carry no
+    /// current.
+    pub fn assert_charges_consistent(d: &dyn Device, x: &[f64]) {
+        let (nl, re) = (d.nonlinear().unwrap(), d.reactive().unwrap());
+        let step = Step {
+            tran: Tran {
+                tstep: 1e-9,
+                tstop: 1e-6,
+            },
+            t: 1e-9,
+            h: 1e-10,
+            method: Method::Trapezoidal,
+        };
+        let n = x.len();
+        let mut hist = vec![History::default(); re.states().len()];
+        let before: Vec<f64> = x.iter().map(|v| 0.97 * v).collect();
+        re.tran_init(&before, &mut hist);
+        let currents = |x: &[f64]| {
+            let mut out = vec![0.0; n];
+            let mut add = |k: Node, i: f64, _: f64| {
+                if let Some(k) = k {
+                    out[k] += i
+                }
+            };
+            nl.currents(x, &mut add);
+            nl.charge_currents(x, &step, &hist, &mut add);
+            out
+        };
+        let mut eval = vec![0.0; nl.eval_points()];
+        nl.eval_from(x, &hist, &mut eval);
+        let mut sys = System::new(n);
+        nl.load(&mut sys, &eval);
+        nl.load_charges(&mut sys, &eval, &step, &hist);
+        let (matrix, exact) = (sys.matrix(), currents(x));
+        let ax = matrix.mul(x);
+        let scale = exact.iter().fold(0.0f64, |m, i| m.max(i.abs()));
+        for i in 0..n {
+            let stamped = ax[i] - sys.rhs()[i];
+            assert!(
+                (stamped - exact[i]).abs() < 1e-10 * scale,
+                "{x:?} row {i}: {stamped:e} vs {:e}",
+                exact[i]
+            );
+        }
+        let largest = (0..n).fold(0.0f64, |m, i| m.max(matrix.get(i, i).abs()));
+        for j in 0..n {
+            let h = 1e-6;
+            let moved = |h: f64| {
+                let mut x = x.to_vec();
+                x[j] += h;
+                currents(&x)
+            };
+            let (up, down) = (moved(h), moved(-h));
+            for i in 0..n {
+                let fd = (up[i] - down[i]) / (2.0 * h);
+                let got = matrix.get(i, j);
+                assert!(
+                    (got - fd).abs() < 1e-5 * largest,
+                    "{x:?} d row {i} / d x{j}: {got:e} vs {fd:e}"
+                );
+            }
+        }
+        re.tran_init(x, &mut hist);
+        nl.charge_currents(x, &step, &hist, &mut |_, i, _| {
+            assert!(i.abs() < 1e-12 * scale, "{x:?}: {i:e}");
+        });
     }
 
     pub fn bench(body: &str) -> Bench {
