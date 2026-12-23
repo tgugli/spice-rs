@@ -573,6 +573,15 @@ pub trait Delayed {
     /// same number of them.
     fn record(&self, x: &[f64], out: &mut Vec<f64>);
 
+    /// What one step may leave out of each recorded quantity's integral over
+    /// time is judged relative to these, given the largest magnitude of each
+    /// so far: how much it takes to move the device's outputs by their full
+    /// scale. `None` for a device that only passes the quantities on, which
+    /// doesn't add up such errors.
+    fn integral_scales(&self, _peak: &[f64]) -> Option<Vec<f64>> {
+        None
+    }
+
     /// The device's linear stamps for `step`, given what it recorded at
     /// every accepted time point.
     fn tran_delayed(&self, step: &Step, past: &Past, out: &mut Vec<Lin>)

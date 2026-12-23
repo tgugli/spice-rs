@@ -143,6 +143,55 @@ fn a_line_starts_from_its_initial_conditions() {
 }
 
 #[test]
+fn a_lossy_line_takes_a_sudden_change() {
+    // The current into a lossy line that is suddenly connected to a source
+    // starts as a spike. A long step from there would put a huge charge into
+    // the line. The far end, open but for 1 Mohm, must rise as the open line's
+    // step response does (see below), and never past the source.
+    let open = |t: f64, rc: f64| {
+        let term = |n: i32| {
+            let k = f64::from(2 * n + 1);
+            f64::powi(-1.0, n) / k * (-k * k * PI * PI * t / (4.0 * rc)).exp()
+        };
+        if t < 5e-3 * rc {
+            0.0
+        } else {
+            1.0 - 4.0 / PI * (0..60).map(term).sum::<f64>()
+        }
+    };
+    let switch = "V1 in 0 1\nVc c 0 PULSE(0 1 0 1u 1u 1 2)\nS1 in a c 0 sw\nR1 a 0 1meg\n\
+                  .model sw SW(VT=0.5 RON=1 ROFF=1g)\n.tran 0.1u 6u\n";
+    for (circuit, model, start, rc) in [
+        (switch, "LTRA(R=1k C=1n LEN=1)", 0.5e-6, 1e-6),
+        // (Inductance matters only to the first few percent of the rise.)
+        (switch, "LTRA(R=1k L=1u C=1n LEN=1)", 0.5e-6, 1e-6),
+        (
+            "V1 in 0 1\nR1 in a 1\n.tran .1u 9u uic\n",
+            "LTRA(R=1k C=50p LEN=1)",
+            0.0,
+            50e-9,
+        ),
+    ] {
+        let w = tran(&format!(
+            "{circuit}O1 a 0 b 0 m\nRL b 0 1meg\n.model m {model}\n"
+        ));
+        // The source resistor and the load are each a thousandth of the line.
+        let e = worst(&w, "b", |t| open(t - start, rc));
+        assert!(e < 5e-3, "{model}: {e:e}");
+    }
+    // A source that jumps back from 1 V to 0 every 3 us.
+    let w = tran(
+        "V1 in 0 PULSE(0 1 0 1u 1u 5u 3u)\nR1 in a 1\nO1 a 0 b 0 m\nRL b 0 1meg\n\
+         .model m LTRA(R=1k C=50p LEN=1)\n.tran .1u 9u",
+    );
+    for v in &w.voltages["b"] {
+        assert!((-1e-6..1.0).contains(v), "{v}");
+    }
+    let end = *w.voltages["b"].last().unwrap();
+    assert!((end - 1.0).abs() < 2e-3, "{end}");
+}
+
+#[test]
 fn an_rc_line_diffuses() {
     // An open RC line driven by a step: v(end) = 1 - 4/pi sum (-1)^n / (2 n
     // + 1) exp(-(2 n + 1)^2 pi^2 t / (4 R C)). The rise time is short enough

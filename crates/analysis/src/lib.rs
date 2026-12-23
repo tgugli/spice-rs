@@ -1425,6 +1425,23 @@ mod tests {
     }
 
     #[test]
+    fn dc_sweep_of_a_resistor_sized_by_its_model() {
+        // Without a value of its own; the swept one replaces it.
+        let n = spice_netlist::parse(
+            "t\nI1 0 a 1m\nR1 a 0 rm l=10u w=1u\n.model rm R(RSH=100)\n.dc R1 100 300 100\n.end\n",
+        )
+        .unwrap();
+        let results = run(&n).unwrap();
+        let [AnalysisResult::Dc(s)] = &results[..] else {
+            panic!("{results:?}")
+        };
+        for (v, want) in s.voltages["a"].iter().zip([0.1, 0.2, 0.3]) {
+            assert!((v - want).abs() < 1e-12, "{v} {want}");
+        }
+        assert_eq!(s.voltages["a"].len(), 3);
+    }
+
+    #[test]
     fn dc_sweep_of_a_resistor() {
         let s = dc(
             "t\nV1 in 0 10\nR1 in mid 1k\nR2 mid 0 1k\n.dc R2 1k 9k 4k\n.end\n",

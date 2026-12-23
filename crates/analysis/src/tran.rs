@@ -455,6 +455,16 @@ pub(crate) fn run(
                 }
             }
         }
+        // The delayed devices' records, once there are three points without
+        // a corner between them.
+        let (delayed_ratio, delayed_first) = if seg_t.len() >= 2 && !event {
+            logs.error(c, t_new, &x_new)
+        } else {
+            (0.0, 0.0)
+        };
+        if first.is_some() && (delayed_first.is_nan() || delayed_first > first_ratio) {
+            first_ratio = delayed_first;
+        }
         if first_ratio.is_nan() || first_ratio > 1.0 {
             // Back to the breakpoint, for a shorter first step.
             let h1 = first.expect("set with first_ratio");
@@ -510,6 +520,14 @@ pub(crate) fn run(
                 ratio.max(interp)
             };
         }
+        if delayed_ratio > 0.0 {
+            factor = factor.min(SAFETY * delayed_ratio.powf(-0.5));
+        }
+        ratio = if delayed_ratio.is_nan() {
+            delayed_ratio
+        } else {
+            ratio.max(delayed_ratio)
+        };
         if ratio.is_nan() || ratio > 1.0 {
             h = step * factor.clamp(MAX_SHRINK, 1.0);
             if h.is_nan() {

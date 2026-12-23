@@ -7,9 +7,21 @@ use spice_devices::{DeviceError, History, Lin, Past, Step};
 
 /// A corner in a signal comes back out of a delay as a breakpoint if it
 /// moves the signal by more than this in one full step, relative to the
-/// signal's largest magnitude so far. (The interpolation check deals with
-/// smaller ones, which a step can pass over.)
-const ECHO_RELTOL: f64 = 1e-4;
+/// signal's largest magnitude so far. (A step can pass over smaller ones:
+/// the straight line across such a corner is off by a quarter of this at
+/// most, which is what the interpolation check allows.)
+const ECHO_RELTOL: f64 = 4e-4;
+
+/// How far a recorded quantity may be from the straight line between two
+/// points, relative to its largest magnitude so far, in a device that gives
+/// it back later. (The same as the reported signals' allowance.)
+const CHORD_RELTOL: f64 = 1e-4;
+/// The allowed error of a recorded quantity's integral over one step,
+/// relative to the device's scale for it.
+const INTEGRAL_RELTOL: f64 = 1e-5;
+/// The least magnitude a recorded quantity is judged relative to, V or A:
+/// below it there may be only rounding errors.
+const MIN_PEAK: f64 = 1e-8;
 
 /// What one delayed device recorded.
 struct Log {
@@ -113,6 +125,70 @@ impl Logs {
     /// The times when corners come back out of a device, each once.
     pub fn take_echoes(&mut self) -> Vec<f64> {
         std::mem::take(&mut self.echoes)
+    }
+
+    /// The error of taking every recorded quantity as straight over a step to
+    /// `t` and solution `x`, as a multiple of what is allowed: for that step,
+    /// and for the one before it. Both are normalised so that a step
+    /// `ratio^(-1/2)` times as long would be just right.
+    ///
+    /// The curvature comes from the last two time points and the new one,
+    /// which no corner may separate.
+    pub fn error(&self, c: &Circuit, t: f64, x: &[f64]) -> (f64, f64) {
+        let n = self.times.len();
+        let mut worst = (0.0_f64, 0.0_f64);
+        if self.logs.is_empty() || n < 2 {
+            return worst;
+        }
+        let (t0, t1) = (self.times[n - 2], self.times[n - 1]);
+        let (h, first) = (t - t1, t1 - t0);
+        let mut new = Vec::new();
+        for log in &self.logs {
+            let d = c.devices[log.device].delayed().expect("it has a log");
+            new.clear();
+            d.record(x, &mut new);
+            let peak: Vec<f64> = new
+                .iter()
+                .zip(&log.peak)
+                .map(|(v, p)| v.abs().max(*p).max(MIN_PEAK))
+                .collect();
+            let scales = d.integral_scales(&peak);
+            let old = &log.values[(n - 2) * log.width..];
+            for (j, y) in new.iter().enumerate() {
+                let (y0, y1) = (old[j], old[j + log.width]);
+                let dd = (((y - y1) / h - (y1 - y0) / first) / (t - t0)).abs();
+                let ratio = |h: f64| {
+                    // y'' = 2 dd: the chord is off by up to h² y'' / 8, and
+                    // its integral by h³ y'' / 12.
+                    let chord = if log.delay > 0.0 {
+                        h * h / 4.0 * dd / (CHORD_RELTOL * peak[j])
+                    } else {
+                        0.0
+                    };
+                    let integral = scales.as_ref().map_or(0.0, |s| {
+                        (h * h * h / 6.0 * dd / (INTEGRAL_RELTOL * s[j])).powf(2.0 / 3.0)
+                    });
+                    // 0 / 0 is no error; other NaNs must not pass.
+                    if dd == 0.0 {
+                        0.0
+                    } else {
+                        chord + integral
+                    }
+                };
+                let (step, before) = (ratio(h), ratio(first));
+                worst.0 = if step.is_nan() {
+                    step
+                } else {
+                    worst.0.max(step)
+                };
+                worst.1 = if before.is_nan() {
+                    before
+                } else {
+                    worst.1.max(before)
+                };
+            }
+        }
+        worst
     }
 
     /// How many time points there are, to go back to with [`Logs::truncate`].

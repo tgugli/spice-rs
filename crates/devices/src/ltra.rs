@@ -364,6 +364,15 @@ impl Delayed for Ltra {
         self.ports.record(x, out);
     }
 
+    /// A charge that charges the whole line, and a voltage for the time
+    /// that takes.
+    fn integral_scales(&self, peak: &[f64]) -> Option<Vec<f64>> {
+        let Line { r, l, c, .. } = self.line;
+        let volts = peak[0].max(peak[2]);
+        let (flux, charge) = (volts * (r * c + (l * c).sqrt()), volts * c);
+        (r > 0.0 && c > 0.0).then(|| vec![flux, charge, flux, charge])
+    }
+
     fn tran_delayed(
         &self,
         step: &Step,
