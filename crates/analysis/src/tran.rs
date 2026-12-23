@@ -83,9 +83,9 @@
 //!   segment starts after it.
 //! - A branch current that changes by as much over a step as over one several
 //!   times longer around it jumps there, and no step length can interpolate
-//!   it. Once
-//!   such a step is down to `JUMP_RES` of the gap between two breakpoints (or
-//!   of `tmax`), it is accepted, and a new segment starts after it.
+//!   it. Once such a step is down to `JUMP_RES` of the gap between two
+//!   breakpoints (or of `tmax`), it is accepted, and a new segment starts
+//!   after it.
 //! - Steps never exceed `tmax` (default `min(tstep, (tstop - tstart) / 50)`,
 //!   as ngspice).
 //! - A device with a delay ([`spice_devices::Delayed`], a transmission line)
@@ -150,7 +150,9 @@ const MAX_SHRINK: f64 = 0.25;
 const JUMP_RES: f64 = 1e-4;
 /// A branch current jumps if its change over a step is still more than
 /// `JUMP_KEPT` of what it was over one around it `JUMP_CUT` times as long.
-/// What curves changes about in proportion to the step.
+/// What curves changes about in proportion to the step. (Where the jump is
+/// close to the end of the step, little of it shows. So a smaller change
+/// proves nothing before the step is `JUMP_CUT`² times as short.)
 const JUMP_KEPT: f64 = 0.5;
 const JUMP_CUT: f64 = 4.0;
 /// The length of the step that ends a ringing, relative to the last one.
@@ -803,6 +805,7 @@ pub(crate) fn run(
                 Some((.., before)) if change > JUMP_KEPT * before => {
                     jumps = step <= resolution;
                 }
+                Some((_, longer, ..)) if longer < JUMP_CUT * JUMP_CUT * step => {}
                 _ => rejected = Some((k, step, t_new, change)),
             }
         }
