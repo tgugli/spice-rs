@@ -80,6 +80,16 @@ fn expressions_give_ngspices_values() {
         let got = expression(e).unwrap();
         assert!((got - want).abs() <= 1e-15 * want.abs(), "{e}: {got}");
     }
+    // All comparisons bind equally, unlike in a behavioral source.
+    for (e, want) in [
+        ("0.5 != 0 > 5", 0.0),
+        ("2 == 1 < 2", 1.0),
+        ("3 > 2 == 2 > 1", 0.0),
+    ] {
+        assert_eq!(expression(e).unwrap(), want, "{e}");
+    }
+    let c = ".func c(x) {2 == x < 2}\nR1 a 0 {c(1)}";
+    assert_eq!(get(c, "r1"), 1.0);
     // Only the chosen side of ?: has to have a value.
     assert_eq!(expression("0 > 1 ? 1/0 : 5").unwrap(), 5.0);
 }
@@ -475,13 +485,16 @@ fn behavioral_sources_follow_their_own_rules() {
         ("e", std::f64::consts::E),
         ("{pi}", std::f64::consts::PI),
         ("f(3)", -18.0),
+        ("0.5 != 0 > 5", 1.0),
+        ("{2 == 1 < 2}", 0.0),
+        ("c(1)", 0.0),
         ("g(1)", std::f64::consts::E),
         // An argument still hides them.
         ("h(7)", 7.0),
     ] {
         let n = read(&format!(
             ".param m=-2 e=5 pi=7\n.func f(x) {{2*-x^2}}\n.func g(x) {{x*e}}\n\
-             .func h(e) {{e}}\nB1 a 0 V = {e}"
+             .func h(e) {{e}}\n.func c(x) {{2 == x < 2}}\nB1 a 0 V = {e}"
         ));
         let n = n.unwrap_or_else(|m| panic!("{e}: {m}"));
         let b = n.element("b1").unwrap().card.behavior.clone().unwrap();
