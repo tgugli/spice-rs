@@ -721,6 +721,15 @@ fn cards_reach_into_instances() {
     };
     assert_eq!(points[..], [(0.0, 0.0), (2e-3, 2.0)]);
 
+    // The small-signal analyses likewise.
+    let sub = sub.replace("R2 mid", "V2 mid 0 1\nR2 mid");
+    let n = read(&format!(
+        "{sub}.tf v(x1.mid) v.x1.v2\n.sens i(v.x1.v2)\n.noise v(x1.mid) v.x1.v2 dec {{v}} 1 {{v}}"
+    ));
+    assert_eq!(n.unwrap().analyses.len(), 3);
+    refused(&format!("{sub}.tf v(mid) v1"), 10, "no node named mid");
+    refused(&format!("{sub}.tf v(a) v2"), 10, "no element named v2");
+    let sub = sub.replace("V2 mid 0 1\n", "");
     refused(&format!("{sub}.ic v(mid)=1"), 9, "no node named mid");
     refused(&format!("{sub}.dc r1 1 2 1"), 9, "no element named r1");
 }
