@@ -41,10 +41,11 @@ pub(crate) struct Param {
 #[derive(Debug)]
 struct Function {
     args: Vec<String>,
+    /// The body as a behavioral source reads it.
     body: Expr,
-    /// Why the body can't be used in a parameter expression, if it can't:
-    /// see [`Expr::parse_parameter`].
-    ambiguity: Option<String>,
+    /// The body as a parameter expression reads it, or why it can't be used
+    /// in one: see [`Expr::parse_parameter`].
+    parameter_body: Result<Expr, String>,
 }
 
 /// A tokenized statement.
@@ -369,12 +370,11 @@ fn function(text: &str) -> Result<(String, Function), String> {
         }
     }
     let body = body.trim();
-    let (body, ambiguity) = Expr::parse_noting_ambiguity(body.strip_prefix('=').unwrap_or(body))
-        .map_err(|m| format!("{name}: {m}"))?;
+    let body = body.strip_prefix('=').unwrap_or(body);
     let f = Function {
         args,
-        body,
-        ambiguity,
+        body: Expr::parse(body).map_err(|m| format!("{name}: {m}"))?,
+        parameter_body: Expr::parse_parameter(body),
     };
     Ok((name, f))
 }
@@ -890,16 +890,18 @@ fn reduce_parts(e: &Expr, view: &View, kind: &Kind) -> Result<Expr, String> {
                         args.len()
                     ));
                 }
-                if let (Kind::Parameter(_), Some(m)) = (kind, &f.ambiguity) {
-                    return Err(format!("{name}(): {m}"));
-                }
+                let body = match (kind, &f.parameter_body) {
+                    (Kind::Source, _) => &f.body,
+                    (Kind::Parameter(_), Ok(body)) => body,
+                    (Kind::Parameter(_), Err(m)) => return Err(format!("{name}(): {m}")),
+                };
                 let call = View::Call {
                     function: name,
                     args: f.args.iter().map(String::as_str).zip(args).collect(),
                     scope,
                     site: view,
                 };
-                return reduce(&f.body, &call, kind);
+                return reduce(body, &call, kind);
             }
             let known = args.iter().all(constant);
             if let (Kind::Parameter(_), "pwr", [Expr::Num(x), _]) = (kind, name.as_str(), &args[..])

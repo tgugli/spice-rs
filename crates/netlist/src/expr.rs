@@ -10,8 +10,10 @@
 //! # Syntax
 //!
 //! From the loosest binding to the tightest: `c ? a : b`; `||`; `&&`;
-//! `== != < <= > >=`; `+ -`; `* /`; unary `- + !`; `^` (or `**`). Parentheses, braces and
-//! a pair of single quotes all group. Operands are numbers with SPICE
+//! `== !=` (or `<>`); `< <= > >=`; `+ -`; `* /`; unary `- + !`; `^` (or `**`).
+//! In a parameter expression ([`Expr::parse_parameter`]) all the comparisons
+//! bind equally, as in ngspice. Parentheses, braces and a pair of single
+//! quotes all group. Operands are numbers with SPICE
 //! suffixes ([`crate::parse_value`]: `4.7k`, `1meg`), names, function calls
 //! ([`FUNCTIONS`]), `v(node)`, `v(node, node)` and `i(element)`. Everything
 //! is case-insensitive.
@@ -92,6 +94,8 @@ const OPS: &[&str] = &[
 
 struct Parser<'a> {
     src: &'a str,
+    /// Whether this is a parameter expression: see [`Expr::parse_parameter`].
+    parameter: bool,
     /// Where `tok` starts, and where the text after it does.
     start: usize,
     pos: usize,
@@ -114,9 +118,10 @@ fn is_name_char(c: char) -> bool {
 
 impl<'a> Parser<'a> {
     /// A parser at the first token of `src`.
-    fn new(src: &'a str) -> Result<Parser<'a>, String> {
+    fn new(src: &'a str, parameter: bool) -> Result<Parser<'a>, String> {
         let mut p = Parser {
             src,
+            parameter,
             start: 0,
             pos: 0,
             tok: None,
@@ -238,22 +243,33 @@ impl<'a> Parser<'a> {
 
     /// Left-associative binary operators, from precedence `level` up.
     fn binary(&mut self, level: usize) -> Result<Expr, String> {
-        const LEVELS: &[&[(&str, BinOp)]] = &[
-            &[("||", BinOp::Or)],
-            &[("&&", BinOp::And)],
-            &[
-                ("==", BinOp::Eq),
-                ("!=", BinOp::Ne),
-                ("<>", BinOp::Ne),
-                ("<=", BinOp::Le),
-                (">=", BinOp::Ge),
-                ("<", BinOp::Lt),
-                (">", BinOp::Gt),
-            ],
-            &[("+", BinOp::Add), ("-", BinOp::Sub)],
-            &[("*", BinOp::Mul), ("/", BinOp::Div)],
+        type Level = &'static [(&'static str, BinOp)];
+        const OR: Level = &[("||", BinOp::Or)];
+        const AND: Level = &[("&&", BinOp::And)];
+        const EQUALITY: Level = &[("==", BinOp::Eq), ("!=", BinOp::Ne), ("<>", BinOp::Ne)];
+        const ORDER: Level = &[
+            ("<=", BinOp::Le),
+            (">=", BinOp::Ge),
+            ("<", BinOp::Lt),
+            (">", BinOp::Gt),
         ];
-        let Some(ops) = LEVELS.get(level) else {
+        const COMPARISON: Level = &[
+            ("==", BinOp::Eq),
+            ("!=", BinOp::Ne),
+            ("<>", BinOp::Ne),
+            ("<=", BinOp::Le),
+            (">=", BinOp::Ge),
+            ("<", BinOp::Lt),
+            (">", BinOp::Gt),
+        ];
+        const SUM: Level = &[("+", BinOp::Add), ("-", BinOp::Sub)];
+        const PRODUCT: Level = &[("*", BinOp::Mul), ("/", BinOp::Div)];
+        let levels: &[Level] = if self.parameter {
+            &[OR, AND, COMPARISON, SUM, PRODUCT]
+        } else {
+            &[OR, AND, EQUALITY, ORDER, SUM, PRODUCT]
+        };
+        let Some(ops) = levels.get(level) else {
             return self.unary();
         };
         let mut a = self.binary(level + 1)?;
@@ -420,25 +436,27 @@ impl<'a> Parser<'a> {
 pub type Names<'a, T> = &'a dyn Fn(&str) -> Option<T>;
 
 impl Expr {
-    /// Read an expression, all of `src`.
+    /// Read a behavioral source's expression, all of `src`.
     pub fn parse(src: &str) -> Result<Expr, String> {
-        Expr::parse_noting_ambiguity(src).map(|(e, _)| e)
+        Expr::parse_all(src, false).map(|(e, _)| e)
     }
 
     /// [`Expr::parse`] for a parameter expression: one that ngspice works
     /// out itself (`.param`, or `{}` on an ordinary element), not one that
-    /// is a behavioral source's. ngspice reads the two by different rules,
-    /// and what has another value by the first is refused.
+    /// is a behavioral source's. ngspice reads the two by different rules.
+    /// Comparisons are read by the first here: `2 == 1 < 2` is
+    /// `(2 == 1) < 2`, and `2 == (1 < 2)` in a source. Anything else that
+    /// has another value by the first is refused.
     pub fn parse_parameter(src: &str) -> Result<Expr, String> {
-        match Expr::parse_noting_ambiguity(src)? {
+        match Expr::parse_all(src, true)? {
             (_, Some(ambiguity)) => Err(ambiguity),
             (e, None) => Ok(e),
         }
     }
 
-    /// [`Expr::parse`], and why [`Expr::parse_parameter`] would refuse it.
-    pub(crate) fn parse_noting_ambiguity(src: &str) -> Result<(Expr, Option<String>), String> {
-        let mut p = Parser::new(src)?;
+    /// All of `src`, and why it is refused if it is a parameter expression.
+    fn parse_all(src: &str, parameter: bool) -> Result<(Expr, Option<String>), String> {
+        let mut p = Parser::new(src, parameter)?;
         let e = p.ternary()?;
         match src[p.start..].trim() {
             "" => Ok((e, p.ambiguity)),
@@ -446,9 +464,9 @@ impl Expr {
         }
     }
 
-    /// Read the expression `src` starts with, and return the text after it.
+    /// Read the source's expression `src` starts with, and return the text after it.
     pub fn parse_prefix(src: &str) -> Result<(Expr, &str), String> {
-        let mut p = Parser::new(src)?;
+        let mut p = Parser::new(src, false)?;
         let e = p.ternary()?;
         Ok((e, src[p.start..].trim()))
     }
@@ -1048,6 +1066,14 @@ mod tests {
             ("sgn(-3) + u(2) + u(-2) + int(-1.5)", -1.0),
             ("a < 0 ? ln(-a) : 5", 5.0),
             ("sin(pi/2)", 1.0),
+            // As ngspice-47: == and != bind looser than the other comparisons.
+            ("0.5 != 0 > 5", 1.0),
+            ("5 <> 0 > 1", 1.0),
+            ("2 == 1 < 2", 0.0),
+            ("3 > 2 == 2 > 1", 1.0),
+            ("2 == 1 < 2 == 0", 1.0),
+            ("3 > 2 > 1", 0.0),
+            ("0 && 1 == 0", 0.0),
             // As ngspice-47: a signed exponent takes in the powers after it.
             ("2^3^2", 64.0),
             ("2^-1^2", 0.5),
