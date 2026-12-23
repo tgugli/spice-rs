@@ -932,9 +932,14 @@ impl Depletion {
             return (0.0, 0.0);
         }
         let below = |v: f64| {
-            let arg = 1.0 - v / vj;
-            let s = arg.powf(-m);
-            (vj * cj * (1.0 - arg * s) / (1.0 - m), cj * s)
+            // `1 - (1 - v / vj)^(1 - m)` without its cancellation near zero:
+            // divided by a short time step, that rounding would be a current
+            // no Newton iteration can balance.
+            let ln = (-v / vj).ln_1p();
+            (
+                -vj * cj * ((1.0 - m) * ln).exp_m1() / (1.0 - m),
+                cj * (-m * ln).exp(),
+            )
         };
         let vf = fc * vj;
         if v < vf {
@@ -1034,6 +1039,10 @@ mod tests {
                 let c = d.eval(v).1;
                 assert!((c - fd).abs() < 1e-6 * c, "m={m} fc={fc} v={v}: {c} {fd}");
             }
+            // Exact in relative terms near zero: `CJ v (1 + M v / (2 VJ))`.
+            let tiny = 1e-13;
+            let q = d.eval(-tiny).0;
+            assert!((q / (-2e-12 * tiny) - 1.0).abs() < 1e-12, "{q:e}");
             let vf = fc * 0.7;
             let (a, b) = (d.eval(vf - 1e-12), d.eval(vf + 1e-12));
             assert!((a.0 - b.0).abs() < 1e-22 && (a.1 - b.1).abs() < 1e-21);

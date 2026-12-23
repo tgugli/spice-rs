@@ -21,7 +21,13 @@
 //!   from ringing on the corner; every other step is trapezoidal, or
 //!   second-order Gear with `.options method=gear`. With `maxord=1` every
 //!   step is backward Euler. A `maxord` above 2 is met by order 2: it is a
-//!   bound, and the error control, not the order, sets the accuracy.
+//!   bound, and the error control, not the order, sets the accuracy. The
+//!   trapezoidal rule carries each state's derivative from step to step, and
+//!   flips the sign of an error in it every time without damping it: where
+//!   nothing else pins the derivative (a loop of capacitances through
+//!   sources) the currents ring by as much as the first derivative is off.
+//!   Backward Euler's is only first-order accurate, so the second step's
+//!   is corrected to second order before the trapezoidal rule takes over.
 //! - Where a source jumps ([`spice_devices::Corner::jump`]), the run lands
 //!   on the breakpoint with the value from before the jump, then crosses it
 //!   in a step too short to see (`initial::settle`) and starts the next
@@ -300,6 +306,34 @@ pub(crate) fn largest_step(c: &Circuit, tran: &Tran, tstart: f64, tmax: Option<f
     )
 }
 
+/// Correct each state's derivative in `hist`, which a backward Euler step to
+/// `t` left as the slope of that step, to the derivative at `t` of the
+/// parabola through it and the segment's two points `seg_t`, `seg_y` before
+/// it. A state's `dy` may be its derivative times a constant (a capacitance),
+/// so this scales it. That isn't so for an inductor's current, whose `dy` is
+/// the voltage across it: a coupling adds a part that follows another
+/// inductor's current. Those are left alone.
+fn sharpen_derivatives(
+    quantities: &[Quantity],
+    t: f64,
+    seg_t: &[f64],
+    seg_y: &[Vec<f64>],
+    hist: &mut [History],
+) {
+    let (t0, t1) = (seg_t[0], seg_t[1]);
+    for (j, h) in hist.iter_mut().enumerate() {
+        let (y0, y1) = (seg_y[0][j], seg_y[1][j]);
+        if quantities[j] == Quantity::Current {
+            continue;
+        }
+        let slope = (h.y - y1) / (t - t1);
+        if slope != 0.0 {
+            let bend = divided_difference(&[t, t1, t0], &[h.y, y1, y0]);
+            h.dy *= 1.0 + (t - t1) * bend / slope;
+        }
+    }
+}
+
 /// The transient run of `c` from `start`, with steps of at most `h_max`,
 /// reported from `tstart` on.
 pub(crate) fn run(
@@ -462,7 +496,16 @@ pub(crate) fn run(
         };
         match newton::solve(c, &lin, &mut x_new, &mut eval, &params) {
             Ok(_) => {}
-            Err(NewtonError::Solve(e)) => return Err(e),
+            // An iterate far from the solution can make the matrix singular
+            // to working precision (a junction guessed a volt into breakdown
+            // conducts 1e14 S), so a shorter step may succeed here too.
+            Err(NewtonError::Solve(e)) => {
+                h = step / NEWTON_CUT;
+                if h < h_min {
+                    return Err(e);
+                }
+                continue;
+            }
             Err(NewtonError::NoConvergence { iterations, detail }) => {
                 h = step / NEWTON_CUT;
                 if h < h_min {
@@ -633,6 +676,9 @@ pub(crate) fn run(
 
         // Accept.
         initial::accept(c, &step_info, &x_new, &eval, &mut hist);
+        if method == Method::BackwardEuler && seg_t.len() == 2 {
+            sharpen_derivatives(&c.states, t_new, &seg_t, &seg_y, &mut hist);
+        }
         for (p, h) in state_peak.iter_mut().zip(&hist) {
             *p = p.max(h.y.abs());
         }
@@ -753,7 +799,7 @@ pub(crate) fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::VoltageBins;
+    use super::*;
 
     fn bins(vrefmin: f64, peaks: &[f64]) -> VoltageBins {
         let mut b = VoltageBins::new(vrefmin);
@@ -811,5 +857,27 @@ mod tests {
         // 0 turns binning off.
         let b = bins(0.0, &[1e-3, 0.4]);
         assert_eq!((b.reference(1e-3), b.reference(0.0)), (1e-3, 0.0));
+    }
+
+    #[test]
+    fn sharpened_derivatives_are_exact_for_a_parabola() {
+        // y = 3 - 2 t + 5 t^2, as the voltage of a 2 F capacitor: at t = 0.3
+        // its derivative is 1, and the last step's slope was 0.5.
+        let y = |t: f64| 3.0 - 2.0 * t + 5.0 * t * t;
+        let (t0, t1, t) = (0.0, 0.2, 0.3);
+        let mut hist = [History {
+            y: y(t),
+            dy: 2.0 * (y(t) - y(t1)) / (t - t1),
+            ..History::default()
+        }];
+        assert!((hist[0].dy - 1.0).abs() < 1e-12);
+        sharpen_derivatives(
+            &[Quantity::Charge],
+            t,
+            &[t0, t1],
+            &[vec![y(t0)], vec![y(t1)]],
+            &mut hist,
+        );
+        assert!((hist[0].dy - 2.0).abs() < 1e-12, "{}", hist[0].dy);
     }
 }

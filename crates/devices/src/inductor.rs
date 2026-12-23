@@ -1,11 +1,11 @@
 //! `Lxxx n1 n2 value [ic=amps] [m=..]`: a linear inductor.
 //!
-//! Supported input: two nodes, an inductance, an initial current (of all the
-//! copies together), and `m=`, the number of copies in parallel (1 by
-//! default), which divides the inductance. No model, other parameters or
-//! flags. As in SPICE, `ic=` is used only by a transient run with `uic`;
-//! without it the run starts from the operating point. Its current is a
-//! branch unknown, reported as `i(lxxx)`.
+//! Supported input: two nodes, an inductance, an initial current, and `m=`,
+//! the number of copies in parallel (1 by default), which divides the
+//! inductance. No model, other parameters or flags. As in SPICE, `ic=` is
+//! used only by a transient run with `uic`; without it the run starts from
+//! the operating point. Its current is a branch unknown, reported as
+//! `i(lxxx)`: the current of all the copies together, as is `ic=`.
 //!
 //! - DC: a short circuit (a 0 V source).
 //! - AC: `v(a) - v(b) - jωL i = 0` in its branch.

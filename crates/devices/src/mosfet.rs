@@ -3,11 +3,13 @@
 //!
 //! Supported input: four nodes (drain, gate, source, bulk), a model name,
 //! the instance parameters `L` and `W` (channel length and width, m,
-//! positive, each 100 µm by default as in ngspice), `ic=`, the voltages a
-//! transient run with `uic` starts from (unused otherwise, as in SPICE), and
-//! `temp` or `dtemp` (the transistor's temperature, °C, or its difference
-//! from the circuit's). Any other instance
-//! parameter, value or flag is refused.
+//! positive, each 100 µm by default as in ngspice), `AD`, `AS`, `PD` and `PS`
+//! (drain and source junction areas, m², and perimeters, m, not negative,
+//! default 0), `m=` (the number of copies in parallel), `off` (see DC),
+//! `ic=`, the voltages a transient run with `uic` starts from (unused
+//! otherwise, as in SPICE), and `temp` or `dtemp` (the transistor's
+//! temperature, °C, or its difference from the circuit's). Any other instance parameter, value or flag is
+//! refused.
 //!
 //! The model takes `LEVEL` (only 1), `VTO` (zero-bias threshold voltage, V,
 //! default 0; negative for an enhancement PMOS), `KP` (transconductance,
@@ -15,10 +17,25 @@
 //! negative), `PHI` (surface potential, V, default 0.6, positive), `LAMBDA`
 //! (channel-length modulation, 1/V, default 0, not negative), `RD` and `RS`
 //! (drain and source resistance, ohms, default 0, not negative), `IS`
-//! (bulk junction saturation current, A, default 1e-14, positive) and `TNOM`
-//! (the parameters' temperature, °C, default `.options tnom`). Any other
-//! model parameter is refused, so the model has no capacitance at all (as
-//! ngspice's level 1 has none by default).
+//! (bulk junction saturation current, A, default 1e-14, positive), `TNOM` (the
+//! parameters' temperature, °C, default `.options tnom`), and for
+//! the capacitances, none of them negative:
+//!
+//! | parameter | meaning | default |
+//! |---|---|---|
+//! | `TOX` | gate oxide thickness, m; 0 for no gate oxide capacitance | 0 |
+//! | `UO` (`U0`) | surface mobility, cm²/(V s) | 600 |
+//! | `CGSO`, `CGDO` | gate-source and gate-drain overlap capacitance, F per m of width | 0 |
+//! | `CGBO` | gate-bulk overlap capacitance, F per m of length | 0 |
+//! | `CBD`, `CBS` | zero-bias bulk junction capacitances, F | from `CJ` |
+//! | `CJ` | the same, F/m² of junction area | 0 |
+//! | `CJSW` | zero-bias junction sidewall capacitance, F per m of perimeter | 0 |
+//! | `MJ`, `MJSW` | their grading coefficients, below 1 | 0.5 |
+//! | `PB` | bulk junction potential, V, positive | 0.8 |
+//! | `FC` | where the junction capacitances turn linear, relative to `PB`, below 1 | 0.5 |
+//!
+//! With `TOX` but no `KP`, `KP` is `UO` times the oxide capacitance, as in
+//! ngspice. Any other model parameter is refused.
 //!
 //! At temperature `T`, as ngspice's `mos1temp.c` has it: `KP` is divided by
 //! `(T / TNOM)^1.5`, `PHI` falls as the intrinsic carrier density rises
@@ -27,7 +44,8 @@
 //! gap `Eg`: with `s` 1 for an NMOS and -1 for a PMOS, `VTO(T) = VTO + s
 //! GAMMA (sqrt(PHI(T)) - sqrt(PHI)) + s (PHI(T) - PHI) / 2 + (Eg(TNOM) -
 //! Eg(T)) / 2`. (ngspice doesn't give the last term the sign `s`; this
-//! follows it.) `RD` and `RS` don't change.
+//! follows it.) `PB` follows the same law as `PHI`, and the
+//! junction capacitances [`Temps::depletion`]. `RD` and `RS` don't change.
 //!
 //! The equations are ngspice-42's `mos1load.c`, in a frame where a PMOS's
 //! voltages and currents are negated so that it behaves as an NMOS:
@@ -45,27 +63,37 @@
 //!   current into the reported terminal currents, as in ngspice.
 //! - `RD` and `RS` each add an internal node, not reported, between the
 //!   terminal and the channel.
+//! - Bulk junction charges: the depletion charge
+//!   ([`Depletion`]) of the bottom (`CBD`, or `CJ AD`) and of the
+//!   sidewall (`CJSW PD`), and the same at the source.
+//! - Gate capacitances: Meyer's, which split the oxide capacitance `COX W L`
+//!   between source, drain and bulk by the bias ([`Mos1::meyer`]), plus the
+//!   overlaps. They don't derive from a charge: each one's charge moves over
+//!   a time step by the voltage's change times the average of the
+//!   capacitance at the step's two ends, as in ngspice.
 //!
 //! Small-signal parameters are ngspice's, including its approximation for
 //! the body transconductance under forward body bias (`GAMMA / (2 sarg)`
 //! times `gm`, which is not the derivative of the tangent `sarg`).
 //!
 //! - DC: Newton-Raphson on `vgs`, `vds` and `vbs`, starting where ngspice
-//!   does (`vgs = VTO`, `vds = 0`, `vbs = -1`) and limited as ngspice does:
+//!   does (`vgs = VTO`, `vds = 0`, `vbs = -1`; all 0 with `off`, which only
+//!   chooses where the iteration starts) and limited as ngspice does:
 //!   `fetlim` on `vgs` (or `vgd` in inverse mode), `limvds` on `vds`, and
 //!   and the crate's shared `pnjlim` (see [`crate::device::pnjlim`]) on
 //!   the forward bulk junction.
-//! - AC: the conductances and transconductances at the operating point,
-//!   and `RD`, `RS`. No capacitances.
+//! - AC: the conductances, transconductances and capacitances at the
+//!   operating point, and `RD`, `RS`.
 //! - Noise: channel thermal noise, `4 k T (2/3) |gm|`, and thermal noise
 //!   of `RD` and `RS`. No flicker noise (`KF`, `AF`).
-//! - Transient: as at DC, at each time point. No charge storage.
+//! - Transient: as at DC, at each time point. The bulk junction charges and
+//!   the gate's three voltages are state variables.
 
-use crate::device::{at_terminal, pnjlim, voltage, Extras};
+use crate::device::{at_terminal, pnjlim, voltage, Branch, Depletion, Extras};
 use crate::temperature::{kelvin, Temps};
 use crate::{
     ac, noise, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource,
-    Nonlinear, Reactive, Step, Tran, Unknowns, GMIN,
+    Nonlinear, Quantity, Reactive, Step, Tran, Unknowns, GMIN,
 };
 use spice_mna::System;
 use spice_netlist::{Element, Model};
@@ -76,6 +104,11 @@ pub const DEFAULT_L: f64 = 100e-6;
 pub const DEFAULT_W: f64 = 100e-6;
 /// ngspice's cap on the argument of the junctions' `exp` (`MAX_EXP_ARG`).
 const MAX_EXP_ARG: f64 = 709.0;
+/// The permittivity of silicon dioxide, F/m, with ngspice's constants.
+const EPS_OX: f64 = 3.9 * 8.854214871e-12;
+/// The smallest saturation voltage Meyer's capacitances are split with, V
+/// (ngspice's `MAGIC_VDS`).
+const MEYER_VDSAT_MIN: f64 = 0.025;
 
 /// Channel type: an NMOS, or a PMOS (whose voltages and currents are
 /// negated to evaluate it as an NMOS).
@@ -116,6 +149,27 @@ pub struct MosModel {
     pub rs: f64,
     /// Bulk junction saturation current, A. Default 1e-14. Positive.
     pub is: f64,
+    /// Gate oxide capacitance, F/m²: 0 without `TOX`.
+    pub cox: f64,
+    /// Gate-source and gate-drain overlap capacitances, F/m of width, and
+    /// gate-bulk, F/m of length.
+    pub cgso: f64,
+    pub cgdo: f64,
+    pub cgbo: f64,
+    /// Zero-bias bulk junction capacitances, F, if given for the whole
+    /// junction.
+    pub cbd: Option<f64>,
+    pub cbs: Option<f64>,
+    /// Zero-bias bulk junction capacitance, F/m², and its sidewall's, F/m.
+    pub cj: f64,
+    pub cjsw: f64,
+    /// Their grading coefficients.
+    pub mj: f64,
+    pub mjsw: f64,
+    /// Bulk junction potential, V.
+    pub pb: f64,
+    /// Forward-bias depletion capacitance coefficient.
+    pub fc: f64,
     /// The temperature the parameters were given at, K; `None` for
     /// `.options tnom`.
     pub tnom: Option<f64>,
@@ -149,9 +203,22 @@ impl MosModel {
             rd: 0.0,
             rs: 0.0,
             is: 1e-14,
+            cox: 0.0,
+            cgso: 0.0,
+            cgdo: 0.0,
+            cgbo: 0.0,
+            cbd: None,
+            cbs: None,
+            cj: 0.0,
+            cjsw: 0.0,
+            mj: 0.5,
+            mjsw: 0.5,
+            pb: 0.8,
+            fc: 0.5,
             tnom: None,
             vt: crate::thermal_voltage(),
         };
+        let (mut kp, mut uo) = (None, 600.0);
         let bad = |msg: String| Err(DeviceError::at(m.line, msg));
         for (k, v) in &m.params {
             let v = *v;
@@ -159,7 +226,7 @@ impl MosModel {
                 "level" if v == 1.0 => {}
                 "level" => return bad(format!("MOSFET level {v} is not supported (only level 1)")),
                 "vto" if v.is_finite() => p.vto = v,
-                "kp" if v > 0.0 => p.kp = v,
+                "kp" if v > 0.0 => kp = Some(v),
                 "gamma" if v >= 0.0 => p.gamma = v,
                 "phi" if v > 0.0 => p.phi = v,
                 "lambda" if v >= 0.0 => p.lambda = v,
@@ -168,18 +235,41 @@ impl MosModel {
                 "is" if v > 0.0 => p.is = v,
                 "tnom" if kelvin(v).is_some() => p.tnom = kelvin(v),
                 "tnom" => return bad("tnom must be above absolute zero".into()),
+                "pb" if v > 0.0 => p.pb = v,
+                "uo" | "u0" if v > 0.0 => uo = v,
+                "tox" if v > 0.0 => p.cox = EPS_OX / v,
+                "tox" if v == 0.0 => p.cox = 0.0,
+                "cgso" if v >= 0.0 => p.cgso = v,
+                "cgdo" if v >= 0.0 => p.cgdo = v,
+                "cgbo" if v >= 0.0 => p.cgbo = v,
+                "cbd" if v >= 0.0 => p.cbd = Some(v),
+                "cbs" if v >= 0.0 => p.cbs = Some(v),
+                "cj" if v >= 0.0 => p.cj = v,
+                "cjsw" if v >= 0.0 => p.cjsw = v,
+                "mj" if (0.0..1.0).contains(&v) => p.mj = v,
+                "mjsw" if (0.0..1.0).contains(&v) => p.mjsw = v,
+                "fc" if (0.0..1.0).contains(&v) => p.fc = v,
                 "vto" => return bad("vto must be finite".into()),
-                "kp" | "phi" | "is" => return bad(format!("{k} must be positive")),
-                "gamma" | "lambda" | "rd" | "rs" => {
-                    return bad(format!("{k} must not be negative"))
+                "kp" | "phi" | "is" | "pb" | "uo" | "u0" => {
+                    return bad(format!("{k} must be positive"))
                 }
+                "gamma" | "lambda" | "rd" | "rs" | "tox" | "cgso" | "cgdo" | "cgbo" | "cbd"
+                | "cbs" | "cj" | "cjsw" => return bad(format!("{k} must not be negative")),
+                "mj" | "mjsw" | "fc" => return bad(format!("{k} must be at least 0 and below 1")),
                 _ => {
                     return bad(format!(
                         "MOSFET model parameter {k:?} is not supported \
-                         (LEVEL=1, VTO, KP, GAMMA, PHI, LAMBDA, RD, RS, IS, TNOM)"
+                         (LEVEL=1, VTO, KP, GAMMA, PHI, LAMBDA, RD, RS, IS, TOX, UO, CGSO, \
+                         CGDO, CGBO, CBD, CBS, CJ, CJSW, MJ, MJSW, PB, FC, \
+                         TNOM)"
                     ))
                 }
             }
+        }
+        if let Some(kp) = kp {
+            p.kp = kp;
+        } else if p.cox > 0.0 {
+            p.kp = uo * 1e-4 * p.cox;
         }
         Ok(p)
     }
@@ -189,6 +279,17 @@ impl MosModel {
     pub fn at_temperature(&self, temps: &Temps) -> Result<MosModel, String> {
         let phi = temps.positive("PHI", temps.potential(self.phi))?;
         let sign = self.polarity.sign();
+        let mut pb = self.pb;
+        let mut at_t = |cj: f64, m: f64| {
+            let d = temps.depletion("the bulk junction", self.depletion(cj, m))?;
+            if d.cj > 0.0 {
+                pb = d.vj;
+            }
+            Ok::<f64, String>(d.cj)
+        };
+        let cbd = self.cbd.map(|c| at_t(c, self.mj)).transpose()?;
+        let cbs = self.cbs.map(|c| at_t(c, self.mj)).transpose()?;
+        let (cj, cjsw) = (at_t(self.cj, self.mj)?, at_t(self.cjsw, self.mjsw)?);
         Ok(MosModel {
             kp: temps.positive("KP", self.kp / temps.ratio().powf(1.5))?,
             phi,
@@ -198,8 +299,57 @@ impl MosModel {
                 + 0.5 * temps.band_gap_narrowing(),
             is: temps.positive("IS", self.is * temps.band_gap_saturation())?,
             vt: temps.vt(),
+            cbd,
+            cbs,
+            cj,
+            cjsw,
+            pb,
             ..*self
         })
+    }
+
+    /// The depletion charge of a bulk junction, or part of one, with
+    /// zero-bias capacitance `cj` and grading coefficient `m`.
+    fn depletion(&self, cj: f64, m: f64) -> Depletion {
+        Depletion {
+            cj,
+            vj: self.pb,
+            m,
+            fc: self.fc,
+        }
+    }
+
+    /// The bottom and sidewall depletion charges of a bulk junction with
+    /// area `area` and perimeter `perimeter`, whose bottom capacitance
+    /// `given` overrides; `m` in parallel.
+    pub(crate) fn bulk_junction(
+        &self,
+        given: Option<f64>,
+        area: f64,
+        perimeter: f64,
+        m: f64,
+    ) -> BulkCharge {
+        let part = |cj: f64, grading: f64| self.depletion(cj * m, grading);
+        BulkCharge([
+            part(given.unwrap_or(self.cj * area), self.mj),
+            part(self.cjsw * perimeter, self.mjsw),
+        ])
+    }
+}
+
+/// A bulk junction's depletion charges: its bottom's and its sidewall's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BulkCharge([Depletion; 2]);
+
+impl BulkCharge {
+    pub(crate) fn is_zero(&self) -> bool {
+        self.0.iter().all(|d| d.cj == 0.0)
+    }
+
+    /// The charge and capacitance at junction voltage `v`.
+    pub(crate) fn eval(&self, v: f64) -> (f64, f64) {
+        let [(q0, c0), (q1, c1)] = self.0.map(|d| d.eval(v));
+        (q0 + q1, c0 + c1)
     }
 }
 
@@ -309,6 +459,50 @@ impl Mos1 {
         self.vto + self.gamma * (self.sarg(vbx) - self.phi.sqrt())
     }
 
+    /// Half of Meyer's gate-source, gate-drain and gate-bulk capacitances at
+    /// bias `[vgs, vds, vbs]`, for a total gate oxide capacitance `cox`, as
+    /// ngspice's `DEVqmeyer` has them; and each one's derivatives with
+    /// respect to `vgs`, `vds` and `vbs`.
+    ///
+    /// With `vgst` the gate voltage above threshold: below `-PHI`
+    /// (accumulation) all of `cox` is to the bulk, and it falls linearly to
+    /// none at threshold; from `-PHI / 2` the source's rises linearly to 2/3
+    /// of `cox`. Below the saturation voltage, the drain takes a share, which
+    /// makes both 1/2 at `vds = 0`.
+    pub fn meyer(&self, v: [f64; 3], cox: f64) -> [(f64, [f64; 3]); 3] {
+        let [vgs, vds, vbs] = v;
+        let normal = vds >= 0.0;
+        let (vgx, vdx, vbx) = if normal {
+            (vgs, vds, vbs)
+        } else {
+            (vgs - vds, -vds, vbs - vds)
+        };
+        let vgst = vgx - self.von(vds, vbs);
+        let sarg = self.sarg(vbx);
+        // How much the threshold falls per volt of body bias.
+        let body = if sarg <= 0.0 {
+            0.0
+        } else {
+            self.gamma / (2.0 * if vbx <= 0.0 { sarg } else { self.phi.sqrt() })
+        };
+        // Level 1 saturates at vdsat = vgst. From the split's derivatives
+        // with respect to vgst, vdx and vdsat to vgs, vds and vbs:
+        let [at_source, at_drain, at_bulk] =
+            meyer_split(vgst, vdx, vgst, self.phi, cox).map(|(c, [dg, dd, dsat])| {
+                let dg = dg + dsat;
+                if normal {
+                    (c, [dg, dd, dg * body])
+                } else {
+                    (c, [dg, -dg * (1.0 + body) - dd, dg * body])
+                }
+            });
+        if normal {
+            [at_source, at_drain, at_bulk]
+        } else {
+            [at_drain, at_source, at_bulk]
+        }
+    }
+
     /// Everything at bias `[vgs, vds, vbs]`.
     pub fn eval(&self, v: [f64; 3]) -> MosEval {
         let [vgs, vds, vbs] = v;
@@ -398,6 +592,72 @@ impl Mos1 {
     }
 }
 
+/// Half of Meyer's capacitances from the gate to the source, drain and bulk
+/// (ngspice's `DEVqmeyer`), in the mode's own frame (`vds >= 0`), for a gate
+/// voltage `vgst` above threshold, a saturation voltage `vdsat` and a total
+/// gate oxide capacitance `cox`; and each one's derivatives with respect to
+/// `vgst`, `vds` and `vdsat`. It holds for any channel equations.
+pub(crate) fn meyer_split(
+    vgst: f64,
+    vds: f64,
+    vdsat: f64,
+    phi: f64,
+    cox: f64,
+) -> [(f64, [f64; 3]); 3] {
+    // The capacitance to the bulk, and to the channel at saturation, each
+    // with its derivative with respect to vgst.
+    let bulk = if vgst <= -phi {
+        (cox / 2.0, 0.0)
+    } else if vgst <= 0.0 {
+        (-vgst * cox / (2.0 * phi), -cox / (2.0 * phi))
+    } else {
+        (0.0, 0.0)
+    };
+    let channel = if vgst <= -phi / 2.0 {
+        (0.0, 0.0)
+    } else if vgst <= 0.0 {
+        (vgst * cox / (1.5 * phi) + cox / 3.0, cox / (1.5 * phi))
+    } else {
+        (cox / 3.0, 0.0)
+    };
+    // The shares of that at the source and drain, each with its derivatives
+    // with respect to vds and vdsat.
+    let (sat, dsat) = if vdsat > MEYER_VDSAT_MIN {
+        (vdsat, 1.0)
+    } else {
+        (MEYER_VDSAT_MIN, 0.0)
+    };
+    let (source, drain) = if vds >= sat {
+        ((1.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    } else {
+        let (d, rest) = (2.0 * sat - vds, sat - vds);
+        let (d2, d3) = (d * d, d * d * d);
+        (
+            (
+                1.0 - rest * rest / d2,
+                2.0 * rest * sat / d3,
+                -2.0 * rest * vds / d3 * dsat,
+            ),
+            (
+                1.0 - sat * sat / d2,
+                -2.0 * sat * sat / d3,
+                2.0 * sat * vds / d3 * dsat,
+            ),
+        )
+    };
+    let of_channel = |(share, dd, ds): (f64, f64, f64)| {
+        (
+            channel.0 * share,
+            [channel.1 * share, channel.0 * dd, channel.0 * ds],
+        )
+    };
+    [
+        of_channel(source),
+        of_channel(drain),
+        (bulk.0, [bulk.1, 0.0, 0.0]),
+    ]
+}
+
 /// ngspice's `DEVfetlim`: limit a gate voltage's step from `vold` to `vnew`
 /// around the threshold `vto`. Returns the limited voltage and whether it
 /// was changed.
@@ -481,24 +741,34 @@ pub struct MosDevice {
     rs: f64,
     /// Thermal voltage at its temperature, V.
     vt: f64,
+    /// Gate oxide capacitance, F.
+    cox: f64,
+    /// Overlap capacitances from the gate to source, drain and bulk, F.
+    overlap: [f64; 3],
+    /// The bulk-source and bulk-drain depletion charges.
+    qbs: BulkCharge,
+    qbd: BulkCharge,
+    /// Whether a DC solution starts with the transistor off.
+    off: bool,
     /// `ic=`: vds, vgs, vbs, V, as many as are given.
     ic: Vec<f64>,
 }
 
+/// The states: the voltages from the gate to source, drain and bulk; half of
+/// Meyer's capacitance along each at the last time point; the charge each
+/// has moved since the start; and the bulk-source and bulk-drain charges.
+const V_GATE: usize = 0;
+const HALF_CAP: usize = 3;
+const Q_GATE: usize = 6;
+const Q_BULK: usize = 9;
+
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
-    let card = &e.card;
-    if !card.values.is_empty() {
-        return Err(DeviceError::at(
-            e.line,
-            format!(
-                "{}: positional values are not supported (use L= W=)",
-                e.name
-            ),
-        ));
-    }
     let mut x = Extras::new(e, 0);
     let l = x.take_positive("l")?.unwrap_or(DEFAULT_L);
     let w = x.take_positive("w")?.unwrap_or(DEFAULT_W);
+    let mut size = |key: &str| Ok(x.take_non_negative(key)?.unwrap_or(0.0));
+    let (ad, area_s, pd, ps) = (size("ad")?, size("as")?, size("pd")?, size("ps")?);
+    let (mult, off) = (x.multiplier()?, x.flag("off"));
     let (mname, m) = b
         .model(e)
         .ok_or_else(|| DeviceError::at(e.line, format!("{}: no model", e.name)))?;
@@ -518,7 +788,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
     let p = p
         .at_temperature(&temps)
         .map_err(|why| DeviceError::at(e.line, format!("{}: {why}", e.name)))?;
-    let node = |i: usize| b.node(&card.nodes[i]);
+    let node = |i: usize| b.node(&e.card.nodes[i]);
     let (d, s) = (node(0), node(2));
     Ok(Box::new(MosDevice {
         name: e.name.clone(),
@@ -528,14 +798,22 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         b: node(3),
         dp: d,
         sp: s,
+        // `m` in parallel are one transistor `m` times as wide, with `m`
+        // times the bulk junctions.
         model: Mos1 {
             gmin: b.gmin(),
-            ..Mos1::new(&p, l, w)
+            is: p.is * mult,
+            ..Mos1::new(&p, l, w * mult)
         },
-        rd: p.rd,
-        rs: p.rs,
         vt: p.vt,
-        ic: card.ic.clone(),
+        rd: p.rd / mult,
+        rs: p.rs / mult,
+        cox: p.cox * w * l * mult,
+        overlap: [p.cgso * w * mult, p.cgdo * w * mult, p.cgbo * l * mult],
+        qbs: p.bulk_junction(p.cbs, area_s, ps, mult),
+        qbd: p.bulk_junction(p.cbd, ad, pd, mult),
+        off,
+        ic: e.card.ic.clone(),
     }))
 }
 
@@ -552,6 +830,83 @@ impl MosDevice {
             s * voltage(x, self.dp, self.sp),
             s * voltage(x, self.b, self.sp),
         ]
+    }
+
+    fn has_gate_capacitance(&self) -> bool {
+        self.cox != 0.0 || self.overlap.iter().any(|&c| c != 0.0)
+    }
+
+    /// The voltages from the gate to source, drain and bulk at bias `v`.
+    fn gate_voltages(v: [f64; 3]) -> [f64; 3] {
+        let [vgs, vds, vbs] = v;
+        [vgs, vgs - vds, vgs - vbs]
+    }
+
+    /// The bulk junctions' charges at bias `v`: for source then drain, the
+    /// node, the junction voltage, the charge and the capacitance.
+    fn bulk_charges(&self, v: [f64; 3]) -> [(Node, f64, f64, f64); 2] {
+        let [_, vds, vbs] = v;
+        [(self.sp, vbs, &self.qbs), (self.dp, vbs - vds, &self.qbd)].map(|(node, v, charge)| {
+            let (q, c) = charge.eval(v);
+            (node, v, q, c)
+        })
+    }
+
+    /// The charge each gate capacitance has moved by the end of a step from
+    /// history `hist` to bias `v`, and its derivatives with respect to `vgs`,
+    /// `vds` and `vbs`.
+    fn gate_charges(&self, v: [f64; 3], hist: &[History]) -> [(f64, [f64; 3]); 3] {
+        // Each voltage's own derivatives.
+        const ALONG: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [1.0, -1.0, 0.0], [1.0, 0.0, -1.0]];
+        let half = self.model.meyer(v, self.cox);
+        let volts = Self::gate_voltages(v);
+        std::array::from_fn(|k| {
+            let (h, dh) = half[k];
+            let cap = h + hist[HALF_CAP + k].y + self.overlap[k];
+            let dv = volts[k] - hist[V_GATE + k].y;
+            (
+                hist[Q_GATE + k].y + dv * cap,
+                std::array::from_fn(|j| ALONG[k][j] * cap + dv * dh[j]),
+            )
+        })
+    }
+
+    /// Hand the currents of every charge over `step`, at bias `v`, to `f`.
+    fn charge_branches(
+        &self,
+        v: [f64; 3],
+        step: &Step,
+        hist: &[History],
+        f: &mut dyn FnMut(&Branch),
+    ) {
+        let sign = self.sign();
+        let (g, dp, sp, b) = (self.g, self.dp, self.sp, self.b);
+        if self.has_gate_capacitance() {
+            for (k, (q, dq)) in self.gate_charges(v, hist).into_iter().enumerate() {
+                let (a, c) = step.derivative(&hist[Q_GATE + k]);
+                f(&Branch {
+                    from: g,
+                    to: [sp, dp, b][k],
+                    sign,
+                    amps: a * q + c,
+                    controls: &[
+                        (g, sp, v[0], a * dq[0]),
+                        (dp, sp, v[1], a * dq[1]),
+                        (b, sp, v[2], a * dq[2]),
+                    ],
+                });
+            }
+        }
+        for ((node, v, q, cap), h) in self.bulk_charges(v).into_iter().zip(&hist[Q_BULK..]) {
+            let (a, c) = step.derivative(h);
+            f(&Branch {
+                from: b,
+                to: node,
+                sign,
+                amps: a * q + c,
+                controls: &[(b, node, v, a * cap)],
+            });
+        }
     }
 
     /// The `RD` and `RS` stamps, if any.
@@ -658,7 +1013,20 @@ impl Device for MosDevice {
         if self.rs > 0.0 {
             ac::conductance(sys, a.n, self.s, self.sp, 1.0 / self.rs);
         }
-        let e = self.model.eval(self.bias(a.x_op));
+        let v = self.bias(a.x_op);
+        if self.has_gate_capacitance() {
+            let half = self.model.meyer(v, self.cox);
+            for (k, node) in [self.sp, self.dp, self.b].into_iter().enumerate() {
+                let cap = 2.0 * half[k].0 + self.overlap[k];
+                ac::susceptance(sys, a.n, self.g, node, a.omega * cap);
+            }
+        }
+        for (node, _, _, cap) in self.bulk_charges(v) {
+            if cap != 0.0 {
+                ac::susceptance(sys, a.n, self.b, node, a.omega * cap);
+            }
+        }
+        let e = self.model.eval(v);
         for (row, terms) in self.jacobian(&e) {
             sys.add_group(row, &terms);
             sys.add_group(ac::im(a.n, row), &terms.map(|(c, v)| (ac::im(a.n, c), v)));
@@ -686,12 +1054,84 @@ impl Device for MosDevice {
     }
 
     fn reactive(&self) -> Option<&dyn Reactive> {
-        None
+        (self.has_gate_capacitance() || !self.qbs.is_zero() || !self.qbd.is_zero())
+            .then_some(self as &dyn Reactive)
     }
 
     fn uic_unknowns(&self, x: &mut [f64]) {
         at_terminal(x, self.dp, self.d);
         at_terminal(x, self.sp, self.s);
+    }
+}
+
+impl MosDevice {
+    /// State variable `j` at bias `v`.
+    fn state_at(&self, j: usize, v: [f64; 3]) -> f64 {
+        match j {
+            // Without gate capacitances these hold nothing.
+            V_GATE..HALF_CAP if self.has_gate_capacitance() => Self::gate_voltages(v)[j],
+            Q_BULK.. => self.bulk_charges(v)[j - Q_BULK].2,
+            _ => 0.0,
+        }
+    }
+
+    /// Start the history from rest at bias `v`.
+    fn history_at(&self, v: [f64; 3], hist: &mut [History]) {
+        for (j, h) in hist.iter_mut().enumerate() {
+            *h = History {
+                y: self.state_at(j, v),
+                ..History::default()
+            };
+        }
+        let half = self.model.meyer(v, self.cox);
+        for (h, (c, _)) in hist[HALF_CAP..Q_GATE].iter_mut().zip(half) {
+            h.y = c;
+        }
+    }
+}
+
+impl Reactive for MosDevice {
+    fn states(&self) -> &'static [Quantity] {
+        use Quantity::{Charge, Untracked, Voltage};
+        &[
+            Voltage, Voltage, Voltage, // V_GATE
+            Untracked, Untracked, Untracked, // HALF_CAP
+            Untracked, Untracked, Untracked, // Q_GATE
+            Charge, Charge, // Q_BULK
+        ]
+    }
+
+    fn state(&self, j: usize, x: &[f64]) -> f64 {
+        self.state_at(j, self.bias(x))
+    }
+
+    fn tran_init(&self, x_op: &[f64], hist: &mut [History]) {
+        self.history_at(self.bias(x_op), hist);
+    }
+
+    /// From the voltages of [`Nonlinear::uic_start`], so that the charges
+    /// start from `ic=`.
+    fn uic_init(&self, x: &[f64], hist: &mut [History]) {
+        let mut v = [0.0; 3];
+        self.uic_start(x, &[], &mut v);
+        self.history_at(v, hist);
+    }
+
+    fn tran_accept(&self, x: &[f64], step: &Step, hist: &mut [History]) {
+        let v = self.bias(x);
+        if self.has_gate_capacitance() {
+            let charges = self.gate_charges(v, hist);
+            let half = self.model.meyer(v, self.cox);
+            let volts = Self::gate_voltages(v);
+            for k in 0..3 {
+                hist[Q_GATE + k] = step.advance(&hist[Q_GATE + k], charges[k].0);
+                hist[HALF_CAP + k].y = half[k].0;
+                hist[V_GATE + k].y = volts[k];
+            }
+        }
+        for ((_, _, q, _), h) in self.bulk_charges(v).into_iter().zip(&mut hist[Q_BULK..]) {
+            *h = step.advance(h, q);
+        }
     }
 }
 
@@ -701,7 +1141,11 @@ impl Nonlinear for MosDevice {
     }
 
     fn dc_start(&self, eval: &mut [f64]) {
-        eval.copy_from_slice(&self.model.dc_start());
+        if self.off {
+            eval.fill(0.0);
+        } else {
+            eval.copy_from_slice(&self.model.dc_start());
+        }
     }
 
     fn eval_from(&self, x: &[f64], _hist: &[History], eval: &mut [f64]) {
@@ -756,6 +1200,21 @@ impl Nonlinear for MosDevice {
         add(self.sp, is, rounding);
         add(self.b, ib, rounding);
     }
+
+    fn load_charges(&self, sys: &mut System, eval: &[f64], step: &Step, hist: &[History]) {
+        let v = [eval[0], eval[1], eval[2]];
+        self.charge_branches(v, step, hist, &mut |b| b.stamp(sys));
+    }
+
+    fn charge_currents(
+        &self,
+        x: &[f64],
+        step: &Step,
+        hist: &[History],
+        add: &mut dyn FnMut(Node, f64, f64),
+    ) {
+        self.charge_branches(self.bias(x), step, hist, &mut |b| b.report(x, add));
+    }
 }
 
 #[cfg(test)]
@@ -791,10 +1250,27 @@ mod tests {
                 rd: 0.0,
                 rs: 0.0,
                 is: 1e-14,
+                cox: 0.0,
+                cgso: 0.0,
+                cgdo: 0.0,
+                cgbo: 0.0,
+                cbd: None,
+                cbs: None,
+                cj: 0.0,
+                cjsw: 0.0,
+                mj: 0.5,
+                mjsw: 0.5,
+                pb: 0.8,
+                fc: 0.5,
                 tnom: None,
                 vt: crate::thermal_voltage(),
             }
         );
+        // TOX alone sets KP from the default mobility, 600 cm²/(V s).
+        let m = model("NMOS", "TOX=20n");
+        assert!((m.kp / (0.06 * 3.9 * 8.854214871e-12 / 20e-9) - 1.0).abs() < 1e-14);
+        assert_eq!(model("NMOS", "TOX=20n KP=30u UO=100").kp, 30e-6);
+        let m = model("NMOS", "");
         assert_eq!(model("PMOS", "LEVEL=1 VTO=-1").polarity, Polarity::P);
         let d = Mos1::new(&m, DEFAULT_L, DEFAULT_W);
         assert_eq!(d.beta, 2e-5);
@@ -1114,18 +1590,24 @@ mod tests {
     #[test]
     fn unsupported_input_is_refused_with_its_line() {
         for (body, line, text) in [
-            ("M1 d g s b mm AD=1p\n.model mm NMOS", 2, "parameter ad"),
+            ("M1 d g s b mm NRD=1\n.model mm NMOS", 2, "parameter nrd"),
+            ("M1 d g s b mm AD=-1p\n.model mm NMOS", 2, "ad must not"),
+            ("M1 d g s b mm m=0\n.model mm NMOS", 2, "m must be positive"),
             ("M1 d g s b mm L=0\n.model mm NMOS", 2, "l must be positive"),
             (
                 "M1 d g s b mm W=-1u\n.model mm NMOS",
                 2,
                 "w must be positive",
             ),
-            ("M1 d g s b mm off\n.model mm NMOS", 2, "\"off\""),
             ("M1 d g s b mm\n.model mm D", 2, "not a MOSFET"),
             ("M1 d g s b mm\n.model mm NMOS(LEVEL=2)", 3, "level 2"),
-            ("M1 d g s b mm\n.model mm NMOS(TOX=1e-8)", 3, "\"tox\""),
-            ("M1 d g s b mm\n.model mm PMOS(CGSO=1p)", 3, "\"cgso\""),
+            ("M1 d g s b mm\n.model mm NMOS(NSUB=1e16)", 3, "\"nsub\""),
+            (
+                "M1 d g s b mm\n.model mm PMOS(CGSO=-1p)",
+                3,
+                "cgso must not",
+            ),
+            ("M1 d g s b mm\n.model mm PMOS(MJ=1)", 3, "mj must be"),
             (
                 "M1 d g s b mm\n.model mm NMOS(KP=0)",
                 3,
@@ -1217,5 +1699,99 @@ mod tests {
         let m = model("NMOS", "PHI=0.3");
         let e = m.at_temperature(&Temps { t: 600.0, tnom }).unwrap_err();
         assert!(e.starts_with("PHI is "), "{e}");
+    }
+
+    #[test]
+    fn meyer_capacitances_by_region_with_their_derivatives() {
+        let m = nmos();
+        let halves = |v| m.meyer(v, 6.0).map(|(c, _)| c);
+        let close = |got: [f64; 3], want: [f64; 3]| {
+            for (a, b) in got.iter().zip(want) {
+                assert!((a - b).abs() < 1e-12, "{got:?} vs {want:?}");
+            }
+        };
+        // Accumulation: all to the bulk. Saturation: 2/3 to the source.
+        // At vds = 0: half each to source and drain. (These are halves.)
+        close(halves([-2.0, 1.0, 0.0]), [0.0, 0.0, 3.0]);
+        close(halves([2.0, 3.0, 0.0]), [2.0, 0.0, 0.0]);
+        close(halves([2.0, 0.0, 0.0]), [1.5, 1.5, 0.0]);
+        // Swapping source and drain swaps their capacitances.
+        let [a, b, c] = halves([2.0, 0.6, -0.5]);
+        close(halves([1.4, -0.6, -1.1]), [b, a, c]);
+        for v in [
+            [2.0, 0.6, -0.5],
+            [2.0, 0.6, 0.2],
+            [2.0, 3.0, -0.5],
+            [0.6, 0.01, -0.2],
+            [0.6, 1.0, 0.0],
+            [0.3, 1.0, 0.0],
+            [0.72, 0.01, 0.0],
+            [-1.0, 1.0, 0.0],
+            [1.4, -0.6, -1.1],
+            [0.5, -0.01, -0.3],
+        ] {
+            let at = m.meyer(v, 6.0);
+            for j in 0..3 {
+                let h = 1e-7;
+                let (mut up, mut down) = (v, v);
+                up[j] += h;
+                down[j] -= h;
+                let (up, down) = (m.meyer(up, 6.0), m.meyer(down, 6.0));
+                for k in 0..3 {
+                    let fd = (up[k].0 - down[k].0) / (2.0 * h);
+                    let d = at[k].1[j];
+                    assert!(
+                        (d - fd).abs() < 1e-5 * (1.0 + d.abs()),
+                        "{v:?} {k} {j}: {d} {fd}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_junction_capacitances() {
+        let m = model("NMOS", "CJ=1m CJSW=2n MJ=0.5 MJSW=0.3 CBS=7p");
+        let (_, c) = m.bulk_junction(m.cbd, 3e-12, 4e-6, 2.0).eval(0.0);
+        assert!((c - 2.0 * (3e-15 + 8e-15)).abs() < 1e-27, "{c:e}");
+        // CBS replaces the bottom's, not the sidewall's.
+        let (_, c) = m.bulk_junction(m.cbs, 3e-12, 4e-6, 1.0).eval(0.0);
+        assert!((c - (7e-12 + 8e-15)).abs() < 1e-24, "{c:e}");
+    }
+
+    #[test]
+    fn charges_stamp_their_derivatives_and_rest_at_a_steady_state() {
+        for (kind, sign) in [("NMOS", 1.0), ("PMOS", -1.0)] {
+            let b = bench(&format!(
+                "M1 d g s b mm L=2u W=10u AD=5p AS=6p PD=8u PS=9u m=2\n.model mm {kind}(VTO={} \
+                 KP=110u GAMMA=0.4 PHI=0.65 LAMBDA=0.04 TOX=20n CGSO=0.3n CGDO=0.2n CGBO=0.1n \
+                 CJ=0.4m CJSW=0.3n MJSW=0.33)",
+                0.7 * sign
+            ));
+            for v in biases(sign) {
+                crate::testing::assert_charges_consistent(&*b.devices[0], &v);
+            }
+        }
+    }
+
+    #[test]
+    fn off_starts_at_zero_bias() {
+        let b = bench("M1 d g s b mm off\n.model mm NMOS(VTO=1)");
+        let mut eval = [1.0; 3];
+        b.devices[0].nonlinear().unwrap().dc_start(&mut eval);
+        assert_eq!(eval, [0.0; 3]);
+    }
+
+    #[test]
+    fn uic_charges_start_from_ic() {
+        let b =
+            bench("M1 d g s 0 nm ic=5,2,-1\n.model nm NMOS(TOX=20n CBD=1p CBS=2p CGSO=1n VTO=1)");
+        let r = b.devices[0].reactive().unwrap();
+        let (mut uic, mut op) = ([History::default(); 11], [History::default(); 11]);
+        r.uic_init(&[0.0; 3], &mut uic);
+        // The same voltages with the bulk grounded.
+        r.tran_init(&[6.0, 3.0, 1.0], &mut op);
+        assert_eq!(uic, op);
+        assert!(uic[HALF_CAP].y > 0.0 && uic[Q_BULK].y < 0.0, "{uic:?}");
     }
 }

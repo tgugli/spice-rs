@@ -6,6 +6,10 @@
 # turns its corpus tests on. This file is not owner-only, but CI refuses a PR
 # that removes a line from it without the approved-reference-change label:
 # turning tests off hides regressions.
+#
+# device_off (phase 2) is built but not listed: the only reference of one of
+# its tests, p2_off_bjt_latch, is Xyce's, whose older physical constants put
+# v(c2) 3e-5 (relative) away from ngspice's and ours.
 ac
 bjt
 cap
@@ -32,6 +36,17 @@ bsource
 eg_value
 eg_table
 poly
+
+# Phase 2.
+area
+bjt_charge
+bjt_rb
+diode_bv
+diode_cap
+diode_hi
+jfet_cap
+mos1_cap
+multiplier
 
 # Phase 3.
 ac_lin

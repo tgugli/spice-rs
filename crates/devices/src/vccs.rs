@@ -2,7 +2,7 @@
 //!
 //! Supported input: four nodes and a transconductance in siemens (any real
 //! number, including zero and negative values), and `m=`, the number of
-//! copies in parallel (1 by default). No other parameters or flags. The
+//! copies in parallel (1 by default). No other parameters or flags; the
 //! `POLY`, `VALUE=` and `TABLE` forms are in [`crate::behavioral`].
 //!
 //! It drives `gm (v(nc+) - v(nc-))` from `n+`, through the source, to `n-`,

@@ -125,3 +125,27 @@ impl Device for VoltageSource {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::Build;
+
+    #[test]
+    fn parameters_a_source_does_not_have_are_refused() {
+        for (body, what) in [
+            ("V1 a 0 1 m=2", "v1: parameter m"),
+            ("V1 a 0 PWL(0 0 1u 1) m=2", "v1: parameter m"),
+            ("I1 a 0 PULSE(0 1) td=1u", "i1: parameter td"),
+        ] {
+            let n = spice_netlist::parse(&format!("t\nR1 a 0 1\n{body}\n.end\n")).unwrap();
+            let node = |_: &str| Some(0);
+            let (e, b) = (&n.elements[1], Build::new(&n, &node));
+            let built = match body.as_bytes()[0] {
+                b'V' => super::build(e, &b),
+                _ => crate::isource::build(e, &b),
+            };
+            let e = built.err().unwrap().to_string();
+            assert_eq!(e, format!("line 3: {what} is not supported"), "{body}");
+        }
+    }
+}

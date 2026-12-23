@@ -1849,6 +1849,11 @@ mod tests {
         ] {
             assert!(f(src).is_err(), "accepted: {src}");
         }
+        // Any other parameter is left for the device to use or refuse.
+        for (src, key) in [("PWL(0 0 1u 1) r=0 m=2", "m"), ("PULSE(0 1) td=2", "td")] {
+            let c = card(&format!("I1 a 0 {src}"));
+            assert_eq!(c.params, [(key.to_owned(), 2.0)]);
+        }
     }
 
     #[test]

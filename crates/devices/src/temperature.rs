@@ -10,6 +10,7 @@
 //!
 //! Netlists give temperatures in °C; [`kelvin`] converts them.
 
+use crate::device::Depletion;
 use crate::{BOLTZMANN, CHARGE, T_NOMINAL};
 
 /// 0 °C, K.
@@ -143,6 +144,42 @@ impl Temps {
         let (fact2, shift2) = parts(self.t);
         fact2 * (v - shift1) / fact1 + shift2
     }
+
+    /// The growth from `TNOM` of a junction capacitance with grading
+    /// coefficient `m` and potential `v` (at `TNOM`): the depletion layer
+    /// gets thinner as the potential falls, and silicon's permittivity rises
+    /// by 0.04 %/K. Each temperature's capacitance is `1 + m (4e-4 (T - 27
+    /// °C) - (v(T) - v0) / v0)` times the one at 27 °C, with `v0` the
+    /// potential there.
+    fn capacitance_growth(&self, v: f64, m: f64) -> f64 {
+        if self.nominal() {
+            return 1.0;
+        }
+        let v0 = Temps {
+            t: T_NOMINAL,
+            tnom: self.tnom,
+        }
+        .potential(v);
+        let from_27 = |t: f64, v: f64| 1.0 + m * (4e-4 * (t - T_NOMINAL) - (v - v0) / v0);
+        from_27(self.t, self.potential(v)) / from_27(self.tnom, v)
+    }
+
+    /// The depletion charge `d`, given at `TNOM`, at the device's
+    /// temperature, or why it has none there. `name` is the junction's. One
+    /// without a capacitance stays as it is.
+    pub fn depletion(&self, name: &str, d: Depletion) -> Result<Depletion, String> {
+        if d.cj == 0.0 || self.nominal() {
+            return Ok(d);
+        }
+        Ok(Depletion {
+            vj: self.positive(&format!("{name}'s potential"), self.potential(d.vj))?,
+            cj: self.positive(
+                &format!("{name}'s capacitance"),
+                d.cj * self.capacitance_growth(d.vj, d.m),
+            )?,
+            ..d
+        })
+    }
 }
 
 #[cfg(test)]
@@ -156,11 +193,48 @@ mod tests {
         }
     }
 
+    fn junction() -> Depletion {
+        Depletion {
+            cj: 2e-12,
+            vj: 0.7,
+            m: 0.4,
+            fc: 0.5,
+        }
+    }
+
+    #[test]
+    fn junction_capacitance_grows_with_temperature() {
+        let d = temps(127.0, 27.0).depletion("j", junction()).unwrap();
+        let v = temps(127.0, 27.0).potential(0.7);
+        let want = 2e-12 * (1.0 + 0.4 * (0.04 - (v - 0.7) / 0.7));
+        assert!((d.cj - want).abs() < 1e-24 && d.vj == v, "{d:?}");
+        assert_eq!((d.m, d.fc), (0.4, 0.5));
+        // Going there and back gives the same one, and so does the way from
+        // one TNOM to another over 27 °C.
+        let back = temps(27.0, 127.0).depletion("j", d).unwrap();
+        assert!((back.cj - 2e-12).abs() < 1e-26, "{back:?}");
+        let direct = temps(-40.0, 127.0).depletion("j", d).unwrap();
+        let over = temps(-40.0, 27.0).depletion("j", back).unwrap();
+        assert!((direct.cj / over.cj - 1.0).abs() < 1e-13);
+        // At 800 K the potential is gone, which only matters to a junction
+        // with a capacitance.
+        let hot = temps(527.0, 27.0);
+        let e = hot.depletion("j", junction()).unwrap_err();
+        assert!(e.starts_with("j's potential is "), "{e}");
+        let none = Depletion {
+            cj: 0.0,
+            ..junction()
+        };
+        assert_eq!(hot.depletion("j", none), Ok(none));
+    }
+
     #[test]
     fn nothing_changes_at_tnom() {
         for c in [-40.0, 27.0, 125.0] {
             let t = temps(c, c);
             assert_eq!(t.potential(0.7), 0.7);
+            let d = junction();
+            assert_eq!(t.depletion("j", d), Ok(d));
             assert_eq!(t.quadratic(1e-3, 1e-5), 1.0);
             assert_eq!(t.ln_saturation(1.11, 3.0), 0.0);
             assert_eq!(t.band_gap_saturation(), 1.0);
