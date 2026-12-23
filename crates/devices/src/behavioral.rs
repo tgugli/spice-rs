@@ -20,7 +20,10 @@
 //!   uses. A step to where the expression has no value (`ln` of a negative
 //!   voltage), or to where it is enormously larger than its linearization
 //!   says (an exponential), is shortened, which only changes the path to
-//!   the answer.
+//!   the answer. The operating point's node damping
+//!   (`spice_analysis`'s Newton iteration) limits how far a node can move
+//!   within the iteration cap, so an output beyond roughly 4e5 V that the
+//!   first iterations don't reach is refused as not converging.
 //! - AC: the derivatives at the operating point, at `time` = 0. An infinite
 //!   one (`sqrt` at 0) is refused by the solver.
 //! - Transient: the same at each time point. A comparison or step function
@@ -208,7 +211,11 @@ impl Behavioral {
 
     /// Move `to`, new quantities for the expression, back towards `from`
     /// until the expression is well behaved there (see the module's notes on
-    /// DC). Returns whether it moved.
+    /// DC). Returns whether it moved, or crossed a jump.
+    ///
+    /// A large value on the far side of a jump may be the jump's own, which
+    /// no shorter step makes smaller: the step is not shortened back across
+    /// it, so the next one starts from the far side.
     fn shorten(&self, from: &[f64], to: &mut [f64]) -> bool {
         let full = to.to_vec();
         let old = self.at_eval(from);
@@ -217,8 +224,10 @@ impl Behavioral {
         if !f0.is_finite() {
             return false;
         }
+        let before = self.program.branches(&old);
+        let jumped = |v: &[f64]| self.program.branches(v) != before;
         let mut part = 1.0;
-        for halvings in 0..=MAX_HALVINGS {
+        for _ in 0..=MAX_HALVINGS {
             let new = self.at_eval(to);
             let f = self.program.value(&new);
             let linear: f64 = grad[1..]
@@ -229,12 +238,17 @@ impl Behavioral {
                 .sum();
             let expected = (f0 + linear).abs().max(f0.abs()).max(1.0);
             if f.abs() <= HUGE_STEP * expected {
-                return halvings > 0;
+                return part < 1.0 || jumped(&new);
+            }
+            let here = to.to_vec();
+            for (t, (a, b)) in to.iter_mut().zip(from.iter().zip(&full)) {
+                *t = a + 0.5 * part * (b - a);
+            }
+            if f.is_finite() && jumped(&new) && !jumped(&self.at_eval(to)) {
+                to.copy_from_slice(&here);
+                return true;
             }
             part *= 0.5;
-            for (t, (a, b)) in to.iter_mut().zip(from.iter().zip(&full)) {
-                *t = a + part * (b - a);
-            }
         }
         to.copy_from_slice(&from[..to.len()]);
         true

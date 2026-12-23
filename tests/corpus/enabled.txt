@@ -31,8 +31,6 @@ tran
 vccs
 vcvs
 vsrc
-# Every corpus test starts out ignored, so this list starts empty, even for
-# the baseline (phase 0) features already on main.
 bsource
 eg_value
 eg_table

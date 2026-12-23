@@ -245,16 +245,24 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `a ^ b`, left-associative; the exponent may have a sign of its own.
+    /// `a ^ b`, left-associative; but a signed exponent takes in every power
+    /// after it, as in ngspice: `2^3^2` is `(2^3)^2`, and `2^-1^2` is
+    /// `2^(-(1^2))`.
     fn power(&mut self) -> Result<Expr, String> {
         let mut a = self.primary()?;
         while self.take("^")? || self.take("**")? {
+            let mut signed = false;
             let mut negative = false;
             while self.at("-") || self.at("+") {
+                signed = true;
                 negative ^= self.at("-");
                 self.advance()?;
             }
-            let mut b = self.primary()?;
+            let mut b = if signed {
+                self.nested(Self::power)?
+            } else {
+                self.primary()?
+            };
             if negative {
                 b = Expr::Neg(Box::new(b));
             }
@@ -557,15 +565,29 @@ fn sign(x: f64) -> f64 {
     } else if x < 0.0 {
         -1.0
     } else {
-        0.0
+        x * 0.0 // keeps NaN
     }
 }
 
 fn pow(x: f64, y: f64) -> (f64, f64, f64) {
+    if x.is_nan() || y.is_nan() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
     let v = x.powf(y);
     let dx = if y == 0.0 { 0.0 } else { y * x.powf(y - 1.0) };
     let dy = if v == 0.0 { 0.0 } else { v * x.ln() };
     (v, dx, dy)
+}
+
+/// `x` if `first`, or else `y`; no value if either has none.
+fn choose(x: f64, y: f64, first: bool) -> (f64, f64, f64) {
+    if x.is_nan() || y.is_nan() {
+        (f64::NAN, f64::NAN, f64::NAN)
+    } else if first {
+        (x, 1.0, 0.0)
+    } else {
+        (y, 0.0, 1.0)
+    }
 }
 
 fn definition(name: &str) -> Option<Def> {
@@ -596,7 +618,7 @@ fn definition(name: &str) -> Option<Def> {
             let inside = x > 0.0 && x < 1.0;
             (x.clamp(0.0, 1.0), if inside { 1.0 } else { 0.0 })
         }),
-        "uramp" => One(|x| (x.max(0.0), if x > 0.0 { 1.0 } else { 0.0 })),
+        "uramp" => One(|x| if x <= 0.0 { (0.0, 0.0) } else { (x, 1.0) }),
         "ceil" => Step(|x| (x.ceil(), 0.0)),
         "floor" => Step(|x| (x.floor(), 0.0)),
         "int" => Step(|x| (x.trunc(), 0.0)),
@@ -604,8 +626,8 @@ fn definition(name: &str) -> Option<Def> {
         "sgn" => Step(|x| (sign(x), 0.0)),
         // The unit step.
         "u" => Step(|x| (0.5 * (sign(x) + 1.0), 0.0)),
-        "max" => Two(|x, y| if x >= y { (x, 1.0, 0.0) } else { (y, 0.0, 1.0) }),
-        "min" => Two(|x, y| if x <= y { (x, 1.0, 0.0) } else { (y, 0.0, 1.0) }),
+        "max" => Two(|x, y| choose(x, y, x >= y)),
+        "min" => Two(|x, y| choose(x, y, x <= y)),
         "pow" => Two(pow),
         // The magnitude's power, with the base's sign.
         "pwr" => Two(|x, y| {
@@ -641,6 +663,26 @@ fn truth(b: bool) -> (f64, f64, f64) {
     (f64::from(u8::from(b)), 0.0, 0.0)
 }
 
+/// The comparison `b` of `x` and `y`: no value if either has none.
+fn compare(x: f64, y: f64, b: bool) -> (f64, f64, f64) {
+    if x.is_nan() || y.is_nan() {
+        (f64::NAN, 0.0, 0.0)
+    } else {
+        truth(b)
+    }
+}
+
+/// `x && y` if `decisive` is false, `x || y` if it is true: a side with that
+/// truth decides the answer even if the other has no value.
+fn logic(x: f64, y: f64, decisive: bool) -> (f64, f64, f64) {
+    let decides = |v: f64| !v.is_nan() && (v != 0.0) == decisive;
+    if decides(x) || decides(y) {
+        truth(decisive)
+    } else {
+        compare(x, y, !decisive)
+    }
+}
+
 fn binary(op: BinOp) -> (Fn2, bool) {
     match op {
         BinOp::Add => (|a, b| (a + b, 1.0, 1.0), false),
@@ -648,14 +690,14 @@ fn binary(op: BinOp) -> (Fn2, bool) {
         BinOp::Mul => (|a, b| (a * b, b, a), false),
         BinOp::Div => (|a, b| (a / b, 1.0 / b, -a / b / b), false),
         BinOp::Pow => (pow, false),
-        BinOp::Lt => (|a, b| truth(a < b), true),
-        BinOp::Le => (|a, b| truth(a <= b), true),
-        BinOp::Gt => (|a, b| truth(a > b), true),
-        BinOp::Ge => (|a, b| truth(a >= b), true),
-        BinOp::Eq => (|a, b| truth(a == b), true),
-        BinOp::Ne => (|a, b| truth(a != b), true),
-        BinOp::And => (|a, b| truth(a != 0.0 && b != 0.0), true),
-        BinOp::Or => (|a, b| truth(a != 0.0 || b != 0.0), true),
+        BinOp::Lt => (|a, b| compare(a, b, a < b), true),
+        BinOp::Le => (|a, b| compare(a, b, a <= b), true),
+        BinOp::Gt => (|a, b| compare(a, b, a > b), true),
+        BinOp::Ge => (|a, b| compare(a, b, a >= b), true),
+        BinOp::Eq => (|a, b| compare(a, b, a == b), true),
+        BinOp::Ne => (|a, b| compare(a, b, a != b), true),
+        BinOp::And => (|a, b| logic(a, b, false), true),
+        BinOp::Or => (|a, b| logic(a, b, true), true),
     }
 }
 
@@ -741,7 +783,7 @@ impl Program {
             }
             Expr::Not(a) => {
                 let a = self.add(a, bind)?;
-                let k = self.push(Op::One(|x| (truth(x == 0.0).0, 0.0), a));
+                let k = self.push(Op::One(|x| (compare(x, 0.0, x == 0.0).0, 0.0), a));
                 self.discrete.push(k);
                 k
             }
@@ -854,13 +896,39 @@ impl Program {
     }
 
     /// The value of every step that jumps, at `vars`: while these stay the
-    /// same, the expression is continuous.
+    /// same, the expression is continuous. A step the result doesn't depend
+    /// on (in an unchosen side of `?:`) shows as 0, and one with no value as
+    /// negative infinity, so equal states compare equal.
     pub fn branches(&self, vars: &[f64]) -> Vec<f64> {
         if self.discrete.is_empty() {
             return Vec::new();
         }
         let v = self.run(vars);
-        self.discrete.iter().map(|&k| v[k]).collect()
+        let mut used = vec![false; v.len()];
+        *used.last_mut().expect("a program has a step") = true;
+        for (k, op) in self.ops.iter().enumerate().rev() {
+            if !used[k] {
+                continue;
+            }
+            match *op {
+                Op::Const(_) | Op::Var(_) => {}
+                Op::One(_, a) | Op::Table(a, _) => used[a] = true,
+                Op::Two(_, a, b) => {
+                    used[a] = true;
+                    used[b] = true;
+                }
+                Op::Cond(c, a, b) => {
+                    used[c] = true;
+                    used[if v[c] != 0.0 { a } else { b }] = true;
+                }
+            }
+        }
+        let state = |&k: &usize| match v[k] {
+            _ if !used[k] => 0.0,
+            x if x.is_nan() => f64::NEG_INFINITY,
+            x => x,
+        };
+        self.discrete.iter().map(state).collect()
     }
 }
 
@@ -904,6 +972,16 @@ mod tests {
             ("sgn(-3) + u(2) + u(-2) + int(-1.5)", -1.0),
             ("a < 0 ? ln(-a) : 5", 5.0),
             ("sin(pi/2)", 1.0),
+            // As ngspice-47: a signed exponent takes in the powers after it.
+            ("2^3^2", 64.0),
+            ("2^-1^2", 0.5),
+            ("2^-2^3", 2f64.powi(-8)),
+            ("2^+1^3", 2.0),
+            ("2^-2^1^2", 0.0625),
+            ("2^-2*3", 0.75),
+            // A side that decides the answer is enough.
+            ("a < 0 && ln(-a) > 0", 0.0),
+            ("a > 0 || ln(-a) > 0", 1.0),
         ] {
             assert_eq!(eval(src), Ok(want), "{src}");
         }
@@ -912,14 +990,47 @@ mod tests {
     #[test]
     fn bad_expressions_are_refused() {
         for src in [
-            "", "1 +", "(1", "1)", "2 3", "1k5", "foo(1)", "sin()", "min(1)", "b", "1/0", "ln(-1)",
-            "time", "v(x)", "i(v1)", "v(x", "v()", "v(a,b,c)", "i(a,b)", "1 = 2", "a ? 1", "'1",
+            "2^-",
+            "",
+            "1 +",
+            "(1",
+            "1)",
+            "2 3",
+            "1k5",
+            "foo(1)",
+            "sin()",
+            "min(1)",
+            "b",
+            "1/0",
+            "ln(-1)",
+            "time",
+            "v(x)",
+            "i(v1)",
+            "v(x",
+            "v()",
+            "v(a,b,c)",
+            "i(a,b)",
+            "1 = 2",
+            "a ? 1",
+            "max(ln(-1), 1)",
+            "min(1, ln(-1))",
+            "ln(-1) > 0",
+            "uramp(ln(-1))",
+            "u2(ln(-1))",
+            "sgn(ln(-1))",
+            "u(ln(-1))",
+            "!ln(-1)",
+            "ln(-1)^0",
+            "1 && ln(-1)",
+            "0 || ln(-1)",
+            "'1",
             "@",
         ] {
             assert!(eval(src).is_err(), "{src}: {:?}", eval(src));
         }
         assert!(Expr::parse(&"(".repeat(100_000)).is_err());
         assert!(Expr::parse(&"-".repeat(100_000)).is_err());
+        assert!(Expr::parse(&"2^-".repeat(100_000)).is_err());
     }
 
     #[test]
@@ -1010,8 +1121,14 @@ mod tests {
     #[test]
     fn branches_show_jumps_only() {
         let p = program("v(x) > 1 ? abs(v(y)) : floor(v(y))");
-        assert_eq!(p.branches(&[2.0, 3.5, 0.0]), [1.0, 3.0]);
+        assert_eq!(p.branches(&[2.0, 3.5, 0.0]), [1.0, 0.0]);
         assert_eq!(p.branches(&[0.0, 4.5, 0.0]), [0.0, 4.0]);
         assert_eq!(program("abs(v(x))").branch_count(), 0);
+        // Not the jumps of an unchosen side, with a value there or not.
+        let p = program("v(x) > 1 ? v(x) : floor(ln(v(y)))");
+        assert_eq!(p.branches(&[2.0, 9.0, 0.0]), [1.0, 0.0]);
+        assert_eq!(p.branches(&[2.0, -1.0, 0.0]), [1.0, 0.0]);
+        let p = program("v(x) > 1 || ln(v(y)) > 0");
+        assert_eq!(p.branches(&[2.0, -1.0, 0.0]), p.branches(&[3.0, -2.0, 0.0]));
     }
 }

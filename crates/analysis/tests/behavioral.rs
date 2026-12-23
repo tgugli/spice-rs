@@ -147,3 +147,37 @@ fn ac_uses_the_slope_at_the_bias() {
     let body = "V1 a 0 DC 0 AC 1\nB1 o 0 V = sqrt(v(a))\nR1 o 0 1\n.ac dec 1 1k 1k";
     assert!(analyze(body).is_err());
 }
+
+#[test]
+fn jumps_in_an_unchosen_side_are_no_events() {
+    let points = |e: &str| {
+        let w = tran(&format!(
+            "V1 a 0 SIN(0 1 1k)\nB1 o 0 V = {e}\nR1 o 0 1\n.tran 10u 1m"
+        ));
+        w.time.len()
+    };
+    let plain = points("v(a)");
+    assert_eq!(points("v(a) > -2 ? v(a) : floor(1000*v(a))"), plain);
+    // floor() has no value while its side isn't chosen.
+    let n = points("v(a) > 0 ? floor(3*sqrt(v(a))) : 0");
+    assert!(n < 1000, "{n} points");
+}
+
+#[test]
+fn large_jumps_converge() {
+    for (e, want) in [
+        ("V = v(a) > 0.5 ? 1e7 : 0", 1e7),
+        ("V = v(a) > 0.3 ? 1e7 : 0", 1e7),
+        ("V = 1e7*u(v(a)-0.5)", 1e7),
+        ("V = 1e7*floor(5*v(a))", 5e7),
+        ("I = v(a) > 0.5 ? -2e6 : 0", 2e6),
+    ] {
+        let v = op(&format!("V1 a 0 1\nB1 o 0 {e}\nR1 o 0 1"), "o").unwrap();
+        assert!((v / want - 1.0).abs() < 1e-9, "{e}: {v}");
+        let w = tran(&format!(
+            "V1 a 0 PULSE(0 1 10u 10u 10u 1)\nB1 o 0 {e}\nR1 o 0 1\n.tran 1u 50u"
+        ));
+        let v = *w.voltages["o"].last().unwrap();
+        assert!((v / want - 1.0).abs() < 1e-9, "{e}: {v} in the transient");
+    }
+}
