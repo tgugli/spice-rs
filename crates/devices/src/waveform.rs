@@ -342,7 +342,10 @@ impl Wave {
         };
         let mut out: Vec<Corner> = match *self {
             Wave::Constant(_) | Wave::Sffm { .. } => Vec::new(),
-            Wave::Pulse { v1, td, per, .. } if self.value(td + per) != v1 => jumps(td + per, per),
+            // (A difference of rounding size is not a jump.)
+            Wave::Pulse {
+                v1, v2, td, per, ..
+            } if (self.value(td + per) - v1).abs() > 1e-9 * (v2 - v1).abs() => jumps(td + per, per),
             Wave::Pulse { .. } => Vec::new(),
             Wave::Sin { td, freq, .. } => vec![curve(td, 1.0 / (2.0 * PI * freq.abs()))],
             Wave::Exp {
@@ -603,6 +606,20 @@ mod tests {
         for &t in &b[1..] {
             assert_eq!(w.value(t), 3.0, "t={t:e}");
             assert!((w.value(t + 1e-12) - 1.0).abs() < 1e-5, "t={t:e}");
+        }
+    }
+
+    #[test]
+    fn only_real_jumps_are_jumps() {
+        for (src, jumps) in [
+            ("PULSE(0 1 0 3.3u 7.7u 0 11u)", 0), // continuous but for rounding
+            ("PULSE(0 1 0 10u 1u 5u 10u)", 9),
+            ("PWL(0 0 5u 1 10u 0) r=0", 0),
+            ("PWL(0 0 10u 1) r=0", 9),
+            ("PWL(0 0 10u 1)", 0),
+        ] {
+            let c = wave(src, 1e-6, 1e-4).corners(1e-4);
+            assert_eq!(c.iter().filter(|c| c.jump).count(), jumps, "{src}: {c:?}");
         }
     }
 

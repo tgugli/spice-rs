@@ -1182,6 +1182,22 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_keeps_its_state_across_a_jump() {
+        // The switch turns on in the very step that lands on the jump,
+        // which then drops its control into the hysteresis band (0.3 to
+        // 0.7 A), where it stays on (as in ngspice).
+        let w = tran_ok(
+            "t\nI1 0 in PWL(0 0.5 10u 0.700000001) r=0\nVm in 0 0\nVs s 0 5\nR1 s o 1k\n\
+             W1 o 0 Vm sw\n.model sw CSW(IT=0.5 IH=0.2 RON=1 ROFF=1meg)\n.tran 1u 45u\n.end\n",
+        );
+        let o = &w.voltages["o"];
+        assert!(at(&w, o, 5e-6) > 4.9);
+        for t in [10.1e-6, 15e-6, 25e-6, 45e-6] {
+            assert!((at(&w, o, t) - 5.0 / 1001.0).abs() < 1e-6, "t={t:e}");
+        }
+    }
+
+    #[test]
     fn curved_source_onsets_are_resolved() {
         let w = tran_ok("t\nV1 a 0 EXP(0 1 10u 10n 50u 10n)\nR1 a 0 1k\n.tran 1u 100u\n.end\n");
         for k in 0..100 {

@@ -135,7 +135,7 @@ pub(crate) fn start(
     for h in &c.ics {
         h.stamp(&mut lin);
     }
-    let (held, eval) = dc_from_scratch(
+    let (held, mut eval) = dc_from_scratch(
         c,
         &lin,
         options,
@@ -166,6 +166,7 @@ pub(crate) fn start(
     for (d, slot, states) in c.nonlinear() {
         d.accept(&eval[slot], &mut hist[states]);
     }
+    restart(c, &held, &hist, &mut eval);
     let (x, eval) = release(c, options, tran, h_max, hist, &held, &eval)?;
     Ok(Start {
         x,
@@ -236,8 +237,9 @@ fn release(
         method: Method::BackwardEuler,
     };
     let scratch = || Some((vec![0.0; c.u.len()], dc_start(c)));
-    let (x, eval) = short_step(c, options, &step, &hist, x, eval, scratch)?;
+    let (x, mut eval) = short_step(c, options, &step, &hist, x, eval, scratch)?;
     accept(c, &step, &x, &eval, &mut hist);
+    restart(c, &x, &hist, &mut eval);
     short_step(c, options, &step, &hist, &x, &eval, scratch)
 }
 
@@ -267,11 +269,21 @@ pub(crate) fn settle(
             method: Method::BackwardEuler,
         };
         now = step.t;
+        restart(c, x, hist, eval);
         // Starting from scratch would forget the state of a switch.
         (*x, *eval) = short_step(c, options, &step, hist, x, eval, || None)?;
         accept(c, &step, x, eval, hist);
     }
     Ok(now)
+}
+
+/// Set every nonlinear device's evaluation points to start a step from the
+/// accepted solution `x` and its history. The points the last solve ended
+/// at won't do: a switch's hold its state from before that solve.
+fn restart(c: &Circuit, x: &[f64], hist: &[History], eval: &mut [f64]) {
+    for (d, slot, states) in c.nonlinear() {
+        d.eval_from(x, &hist[states], &mut eval[slot]);
+    }
 }
 
 /// Record an accepted step in the history.
