@@ -41,8 +41,7 @@
 //!   the second step checks it too, with the same curvature estimate and the
 //!   first step's length, and if it was too long the run goes back to the breakpoint and retakes it
 //!   shorter. A step whose error exceeds `LTE_RELTOL` of the state's
-//!   magnitude (the largest seen so far, so the tolerance is relative to the
-//!   signal's scale), plus a small absolute floor, is rejected and retried
+//!   reference (below), plus a small absolute floor, is rejected and retried
 //!   with a smaller step; otherwise the next step is sized from the same
 //!   estimate.
 //! - The result is a list of samples that will be read by linear
@@ -50,9 +49,20 @@
 //!   is also accepted only if linear interpolation between its two points is
 //!   accurate for every reported signal: the chord's error, `h^2 / 8 |x''|`
 //!   with `x''` from the last three points of the segment, must stay within
-//!   `INTERP_RELTOL` of the signal's scale. Integration error alone allows
-//!   coarse steps where a non-state signal bends sharply, such as a
+//!   `INTERP_RELTOL` of the signal's reference. Integration error alone
+//!   allows coarse steps where a non-state signal bends sharply, such as a
 //!   current that switches on abruptly.
+//! - The reference both checks measure a voltage's error against is shared by
+//!   voltages of similar size ([`VoltageBins`]). Each is binned by its largest
+//!   magnitude so far: up to `vrefmin` (0.5 V unless the netlist or
+//!   [`crate::Options`] says otherwise), then up to 1, 2, 5, 10, 20, 50 V and
+//!   so on. The reference is the largest magnitude in the bin, over every node
+//!   voltage and voltage state; a voltage moves up a bin as it grows. Judged
+//!   against its own size alone, a node that hasn't switched yet would have
+//!   almost no scale, and its first microvolts of movement would force tiny
+//!   steps on the whole circuit. A current's reference is its own largest
+//!   magnitude so far: circuits' currents span too many decades for one
+//!   minimum to suit them. So is a charge's.
 //! - A step in which a device changes discretely (a switch turning on or
 //!   off, [`spice_devices::Nonlinear::discrete_change`]) is retaken at half
 //!   the length until it is at most `EVENT_RES` of `tmax`, which locates
@@ -80,7 +90,8 @@ use crate::{Integration, Options, SimError, Waveform};
 use spice_devices::{Corner, History, Method, Quantity, Step, Tran};
 use std::collections::BTreeMap;
 
-/// Allowed local truncation error per step, relative to the state's scale.
+/// Allowed local truncation error per step, relative to the state's
+/// reference.
 /// The acceptance tolerance is 2e-3 of full scale for the whole waveform;
 /// errors from hundreds of steps add up, so each step gets far less.
 ///
@@ -103,7 +114,7 @@ const LTE_ABSTOL_I: f64 = 1e-12;
 /// of an integrated transistor to stay under relative control.
 const LTE_ABSTOL_Q: f64 = 1e-20;
 /// Allowed error of linear interpolation between two accepted points,
-/// relative to each reported signal's scale (its largest magnitude so far).
+/// relative to each reported signal's reference.
 const INTERP_RELTOL: f64 = 1e-4;
 /// Absolute floor of the allowed interpolation error: volts for node
 /// voltages, amps for branch currents.
@@ -131,6 +142,68 @@ fn lte_abstol(q: Quantity, options: &Options) -> f64 {
         Quantity::Charge => LTE_ABSTOL_Q,
         // No error control: any error is allowed.
         Quantity::Untracked => f64::INFINITY,
+    }
+}
+
+/// Voltages binned by size, and the largest magnitude in each bin: the
+/// reference that errors of the voltages in it are measured against.
+struct VoltageBins {
+    /// The upper edge of each bin, ascending: `vrefmin`, then 1, 2 and 5
+    /// times powers of ten above it. The last bin has no upper edge in
+    /// effect. Empty when binning is off (`vrefmin` = 0).
+    edges: Vec<f64>,
+    /// The largest magnitude in each bin.
+    largest: Vec<f64>,
+}
+
+impl VoltageBins {
+    fn new(vrefmin: f64) -> VoltageBins {
+        /// Rounding error doesn't move a 5 V signal out of the 5 V bin.
+        const SLACK: f64 = 1.0 + 1e-9;
+        let mut edges = Vec::new();
+        if vrefmin > 0.0 {
+            edges.push(vrefmin * SLACK);
+            // From the absolute tolerance (below it the reference doesn't
+            // matter) to far above any circuit's voltages.
+            for decade in -9..=12 {
+                for m in [1.0, 2.0, 5.0] {
+                    let edge = m * 10f64.powi(decade) * SLACK;
+                    if edge > vrefmin * SLACK * SLACK {
+                        edges.push(edge);
+                    }
+                }
+            }
+        }
+        VoltageBins {
+            largest: vec![0.0; edges.len()],
+            edges,
+        }
+    }
+
+    /// The bin of a voltage whose largest magnitude so far is `peak`, or
+    /// `None` when binning is off.
+    fn bin(&self, peak: f64) -> Option<usize> {
+        let last = self.edges.len().checked_sub(1)?;
+        Some(self.edges.partition_point(|&e| e < peak).min(last))
+    }
+
+    /// Start over with the voltages whose largest magnitudes are `peaks`.
+    fn fill(&mut self, peaks: impl Iterator<Item = f64>) {
+        self.largest.fill(0.0);
+        if self.edges.is_empty() {
+            return;
+        }
+        for peak in peaks {
+            if let Some(b) = self.bin(peak) {
+                self.largest[b] = self.largest[b].max(peak);
+            }
+        }
+    }
+
+    /// The reference of a voltage whose largest magnitude so far is `peak`:
+    /// the largest in its bin, or `peak` itself when binning is off.
+    fn reference(&self, peak: f64) -> f64 {
+        self.bin(peak).map_or(peak, |b| self.largest[b])
     }
 }
 
@@ -309,6 +382,7 @@ pub(crate) fn run(
         .chain(c.u.branches.iter().map(|&(_, k)| (k, INTERP_ABSTOL_I)))
         .collect();
     let mut peak: Vec<f64> = x.iter().map(|v| v.abs()).collect();
+    let mut bins = VoltageBins::new(options.vrefmin);
     let mut next_break = 0;
     let mut h = (tstop / 100.0).min(tstep) / 10.0;
     h = h.min(0.1 * breaks[0]);
@@ -412,6 +486,16 @@ pub(crate) fn run(
             continue;
         }
 
+        // Every voltage's largest magnitude so far, this step included.
+        let node_peaks = (0..c.u.nodes.len()).map(|k| x_new[k].abs().max(peak[k]));
+        let state_peaks = c
+            .states
+            .iter()
+            .enumerate()
+            .filter(|&(_, &q)| q == Quantity::Voltage)
+            .map(|(j, _)| state_value(c, j, &x_new).abs().max(state_peak[j]));
+        bins.fill(node_peaks.chain(state_peaks));
+
         // Local truncation error, as a multiple of what is allowed.
         let mut ratio: f64 = 0.0;
         let points = match method {
@@ -431,7 +515,7 @@ pub(crate) fn run(
                 *slot = t;
             }
             let ts = &ts[..points];
-            for (j, h) in hist.iter().enumerate() {
+            for j in 0..hist.len() {
                 let y_new = state_value(c, j, &x_new);
                 let mut ys = [0.0; MAX_POINTS];
                 ys[0] = y_new;
@@ -447,8 +531,12 @@ pub(crate) fn run(
                         step * step * (step + p) * (step + p) / (2.0 * step + p) * dd
                     }
                 };
-                let scale = y_new.abs().max(h.y.abs()).max(state_peak[j]);
-                let allowed = lte_reltol * scale + lte_abstol(c.states[j], options);
+                let peak = y_new.abs().max(state_peak[j]);
+                let reference = match c.states[j] {
+                    Quantity::Voltage => bins.reference(peak),
+                    Quantity::Current | Quantity::Charge | Quantity::Untracked => peak,
+                };
+                let allowed = lte_reltol * reference + lte_abstol(c.states[j], options);
                 ratio = ratio.max(lte / allowed);
                 if let Some(h1) = first {
                     first_ratio = first_ratio.max(h1 * h1 * dd / allowed);
@@ -508,8 +596,14 @@ pub(crate) fn run(
                 let dd = divided_difference(&[t_new, t1, t0], &[x_new[k], x1[k], x0[k]]);
                 // x'' = 2 dd, and the chord's largest error is h^2/8 |x''|.
                 let err = step * step / 4.0 * dd.abs();
-                let scale = x_new[k].abs().max(peak[k]);
-                interp = interp.max(err / (INTERP_RELTOL * scale + abstol));
+                let peak = x_new[k].abs().max(peak[k]);
+                // Node voltages come before branch currents.
+                let reference = if k < c.u.nodes.len() {
+                    bins.reference(peak)
+                } else {
+                    peak
+                };
+                interp = interp.max(err / (INTERP_RELTOL * reference + abstol));
             }
             if interp > 0.0 {
                 factor = factor.min(SAFETY * interp.powf(-0.5));
@@ -654,4 +748,67 @@ pub(crate) fn run(
         voltages,
         currents,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VoltageBins;
+
+    fn bins(vrefmin: f64, peaks: &[f64]) -> VoltageBins {
+        let mut b = VoltageBins::new(vrefmin);
+        b.fill(peaks.iter().copied());
+        b
+    }
+
+    #[test]
+    fn a_voltage_is_judged_against_the_largest_in_its_bin() {
+        // 1 mV is the largest below 0.5 V, so it is the reference there.
+        let b = bins(
+            0.5,
+            &[0.0, 1e-6, 1e-3, 1.6, 1.8, 3.3, 5.000000000000001, 12.0],
+        );
+        for (peak, want) in [
+            (0.0, 1e-3),
+            (1e-6, 1e-3),
+            (1e-3, 1e-3),
+            (1.6, 1.8),
+            (1.8, 1.8),
+            (3.3, 5.000000000000001),
+            (12.0, 12.0),
+        ] {
+            assert_eq!(b.reference(peak), want, "{peak}");
+        }
+        // Once the 1 mV signal has grown to 1.7 V it is in the 2 V bin, and
+        // the 1 uV one is on its own.
+        let b = bins(0.5, &[0.0, 1e-6, 1.7, 1.8]);
+        assert_eq!(b.reference(1.7), 1.8);
+        assert_eq!(b.reference(1e-6), 1e-6);
+    }
+
+    #[test]
+    fn bin_edges_are_1_2_5_above_the_minimum() {
+        // Two voltages share a bin exactly when no edge lies between them.
+        for (vrefmin, a, b, same) in [
+            (0.5, 0.01, 0.5, true),
+            (0.5, 0.5, 0.51, false),
+            (0.5, 0.51, 1.0, true),
+            (0.5, 1.0, 1.01, false),
+            (0.5, 2.0, 2.01, false),
+            (0.5, 5.0, 5.01, false),
+            (0.5, 21.0, 50.0, true),
+            (0.5, 50.0, 51.0, false),
+            (0.01, 0.01, 0.011, false),
+            (0.01, 0.021, 0.05, true),
+            (0.3, 0.2, 0.3, true),
+            (0.3, 0.31, 0.5, true),
+            (7.0, 1e-3, 7.0, true),
+            (7.0, 7.1, 10.0, true),
+        ] {
+            let shared = bins(vrefmin, &[a, b]).reference(a) == b;
+            assert_eq!(shared, same, "vrefmin {vrefmin}: {a} and {b}");
+        }
+        // 0 turns binning off.
+        let b = bins(0.0, &[1e-3, 0.4]);
+        assert_eq!((b.reference(1e-3), b.reference(0.0)), (1e-3, 0.0));
+    }
 }

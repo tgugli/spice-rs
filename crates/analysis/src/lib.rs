@@ -220,6 +220,14 @@ pub struct Options {
     /// The highest order the transient integrates at (`maxord`); orders
     /// above 2 aren't used.
     pub max_order: usize,
+    /// The upper edge of the lowest bin of voltages in transient step
+    /// control, in volts. Voltages are binned by their largest magnitude so
+    /// far, and judged against the largest in their bin; above this one the
+    /// bins end at 1, 2 and 5 times powers of ten. Lower it for circuits
+    /// where voltages well below the default of 0.5 V matter next to others
+    /// near it; 0 judges every voltage against its own size. The netlist's
+    /// `.options vrefmin` replaces it, in either direction.
+    pub vrefmin: f64,
 }
 
 /// A transient integration method, as `.options method=` names it.
@@ -253,6 +261,7 @@ impl Default for Options {
             source_stepping: true,
             method: Integration::Trapezoidal,
             max_order: 2,
+            vrefmin: 0.5,
         }
     }
 }
@@ -265,7 +274,7 @@ pub fn run(netlist: &Netlist) -> Result<Vec<AnalysisResult>, SimError> {
 }
 
 /// [`run`] with explicit [`Options`], which the netlist's own `.options` can
-/// tighten or extend but not loosen.
+/// tighten or extend but not loosen, except `vrefmin`, which they replace.
 pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResult>, SimError> {
     let options = &options::apply(&netlist.options, options)?;
     let circuit = Circuit::compile(netlist)?;
@@ -1588,5 +1597,66 @@ mod tests {
             };
             assert!((vc[k] - want).abs() < 1e-9, "t={t:e}: {} vs {want}", vc[k]);
         }
+    }
+
+    /// A 1.8 V ramp through `n` RC sections, whose far nodes barely move.
+    fn rc_chain(n: usize, card: &str) -> String {
+        let mut s = String::from("t\nV0 n0 0 PULSE(0 1.8 10p 50p 50p 1n)\n");
+        for k in 1..=n {
+            s += &format!("R{k} n{} n{k} 1k\nC{k} n{k} 0 10f\n", k - 1);
+        }
+        s + card + "\n.tran 10p 1n\n.end\n"
+    }
+
+    #[test]
+    fn quiet_nodes_do_not_set_the_transient_step() {
+        let points = |n, card| {
+            tran(&rc_chain(n, card), &Options::default())
+                .unwrap()
+                .time
+                .len()
+        };
+        // Judged against its own size, every further node adds steps as its
+        // first microvolts arrive; with a minimum reference it doesn't.
+        let (own, binned) = (points(60, ".options vrefmin=0"), points(60, ""));
+        assert!(2 * binned < own, "{binned} points, {own} without bins");
+        assert!(binned <= points(10, "") * 11 / 10, "grows with size");
+    }
+
+    #[test]
+    fn small_signals_are_judged_with_others_in_their_bin() {
+        // A step of `big` volts divided down to 1 mV, then an RC of 0.1 ms
+        // (as long as the largest step allowed): the closed form is
+        // 1 - exp(-t/RC). The source's current, which has its own reference,
+        // is nearly all the divider's, so it doesn't see the RC.
+        let error = |big: f64, card: &str, options: &Options| {
+            let src = format!(
+                "t\nV1 in 0 PULSE(0 {big} 0 1n)\nR1 in mid {}\nR2 mid 0 1\n\
+                 R3 mid out 1meg\nC1 out 0 100p\n{card}\n\
+                 .tran 0.1m 5m\n.end\n",
+                big / 1e-3 - 1.0
+            );
+            let w = tran(&src, options).unwrap();
+            w.time
+                .iter()
+                .zip(&w.voltages["out"])
+                .filter(|(t, _)| **t > 1e-9)
+                .map(|(t, v)| (v / 1e-3 - (1.0 - (-(t - 0.5e-9) / 1e-4).exp())).abs())
+                .fold(0.0, f64::max)
+        };
+        let default = Options::default();
+        // 1 V is in another bin, so 1 mV is judged against itself.
+        assert!(error(1.0, "", &default) < 1e-4);
+        // 0.4 V shares the lowest bin with it, until vrefmin parts them.
+        let shared = error(0.4, "", &default);
+        let parted = error(0.4, ".options vrefmin=1m", &default);
+        assert!(parted < 1e-4 && shared > 3.0 * parted, "{shared}, {parted}");
+        // The API sets the same thing, and the netlist's card replaces it.
+        let o = Options {
+            vrefmin: 1e-3,
+            ..Options::default()
+        };
+        assert_eq!(error(0.4, "", &o), parted);
+        assert_eq!(error(0.4, ".options vrefmin=0.5", &o), shared);
     }
 }
