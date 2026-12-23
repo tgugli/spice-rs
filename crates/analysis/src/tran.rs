@@ -18,7 +18,10 @@
 //! - Every device's corner ([`spice_devices::Device::breakpoints`]) is a
 //!   breakpoint, hit exactly. The first two steps of the run and after each
 //!   breakpoint use backward Euler, whose damping keeps the trapezoidal rule
-//!   from ringing on the corner; every other step is trapezoidal.
+//!   from ringing on the corner; every other step is trapezoidal, or
+//!   second-order Gear with `.options method=gear`. With `maxord=1` every
+//!   step is backward Euler. A `maxord` above 2 is met by order 2: it is a
+//!   bound, and the error control, not the order, sets the accuracy.
 //! - Where a source jumps ([`spice_devices::Corner::jump`]), the run lands
 //!   on the breakpoint with the value from before the jump, then crosses it
 //!   in a step too short to see (`initial::settle`) and starts the next
@@ -30,7 +33,8 @@
 //!   variable ([`spice_devices::Reactive::states`]) is estimated from divided
 //!   differences of the accepted points since the last breakpoint
 //!   (`h^2 |y[3 points]|` for backward Euler, `h^3 / 2 |y[4 points]|` for
-//!   trapezoidal, the leading error terms). Nothing from before a
+//!   trapezoidal, `h^2 (h + p)^2 / (2 h + p) |y[4 points]|` for Gear after a
+//!   step of `p`, the leading error terms). Nothing from before a
 //!   breakpoint is used: a state's derivative can jump at a corner (a state
 //!   pinned to a driven node follows that node's slope). The first step
 //!   after a breakpoint has too few points for an estimate of its own, so
@@ -66,7 +70,7 @@
 use crate::circuit::Circuit;
 use crate::initial::{self, Start};
 use crate::newton::{self, NewtonError};
-use crate::{Options, SimError, Waveform};
+use crate::{Integration, Options, SimError, Waveform};
 use spice_devices::{Corner, History, Method, Quantity, Step, Tran};
 use std::collections::BTreeMap;
 
@@ -89,6 +93,9 @@ const LTE_RELTOL: f64 = 1e-6;
 /// volts for voltage states, amps for current states.
 const LTE_ABSTOL_V: f64 = 1e-9;
 const LTE_ABSTOL_I: f64 = 1e-12;
+/// The same for charges, C: 1 nV on 10 pF, small enough for the femtofarads
+/// of an integrated transistor to stay under relative control.
+const LTE_ABSTOL_Q: f64 = 1e-20;
 /// Allowed error of linear interpolation between two accepted points,
 /// relative to each reported signal's scale (its largest magnitude so far).
 const INTERP_RELTOL: f64 = 1e-4;
@@ -115,6 +122,9 @@ fn lte_abstol(q: Quantity, options: &Options) -> f64 {
     match q {
         Quantity::Voltage => LTE_ABSTOL_V.min(options.vntol),
         Quantity::Current => LTE_ABSTOL_I.min(options.abstol),
+        Quantity::Charge => LTE_ABSTOL_Q,
+        // No error control: any error is allowed.
+        Quantity::Untracked => f64::INFINITY,
     }
 }
 
@@ -286,11 +296,6 @@ pub(crate) fn run(
     };
 
     while t < tstop {
-        let method = if seg_t.len() < 3 {
-            Method::BackwardEuler
-        } else {
-            Method::Trapezoidal
-        };
         // Fit the step to the next breakpoint: land on it, or split the gap
         // evenly rather than leave a sliver.
         let bp = breaks[next_break];
@@ -312,6 +317,15 @@ pub(crate) fn run(
         }
         let t_new = if hits { bp } else { t + step };
         let step = t_new - t;
+        // The segment's last step, once there are the points for a
+        // second-order step (all since the last breakpoint).
+        let h_prev = (seg_t.len() >= 3).then(|| seg_t[seg_t.len() - 1] - seg_t[seg_t.len() - 2]);
+        let method = match (h_prev, options.method) {
+            _ if options.max_order < 2 => Method::BackwardEuler,
+            (None, _) => Method::BackwardEuler,
+            (Some(_), Integration::Trapezoidal) => Method::Trapezoidal,
+            (Some(p), Integration::Gear) => Method::Gear2 { ratio: step / p },
+        };
 
         let step_info = Step {
             tran,
@@ -344,6 +358,7 @@ pub(crate) fn run(
             dc_hint: false,
             tol: options.newton_tolerances(),
             damping: false,
+            charges: Some((&step_info, &hist)),
         };
         match newton::solve(c, &lin, &mut x_new, &mut eval, &params) {
             Ok(_) => {}
@@ -376,7 +391,7 @@ pub(crate) fn run(
         let mut ratio: f64 = 0.0;
         let points = match method {
             Method::BackwardEuler => 3,
-            Method::Trapezoidal => 4,
+            Method::Trapezoidal | Method::Gear2 { .. } => 4,
         };
         // The second step after a breakpoint also judges the first, whose
         // length is `first`.
@@ -402,6 +417,10 @@ pub(crate) fn run(
                 let lte = match method {
                     Method::BackwardEuler => step * step * dd,
                     Method::Trapezoidal => step * step * step / 2.0 * dd,
+                    Method::Gear2 { ratio } => {
+                        let p = step / ratio;
+                        step * step * (step + p) * (step + p) / (2.0 * step + p) * dd
+                    }
                 };
                 let scale = y_new.abs().max(h.y.abs()).max(state_peak[j]);
                 let allowed = lte_reltol * scale + lte_abstol(c.states[j], options);
@@ -432,7 +451,7 @@ pub(crate) fn run(
         }
         let order = match method {
             Method::BackwardEuler => 1.0,
-            Method::Trapezoidal => 2.0,
+            Method::Trapezoidal | Method::Gear2 { .. } => 2.0,
         };
         // The step that would have met the tolerance with the safety margin.
         let mut factor = if ratio > 0.0 {

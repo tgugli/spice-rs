@@ -27,15 +27,16 @@
 //! far:
 //! - the DC operating point, by one linear solve for linear circuits and
 //!   Newton-Raphson otherwise (see the `newton` module for damping,
-//!   limiting and the convergence test). Internal nodes that devices add
-//!   are not reported;
-//! - the DC sweep (`.dc`) of an independent source or a resistor, or of
-//!   two of them nested, one operating point per sweep value, each started
-//!   from the previous one (see the `sweep` module);
+//!   limiting and the convergence test), with gmin stepping and then source
+//!   stepping where that fails (the `stepping` module). Internal nodes that
+//!   devices add are not reported;
+//! - the DC sweep (`.dc`) of an independent source, a resistor or the
+//!   temperature, or of two of them nested, one operating point per sweep
+//!   value, each started from the previous one (see the `sweep` module);
 //! - small-signal AC (`.ac`), linearized at the operating point;
 //! - transient (`.tran`), backward Euler after each breakpoint and
-//!   trapezoidal otherwise, under local truncation error and interpolation
-//!   error step control (see the `tran` module);
+//!   trapezoidal or second-order Gear otherwise, under local truncation
+//!   error and interpolation error step control (see the `tran` module);
 //! - `.nodeset`, `.ic` and `uic` (see the `initial` module).
 
 mod ac;
@@ -45,6 +46,7 @@ mod initial;
 mod measure;
 mod newton;
 mod options;
+mod stepping;
 mod sweep;
 mod table;
 mod tran;
@@ -83,13 +85,14 @@ pub struct OpPoint {
 }
 
 /// DC sweep result (`.dc`): one operating point per sweep value. `values`
-/// are the swept element's values, exactly as ngspice steps them (see
+/// are the swept element's values, or the temperatures in °C, exactly as
+/// ngspice steps them (see
 /// [`spice_netlist::DcSweep::points`]), and every signal has one entry per
 /// value. For a nested sweep, `source` and `values` are the inner sweep's,
 /// repeated for each value of the outer one, as ngspice reports them.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DcSweep {
-    /// Lowercase name of the swept element (`v1`, `i1`, `r1`).
+    /// Lowercase name of the swept element (`v1`, `i1`, `r1`), or `temp`.
     pub source: String,
     pub values: Vec<f64>,
     pub voltages: BTreeMap<String, Vec<f64>>,
@@ -98,8 +101,12 @@ pub struct DcSweep {
 
 impl DcSweep {
     /// The name ngspice gives the sweep's scale: `v-sweep` for a voltage
-    /// source, `i-sweep` for a current source, `res-sweep` for a resistor.
+    /// source, `i-sweep` for a current source, `res-sweep` for a resistor,
+    /// `temp-sweep` for the temperature.
     pub fn scale_name(&self) -> String {
+        if self.source == spice_netlist::SWEEP_TEMPERATURE {
+            return "temp-sweep".into();
+        }
         match self.source.chars().next() {
             Some('r') => "res-sweep".into(),
             letter => format!("{}-sweep", letter.unwrap_or('v')),
@@ -201,6 +208,24 @@ pub struct Options {
     pub vntol: f64,
     /// The absolute current tolerance asked for (`.options abstol`), A.
     pub abstol: f64,
+    /// Whether a DC operating point that Newton-Raphson doesn't reach
+    /// directly is looked for by gmin stepping (`gminsteps` above 0).
+    pub gmin_stepping: bool,
+    /// Whether it is then looked for by source stepping (`srcsteps` above
+    /// 0).
+    pub source_stepping: bool,
+    /// The transient's second-order formula (`method`).
+    pub method: Integration,
+    /// The highest order the transient integrates at (`maxord`); orders
+    /// above 2 aren't used.
+    pub max_order: usize,
+}
+
+/// A transient integration method, as `.options method=` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Integration {
+    Trapezoidal,
+    Gear,
 }
 
 impl Options {
@@ -223,6 +248,10 @@ impl Default for Options {
             reltol: f64::INFINITY,
             vntol: f64::INFINITY,
             abstol: f64::INFINITY,
+            gmin_stepping: true,
+            source_stepping: true,
+            method: Integration::Trapezoidal,
+            max_order: 2,
         }
     }
 }
@@ -310,7 +339,8 @@ pub(crate) fn dc_start(c: &Circuit) -> Vec<f64> {
 }
 
 /// One DC Newton solve of the circuit with linear stamps `lin`, from the
-/// guess `x` and evaluation points `eval`, which receive the answer. A
+/// guess `x` and evaluation points `eval`, which receive the answer, with no
+/// fallback (see [`stepping::dc_solve`]). Returns the iterations it took. A
 /// failure names `context` (for solver errors, "in the DC operating point")
 /// and `analysis` (for non-convergence, "op").
 pub(crate) fn dc_newton(
@@ -321,16 +351,17 @@ pub(crate) fn dc_newton(
     options: &Options,
     context: &str,
     analysis: &str,
-) -> Result<(), SimError> {
+) -> Result<usize, SimError> {
     let params = newton::Params {
         max_iterations: options.dc_max_iterations,
         context,
         dc_hint: true,
         tol: options.newton_tolerances(),
         damping: true,
+        charges: None,
     };
     match newton::solve(c, lin, x, eval, &params) {
-        Ok(_) => Ok(()),
+        Ok(iterations) => Ok(iterations),
         Err(NewtonError::Solve(e)) => Err(e),
         Err(NewtonError::NoConvergence { iterations, detail }) => Err(SimError::NoConvergence {
             analysis: analysis.into(),
@@ -586,6 +617,7 @@ mod tests {
         let d = spice_devices::Diode {
             is: 2.52e-9,
             n: 1.752,
+            vt: spice_devices::thermal_voltage(),
             gmin: spice_devices::GMIN,
         };
         assert!((d.eval(vj).0 - i).abs() <= 1e-9 * i, "{r:?}");
@@ -788,6 +820,7 @@ mod tests {
         let gd = spice_devices::Diode {
             is: 1e-14,
             n: 1.0,
+            vt: spice_devices::thermal_voltage(),
             gmin: spice_devices::GMIN,
         }
         .eval(vd)
@@ -926,6 +959,43 @@ mod tests {
     }
 
     #[test]
+    fn tran_methods_agree_and_maxord_1_is_first_order() {
+        // An underdamped RLC step under each method: the same waveform
+        // within the error control, by different steps.
+        let run = |options: &str| {
+            let src = format!(
+                "t\n{options}\nV1 in 0 PULSE(0 1 10u 1u 1u 1 2)\nR1 in a 10\n\
+                 L1 a b 1m\nC1 b 0 1u\n.tran 0.5u 1m\n.end\n"
+            );
+            tran(&src, &Options::default()).unwrap()
+        };
+        let (trap, gear) = (run(""), run(".options method=gear"));
+        assert_ne!(trap.time, gear.time);
+        let first = run(".options method=gear maxord=1");
+        assert_eq!(first.time, run(".options maxord=1").time);
+        assert_eq!(gear.time, run(".options method=gear maxord=5").time);
+        // The exact response to a step at the middle of the edge.
+        let (alpha, w0) = (10.0 / 2e-3, 1.0 / (1e-3f64 * 1e-6).sqrt());
+        let wd = (w0 * w0 - alpha * alpha).sqrt();
+        // First order gathers more error from the same bound on each step.
+        for (name, w, tol) in [
+            ("trap", &trap, 1e-3),
+            ("gear", &gear, 1e-3),
+            ("euler", &first, 1e-2),
+        ] {
+            for (t, v) in w.time.iter().zip(&w.voltages["b"]) {
+                let t = t - 10.5e-6;
+                if t < 1e-6 {
+                    continue;
+                }
+                let ring = (wd * t).cos() + alpha / wd * (wd * t).sin();
+                let want = 1.0 - (-alpha * t).exp() * ring;
+                assert!((v - want).abs() < tol, "{name} at {t:e}: {v} vs {want}");
+            }
+        }
+    }
+
+    #[test]
     fn a_slow_control_switches_at_its_threshold_crossing() {
         // The control ramps through the switch's thresholds in the middle of
         // a time step, with no breakpoint there: up through VT + VH = 1.213 V
@@ -956,6 +1026,77 @@ mod tests {
             };
             assert!((v - want).abs() <= 1.5e-4, "t={t:e}: {v} vs {want}");
         }
+    }
+
+    #[test]
+    fn source_parameters_are_refused_where_they_mean_nothing() {
+        for (source, param) in [
+            ("V1 a 0 PWL(0 0 1u 1) m=2", "parameter m "),
+            ("V1 a 0 PULSE(0 1) td=1u", "parameter td "),
+            ("I1 a 0 PULSE(0 1) td=1u", "parameter td "),
+        ] {
+            let e = op(&format!("t\n{source}\nR1 a 0 1k\n.op\n.end\n")).unwrap_err();
+            let e = e.to_string();
+            assert!(e.contains(param) && e.contains("line 2"), "{source}: {e}");
+        }
+    }
+
+    #[test]
+    fn dc_sweep_nests_the_temperature() {
+        // 1 mA through R (1 + 0.001 (T - 27)), with T as either sweep.
+        let src = |sweeps: &str| format!("t\nI1 0 a 1m\nR1 a 0 1k tc1=1m\n.dc {sweeps}\n.end\n");
+        for (sweeps, scale, want) in [
+            (
+                "r1 1k 2k 1k temp 27 127 100",
+                "res-sweep",
+                [1.0, 2.0, 1.1, 2.2],
+            ),
+            (
+                "temp 27 127 100 r1 1k 2k 1k",
+                "temp-sweep",
+                [1.0, 1.1, 2.0, 2.2],
+            ),
+        ] {
+            let s = dc(&src(sweeps), &Options::default()).unwrap();
+            assert_eq!(s.scale_name(), scale);
+            assert_eq!(s.voltages["a"].len(), 4);
+            for (got, want) in s.voltages["a"].iter().zip(want) {
+                assert!((got - want).abs() < 1e-12, "{sweeps}: {s:?}");
+            }
+        }
+        let e = dc(&src("r1 1k 2k 1k temp -300 0 100"), &Options::default()).unwrap_err();
+        assert!(e.to_string().contains("not above absolute zero"), "{e}");
+    }
+
+    #[test]
+    fn dc_sweep_of_the_temperature() {
+        // R2 rises by 0.1 %/K from 27 C, R3's own temperature doesn't move,
+        // and the .op that follows is back at the circuit's temperature.
+        let n = spice_netlist::parse(
+            "t\n.temp 127\nI1 0 a 1m\nR2 a 0 1k tc1=1m\nI2 0 b 1m\n\
+             R3 b 0 1k tc1=1m temp=77\n.dc temp -73 127 100\n.op\n.end\n",
+        )
+        .unwrap();
+        match &run(&n).unwrap()[..] {
+            [AnalysisResult::Dc(s), AnalysisResult::Op(op)] => {
+                assert_eq!(s.scale_name(), "temp-sweep");
+                assert_eq!(s.values, [-73.0, 27.0, 127.0]);
+                for (got, want) in s.voltages["a"].iter().zip([0.9, 1.0, 1.1]) {
+                    assert!((got - want).abs() < 1e-12, "{s:?}");
+                }
+                for got in &s.voltages["b"] {
+                    assert!((got - 1.05).abs() < 1e-12, "{s:?}");
+                }
+                assert!((op.voltages["a"] - 1.1).abs() < 1e-12, "{op:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let e = dc(
+            "t\nI1 0 a 1m\nR1 a 0 1k\n.dc temp -300 0 100\n.end\n",
+            &Options::default(),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("not above absolute zero"), "{e}");
     }
 
     #[test]

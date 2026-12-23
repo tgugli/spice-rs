@@ -1,18 +1,20 @@
-//! `Lxxx n1 n2 value [ic=amps]`: a linear inductor.
+//! `Lxxx n1 n2 value [ic=amps] [m=..]`: a linear inductor.
 //!
-//! Supported input: two nodes, an inductance and an initial current. No
-//! model, other parameters or flags. As in SPICE, `ic=` is used only by a
-//! transient run with `uic`; without it the run starts from the operating
-//! point. Its current is a branch unknown, reported as `i(lxxx)`.
+//! Supported input: two nodes, an inductance, an initial current (of all the
+//! copies together), and `m=`, the number of copies in parallel (1 by
+//! default), which divides the inductance. No model, other parameters or
+//! flags. As in SPICE, `ic=` is used only by a transient run with `uic`;
+//! without it the run starts from the operating point. Its current is a
+//! branch unknown, reported as `i(lxxx)`.
 //!
 //! - DC: a short circuit (a 0 V source).
 //! - AC: `v(a) - v(b) - jωL i = 0` in its branch.
 //! - Transient: its current is a state variable; each step is the
-//!   companion model of [`companion`], a Thevenin branch.
+//!   companion model of [`Step::companion`], a Thevenin branch.
 
-use crate::device::{reject_extras, voltage};
+use crate::device::{voltage, Extras};
 use crate::{
-    ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Method, Node, Nonlinear, Quantity,
+    ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Quantity,
     Reactive, Step, Tran, Unknowns,
 };
 use spice_mna::System;
@@ -29,36 +31,25 @@ pub struct Inductor {
     ic: Option<f64>,
 }
 
+/// Element `e`'s inductance, H: the value over the number of copies in
+/// parallel. The mutual inductances of [`crate::mutual`] are relative to
+/// this one.
+pub(crate) fn inductance(e: &Element) -> Result<f64, DeviceError> {
+    let mut x = Extras::new(e, 1);
+    let m = x.multiplier()?;
+    x.finish()?;
+    Ok(e.card.values[0] / m)
+}
+
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
-    reject_extras(e, 1)?;
     Ok(Box::new(Inductor {
         name: e.name.clone(),
         a: b.node(&e.card.nodes[0]),
         b: b.node(&e.card.nodes[1]),
         k: usize::MAX,
-        henries: e.card.values[0],
+        henries: inductance(e)?,
         ic: e.card.ic.first().copied(),
     }))
-}
-
-/// An inductor of `henries` over a step of `h`, from current `i_prev`
-/// and voltage `v_prev` at the previous time point. Returns
-/// `(ohms, volts)` with `v - ohms * i = volts` at the new time point, for
-/// [`crate::thevenin_branch`].
-///
-/// Backward Euler: `v = L (i - i_prev) / h`.
-/// Trapezoidal: `(v + v_prev) / 2 = L (i - i_prev) / h`.
-pub fn companion(henries: f64, h: f64, method: Method, i_prev: f64, v_prev: f64) -> (f64, f64) {
-    match method {
-        Method::BackwardEuler => {
-            let r = henries / h;
-            (r, -r * i_prev)
-        }
-        Method::Trapezoidal => {
-            let r = 2.0 * henries / h;
-            (r, -r * i_prev - v_prev)
-        }
-    }
 }
 
 impl Device for Inductor {
@@ -108,7 +99,7 @@ impl Device for Inductor {
         hist: &[History],
         out: &mut Vec<Lin>,
     ) -> Result<(), DeviceError> {
-        let (ohms, volts) = companion(self.henries, step.h, step.method, hist[0].y, hist[0].dy);
+        let (ohms, volts) = step.companion(self.henries, &hist[0]);
         out.push(Lin::Branch {
             pos: self.a,
             neg: self.b,
@@ -142,6 +133,7 @@ impl Reactive for Inductor {
         hist[0] = History {
             y: self.state(0, x),
             dy: voltage(x, self.a, self.b),
+            ..hist[0]
         };
     }
 }
@@ -152,15 +144,6 @@ mod tests {
     use crate::testing::bench;
     use crate::DcMode;
     use spice_mna::solve;
-
-    #[test]
-    fn companion_is_exact_for_a_ramp() {
-        // i = 2 t through L = 3 gives v = 6: v - ohms i = volts.
-        for m in [Method::BackwardEuler, Method::Trapezoidal] {
-            let (r, vv) = companion(3.0, 0.5, m, 2.0 * 1.0, 6.0);
-            assert!((6.0 - r * (2.0 * 1.5) - vv).abs() < 1e-14, "{m:?}");
-        }
-    }
 
     #[test]
     fn divider_through_an_inductor() {

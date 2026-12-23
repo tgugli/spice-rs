@@ -51,6 +51,14 @@ src_pwl_repeat
 src_sffm
 tran_tstart
 uic
+dc_temp
+device_temp
+gear
+gmin_stepping
+inst_temp
+res_tc
+source_stepping
+temp
 options
 
 # Phase 6.

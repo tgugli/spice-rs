@@ -17,6 +17,7 @@
 //!   SPICE's for SFFM; see the `waveform` module); every corner
 //!   is a breakpoint. A negative delay is refused.
 
+use crate::device::reject_extras;
 use crate::waveform::{dc_mode_value, phasor, Wave};
 use crate::{
     ac, Ac, Bind, Build, Corner, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive,
@@ -35,6 +36,7 @@ pub struct VoltageSource {
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
+    reject_extras(e, 0)?;
     Ok(Box::new(VoltageSource {
         name: e.name.clone(),
         pos: b.node(&e.card.nodes[0]),

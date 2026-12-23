@@ -1,7 +1,7 @@
 //! The DC sweep (`.dc name start stop incr [name2 start2 stop2 incr2]`): a
 //! DC operating point at each value of one independent source or resistor,
-//! for each value of an optional second one, as ngspice's `dctrcurv.c`
-//! computes it.
+//! or of the circuit's temperature (`.dc temp`, °C), for each value of an
+//! optional second one, as ngspice's `dctrcurv.c` computes it.
 //!
 //! - The sweep values are [`spice_netlist::DcSweep::points`]: exactly
 //!   ngspice's, accumulated one `incr` at a time.
@@ -9,30 +9,36 @@
 //!   value (also when the source has no DC value of its own, only a
 //!   transient function), and every other source takes its `.op` value. A
 //!   swept resistor's resistance is replaced; a sweep that takes it to
-//!   exactly zero is refused, as a zero resistance is anywhere.
+//!   exactly zero is refused, as a zero resistance is anywhere. A swept
+//!   temperature replaces `.options temp`, so a device with its own `temp=`
+//!   keeps that.
 //! - The first point is solved from scratch, as `.op` is. Each later point
 //!   starts its Newton iteration from the previous point's solution and
 //!   evaluation points (ngspice's continuation). If that fails, the point
-//!   is solved again from scratch, as ngspice falls back to a
-//!   full operating point; if that fails too, the sweep fails with an error
-//!   that names the sweep value. Each point must pass the same convergence
-//!   test as `.op`, so where it starts from changes only how many
-//!   iterations it takes, not the answer (unless the circuit has several).
+//!   is solved again from scratch, as ngspice falls back to a full
+//!   operating point (gmin and source stepping included); if that fails too,
+//!   the sweep fails with an error that names the sweep value. Each point
+//!   must pass the same convergence test as `.op`, so where it starts from
+//!   changes only how many iterations it takes, not the answer (unless the
+//!   circuit has several).
 //! - A nested sweep runs the first (inner) one in full at each value of the
 //!   second, starting from scratch each time, as ngspice does.
 
 use crate::circuit::Circuit;
 use crate::{dc_newton, initial, op_point, DcSweep, Options, SimError};
-use spice_devices::DcMode;
-use spice_netlist::Netlist;
+use spice_devices::{DcMode, ZERO_CELSIUS};
+use spice_netlist::{Netlist, OptionValue, SWEEP_TEMPERATURE};
 
-/// What a sweep changes: an element, by its index in the netlist.
+/// What a sweep changes: an element, by its index in the netlist, or the
+/// temperature.
 #[derive(Debug, Clone, Copy)]
 enum Target {
     /// The DC value of an independent source.
     Source(usize),
     /// The resistance of a resistor.
     Resistor(usize),
+    /// The circuit's temperature, °C.
+    Temperature,
 }
 
 impl Target {
@@ -44,6 +50,13 @@ impl Target {
             })
         };
         let name = &sweep.source;
+        if name == SWEEP_TEMPERATURE {
+            let values = points(sweep)?;
+            return match values.iter().find(|t| **t <= -ZERO_CELSIUS) {
+                Some(t) => error(format!(".dc temp: {t} C is not above absolute zero")),
+                None => Ok(Target::Temperature),
+            };
+        }
         let Some(index) = netlist.elements.iter().position(|e| &e.name == name) else {
             return error(format!(".dc: no element named {name}"));
         };
@@ -66,8 +79,20 @@ impl Target {
                     .dc = Some(value)
             }
             Target::Resistor(i) => netlist.elements[i].card.values[0] = value,
+            Target::Temperature => {
+                netlist
+                    .options
+                    .insert(SWEEP_TEMPERATURE.into(), OptionValue::Number(value));
+            }
         }
     }
+}
+
+fn points(sweep: &spice_netlist::DcSweep) -> Result<Vec<f64>, SimError> {
+    sweep.points().map_err(|message| SimError::Netlist {
+        line: sweep.line,
+        message,
+    })
 }
 
 pub(crate) fn run(
@@ -75,12 +100,6 @@ pub(crate) fn run(
     sweep: &spice_netlist::DcSweep,
     options: &Options,
 ) -> Result<DcSweep, SimError> {
-    let points = |s: &spice_netlist::DcSweep| {
-        s.points().map_err(|message| SimError::Netlist {
-            line: s.line,
-            message,
-        })
-    };
     let values = points(sweep)?;
     let target = Target::find(netlist, sweep)?;
     // The outer sweep's points, or one pass without one.
@@ -131,7 +150,7 @@ pub(crate) fn run(
                     .and_then(|(mut x, mut eval)| {
                         dc_newton(&c, &lin, &mut x, &mut eval, options, &context, &analysis)
                             .ok()
-                            .map(|()| (x, eval))
+                            .map(|_| (x, eval))
                     });
                 let solution = match continued {
                     Some(s) => s,

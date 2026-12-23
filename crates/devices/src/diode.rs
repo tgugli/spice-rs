@@ -1,14 +1,24 @@
 //! `Dxxx anode cathode model [ic=vd]` with `.model name D(IS= N= RS=)`: a junction
 //! diode.
 //!
-//! Supported input: two nodes, a model name and `ic=`, the junction voltage
-//! a transient run with `uic` starts from (unused otherwise, as in SPICE);
-//! no area, other parameters or flags. The model takes `IS` (saturation current, A, default 1e-14,
+//! Supported input: two nodes, a model name, `ic=`, the junction voltage a
+//! transient run with `uic` starts from (unused otherwise, as in SPICE), and
+//! `temp=` or `dtemp=` (the diode's temperature, °C, or its difference from
+//! the circuit's); no area, other parameters or flags. The model takes `IS`
+//! (saturation current, A, default 1e-14,
 //! positive), `N` (emission coefficient, default 1, positive) and `RS`
-//! (series resistance, ohms, default 0, not negative); any other model
-//! parameter is refused.
+//! (series resistance, ohms, default 0, not negative), and for its
+//! temperature dependence `TNOM` (or `TREF`; the parameters' temperature,
+//! °C, default `.options tnom`), `EG` (activation energy, eV, default 1.11,
+//! not negative), `XTI` (exponent of `IS`, default 3) and `TRS1` (or `TRS`)
+//! and `TRS2` (coefficients of `RS`, 1/K and 1/K², default 0); any other
+//! model parameter is refused.
 //!
-//! The junction is `i = IS (exp(v / (N vt)) - 1) + GMIN v` at 27 °C down to
+//! At temperature `T`, as ngspice has it, `IS` is multiplied by
+//! `exp((T / TNOM - 1) EG / (N vt)) (T / TNOM)^(XTI / N)` and `RS` by `1 +
+//! TRS1 (T - TNOM) + TRS2 (T - TNOM)²`.
+//!
+//! The junction is `i = IS (exp(v / (N vt)) - 1) + GMIN v` down to
 //! `-3 N vt`, and ngspice's reverse formula `-IS (1 + (3 N vt / (e v))^3) +
 //! GMIN v` below it, with ngspice's default `GMIN` across it (part of the
 //! reported currents). The thermal voltage uses ngspice-42's CODATA 2014
@@ -24,7 +34,8 @@
 //! - Transient: as at DC, at each time point, starting from the last
 //!   accepted point. No charge storage yet.
 
-use crate::device::{at_terminal, pnjlim, reject_extras, voltage};
+use crate::device::{at_terminal, pnjlim, voltage, Extras};
+use crate::temperature::{kelvin, Temps};
 use crate::{
     ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step,
     Tran, Unknowns,
@@ -38,7 +49,7 @@ pub const BOLTZMANN: f64 = 1.380_648_52e-23;
 /// Elementary charge, C (CODATA 2014, as ngspice-42 uses, not the exact 2019
 /// SI value).
 pub const CHARGE: f64 = 1.602_176_620_8e-19;
-/// The simulation temperature, 27 °C, as ngspice uses by default.
+/// The default simulation temperature and `TNOM`, 27 °C, as in ngspice.
 pub const T_NOMINAL: f64 = 300.15;
 /// The conductance ngspice puts across every junction, S, unless `.options
 /// gmin` changes it (see [`crate::Build::gmin`]). It is
@@ -61,6 +72,8 @@ pub struct Diode {
     pub is: f64,
     /// Emission coefficient (positive).
     pub n: f64,
+    /// Thermal voltage, V ([`thermal_voltage`] at 27 °C).
+    pub vt: f64,
     /// The conductance across the junction, S: [`GMIN`] unless `.options
     /// gmin` changes it.
     pub gmin: f64,
@@ -69,7 +82,7 @@ pub struct Diode {
 impl Diode {
     /// `N vt`, V.
     pub fn vte(&self) -> f64 {
-        self.n * thermal_voltage()
+        self.n * self.vt
     }
 
     /// The voltage above which the junction current's curvature makes an
@@ -115,7 +128,7 @@ impl Diode {
     }
 }
 
-/// `.model <name> D(IS= N= RS=)`, with SPICE defaults for omitted values.
+/// `.model <name> D(...)`, with SPICE defaults for omitted values.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DiodeModel {
     /// Saturation current, A. Default 1e-14. Positive.
@@ -124,6 +137,15 @@ pub struct DiodeModel {
     pub n: f64,
     /// Series resistance, ohms. Default 0. Non-negative.
     pub rs: f64,
+    /// The parameters' temperature, K; `None` for `.options tnom`.
+    pub tnom: Option<f64>,
+    /// Activation energy, eV. Default 1.11. Non-negative.
+    pub eg: f64,
+    /// Saturation current temperature exponent. Default 3.
+    pub xti: f64,
+    /// Temperature coefficients of `RS`, 1/K and 1/K². Default 0.
+    pub trs1: f64,
+    pub trs2: f64,
 }
 
 impl DiodeModel {
@@ -133,6 +155,11 @@ impl DiodeModel {
             is: 1e-14,
             n: 1.0,
             rs: 0.0,
+            tnom: None,
+            eg: 1.11,
+            xti: 3.0,
+            trs1: 0.0,
+            trs2: 0.0,
         };
         let bad = |msg: String| Err(DeviceError::at(m.line, msg));
         for (p, v) in &m.params {
@@ -141,16 +168,34 @@ impl DiodeModel {
                 "is" if v > 0.0 => d.is = v,
                 "n" if v > 0.0 => d.n = v,
                 "rs" if v >= 0.0 => d.rs = v,
+                "tnom" | "tref" if kelvin(v).is_some() => d.tnom = kelvin(v),
+                "eg" if v >= 0.0 => d.eg = v,
+                "xti" => d.xti = v,
+                "trs" | "trs1" => d.trs1 = v,
+                "trs2" => d.trs2 = v,
+                "tnom" | "tref" => return bad(format!("{p} must be above absolute zero")),
                 "is" | "n" => return bad(format!("{p} must be positive")),
-                "rs" => return bad("rs must not be negative".into()),
+                "rs" | "eg" => return bad(format!("{p} must not be negative")),
                 _ => {
                     return bad(format!(
-                        "diode model parameter {p:?} is not supported (IS, N, RS)"
+                        "diode model parameter {p:?} is not supported \
+                         (IS, N, RS, TNOM, EG, XTI, TRS1, TRS2)"
                     ))
                 }
             }
         }
         Ok(d)
+    }
+
+    /// The model with its parameters at the device's temperature, or why
+    /// they have no valid value there.
+    pub fn at_temperature(&self, temps: &Temps) -> Result<DiodeModel, String> {
+        let growth = (temps.ln_saturation(self.eg, self.xti) / self.n).exp();
+        Ok(DiodeModel {
+            is: temps.positive("IS", self.is * growth)?,
+            rs: temps.resistance("RS", self.rs, self.trs1, self.trs2)?,
+            ..*self
+        })
     }
 }
 
@@ -176,7 +221,6 @@ pub struct DiodeDevice {
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
-    reject_extras(e, 0)?;
     let (mname, m) = b
         .model(e)
         .ok_or_else(|| DeviceError::at(e.line, format!("{}: no model", e.name)))?;
@@ -191,6 +235,12 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         ));
     }
     let p = DiodeModel::from_model(m)?;
+    let mut x = Extras::new(e, 0);
+    let temps = b.temperatures(&mut x, p.tnom)?;
+    x.finish()?;
+    let p = p
+        .at_temperature(&temps)
+        .map_err(|why| DeviceError::at(e.line, format!("{}: {why}", e.name)))?;
     let anode = b.node(&e.card.nodes[0]);
     Ok(Box::new(DiodeDevice {
         name: e.name.clone(),
@@ -200,6 +250,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         model: Diode {
             is: p.is,
             n: p.n,
+            vt: temps.vt(),
             gmin: b.gmin(),
         },
         rs: p.rs,
@@ -327,6 +378,7 @@ mod tests {
         let d = Diode {
             is: 1e-14,
             n: 1.5,
+            vt: thermal_voltage(),
             gmin: GMIN,
         };
         // -3 N vt is about -0.116 V here: both sides of it are covered.
@@ -390,6 +442,7 @@ mod tests {
         let d = Diode {
             is: 1e-14,
             n: 1.0,
+            vt: thermal_voltage(),
             gmin: GMIN,
         };
         let (vte, vcrit) = (d.vte(), d.vcrit());
@@ -413,6 +466,7 @@ mod tests {
         let big = Diode {
             is: 0.1,
             n: 1.0,
+            vt: thermal_voltage(),
             gmin: GMIN,
         };
         assert!(big.vcrit() < 0.0);
@@ -434,10 +488,22 @@ mod tests {
             DiodeModel {
                 is: 2.52e-9,
                 n: 1.752,
-                rs: 0.568
+                rs: 0.568,
+                tnom: None,
+                eg: 1.11,
+                xti: 3.0,
+                trs1: 0.0,
+                trs2: 0.0,
             }
         );
-        for p in ["(CJO=1p)", "(IS=0)", "(N=-1)", "(RS=-1)"] {
+        for p in [
+            "(CJO=1p)",
+            "(IS=0)",
+            "(N=-1)",
+            "(RS=-1)",
+            "(EG=-1)",
+            "(TNOM=-274)",
+        ] {
             let e = DiodeModel::from_model(&m(p)).unwrap_err();
             assert!(
                 matches!(e, DeviceError::Netlist { line: 2, .. }),
@@ -486,5 +552,29 @@ mod tests {
         };
         close(start("D1 a k dm\nR1 z 0 1\n.model dm D(RS=1)"), &[0.3]);
         close(start("D1 a k dm ic=0.6\nR1 z 0 1\n.model dm D"), &[0.6]);
+    }
+
+    #[test]
+    fn temperature_scales_is_and_rs() {
+        let m = parse(".model dm D(IS=1e-14 N=1.5 RS=10 EG=0.69 XTI=2 TNOM=50 TRS=1m TRS2=10u)");
+        let nominal = DiodeModel::from_model(&m.models["dm"]).unwrap();
+        let tnom = nominal.tnom.unwrap();
+        assert_eq!(tnom, 323.15);
+        assert_eq!(
+            nominal.at_temperature(&Temps { t: tnom, tnom }),
+            Ok(nominal)
+        );
+        let t = 373.15;
+        let p = nominal.at_temperature(&Temps { t, tnom }).unwrap();
+        let vt = |t: f64| BOLTZMANN * t / CHARGE;
+        let want = 1e-14
+            * (0.69 / 1.5 * (1.0 / vt(tnom) - 1.0 / vt(t))).exp()
+            * (t / tnom).powf(2.0 / 1.5);
+        assert!((p.is - want).abs() < 1e-12 * want, "{} vs {want}", p.is);
+        assert!((p.rs - 10.75).abs() < 1e-12, "{}", p.rs);
+        // Where RS would be negative, or IS vanishes, there is no model.
+        for t in [Temps { t: 1.0, tnom }, Temps { t: 1e-3, tnom }] {
+            assert!(nominal.at_temperature(&t).is_err());
+        }
     }
 }

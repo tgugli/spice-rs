@@ -3,9 +3,11 @@
 //! storage.
 //!
 //! Supported input: collector, base and emitter nodes, an optional substrate
-//! node, a model name and `ic=`, the voltages a transient run with `uic`
-//! starts from (unused otherwise, as in SPICE); no area, other parameters
-//! or flags (`off`). The model takes, with ngspice-42's defaults:
+//! node, a model name, `ic=`, the voltages a transient run with `uic` starts
+//! from (unused otherwise, as in SPICE), and `temp=` or `dtemp=` (the
+//! transistor's temperature, °C, or its difference from the circuit's); no
+//! area, other parameters or flags (`off`). The model takes, with
+//! ngspice-42's defaults:
 //!
 //! | parameter | meaning | default | allowed |
 //! |---|---|---|---|
@@ -25,12 +27,28 @@
 //! | `RB` | base resistance, ohms | 0 | >= 0 |
 //! | `RC` | collector resistance, ohms | 0 | >= 0 |
 //! | `RE` | emitter resistance, ohms | 0 | >= 0 |
+//! | `TNOM` (`TREF`) | the parameters' temperature, °C | `.options tnom` | above absolute zero |
+//! | `EG` | energy gap for `IS`, eV | 1.11 | >= 0 |
+//! | `XTI` | temperature exponent of `IS` | 3 | any |
+//! | `XTB` | temperature exponent of `BF` and `BR` | 0 | any |
+//! | `TRB1` (`TRB`), `TRB2` | coefficients of `RB`, 1/K, 1/K² | 0 | 0 only |
+//! | `TRC1` (`TRC`), `TRC2` | coefficients of `RC`, 1/K, 1/K² | 0 | any |
+//! | `TRE1` (`TRE`), `TRE2` | coefficients of `RE`, 1/K, 1/K² | 0 | any |
 //!
 //! As in ngspice, an `ISE` or `ISC` above 1e-4 is a multiple of `IS`, not a
 //! current. Any other model parameter is refused, including the charge
 //! parameters (`CJE`, `CJC`, `TF`, `TR` and the rest) and `RBM`/`IRB`.
 //!
-//! The model is ngspice-42's `bjtload.c` at 27 °C, written for an NPN with
+//! At temperature `T`, as ngspice's `bjttemp.c` has it (`TLEV=0`), with
+//! `f = (T / TNOM - 1) EG / vt + XTI ln(T / TNOM)` and `b = (T /
+//! TNOM)^XTB`: `IS` is multiplied by `exp(f)`, `BF` and `BR` by `b`, `ISE`
+//! by `exp(f / NE) / b`, `ISC` by `exp(f / NC) / b`, and each resistance by
+//! `1 + TR1 (T - TNOM) + TR2 (T - TNOM)²`. `RB` stays
+//! constant: with `TRB1` or `TRB2`, ngspice's base resistance depends on the
+//! bias, since `RBM` defaults to `RB` at `TNOM` and doesn't follow them. That
+//! needs the `RBM` model, so a nonzero `TRB1` or `TRB2` is refused.
+//!
+//! The model is ngspice-42's `bjtload.c`, written for an NPN with
 //! `vbe` and `vbc` the internal junction voltages; a PNP is the same with
 //! every voltage and current negated. With `vt` the thermal voltage:
 //!
@@ -62,7 +80,8 @@
 //! - Transient: as at DC, at each time point, starting from the last
 //!   accepted point. No charge storage yet.
 
-use crate::device::{at_terminal, pnjlim, reject_extras, voltage};
+use crate::device::{at_terminal, pnjlim, voltage, Extras};
+use crate::temperature::{kelvin, Temps};
 use crate::{
     ac, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear,
     Reactive, Step, Tran, Unknowns, GMIN,
@@ -120,6 +139,20 @@ pub struct BjtModel {
     /// The conductance across each junction, S: [`GMIN`] unless `.options
     /// gmin` changes it.
     pub gmin: f64,
+    /// Thermal voltage, V, at the temperature the parameters are for.
+    pub vt: f64,
+    /// The temperature the parameters were given at, K; `None` for
+    /// `.options tnom`.
+    pub tnom: Option<f64>,
+    /// Energy gap for `is`, eV.
+    pub eg: f64,
+    /// Temperature exponents of `is`, and of `bf` and `br`.
+    pub xti: f64,
+    pub xtb: f64,
+    /// First and second order temperature coefficients of `rc` and `re`,
+    /// 1/K and 1/K².
+    pub trc: [f64; 2],
+    pub tre: [f64; 2],
 }
 
 /// The inverse of a value where 0 means infinite.
@@ -148,9 +181,39 @@ impl BjtModel {
         let (mut vaf, mut var, mut ikf, mut ikr) = (0.0, 0.0, 0.0, 0.0);
         let (mut ise, mut ne, mut isc, mut nc) = (0.0, 1.5, 0.0, 2.0);
         let (mut rb, mut rc, mut re) = (0.0, 0.0, 0.0);
+        let (mut tnom, mut eg, mut xti, mut xtb) = (None, 1.11, 3.0, 0.0);
+        let (mut trc, mut tre) = ([0.0; 2], [0.0; 2]);
         let bad = |msg: String| Err(DeviceError::at(m.line, msg));
         for (p, v) in &m.params {
             let v = *v;
+            // The temperature parameters that can have either sign.
+            let signed = match p.as_str() {
+                "tnom" | "tref" => {
+                    tnom = kelvin(v);
+                    if tnom.is_none() {
+                        return bad(format!("{p} must be above absolute zero"));
+                    }
+                    continue;
+                }
+                "xti" => Some(&mut xti),
+                "xtb" => Some(&mut xtb),
+                "trb" | "trb1" | "trb2" if v == 0.0 => continue,
+                "trb" | "trb1" | "trb2" => {
+                    return bad(format!(
+                        "{p} is not supported (ngspice's base resistance then depends on \
+                         the bias, which needs its RBM model)"
+                    ))
+                }
+                "trc" | "trc1" => Some(&mut trc[0]),
+                "trc2" => Some(&mut trc[1]),
+                "tre" | "tre1" => Some(&mut tre[0]),
+                "tre2" => Some(&mut tre[1]),
+                _ => None,
+            };
+            if let Some(slot) = signed {
+                *slot = v;
+                continue;
+            }
             let (slot, positive) = match p.as_str() {
                 "is" => (&mut is, true),
                 "bf" => (&mut bf, true),
@@ -168,10 +231,12 @@ impl BjtModel {
                 "rb" => (&mut rb, false),
                 "rc" => (&mut rc, false),
                 "re" => (&mut re, false),
+                "eg" => (&mut eg, false),
                 _ => {
                     return bad(format!(
                         "BJT model parameter {p:?} is not supported (IS, BF, BR, NF, NR, \
-                         VAF, VAR, IKF, IKR, ISE, NE, ISC, NC, RB, RC, RE)"
+                         VAF, VAR, IKF, IKR, ISE, NE, ISC, NC, RB, RC, RE, TNOM, EG, XTI, \
+                         XTB, TRC1, TRC2, TRE1, TRE2)"
                     ))
                 }
             };
@@ -209,6 +274,39 @@ impl BjtModel {
             rc,
             re,
             gmin: GMIN,
+            vt: thermal_voltage(),
+            tnom,
+            eg,
+            xti,
+            xtb,
+            trc,
+            tre,
+        })
+    }
+
+    /// The model with its parameters at the device's temperature, or why
+    /// they have no valid value there.
+    pub fn at_temperature(&self, temps: &Temps) -> Result<BjtModel, String> {
+        let f = temps.ln_saturation(self.eg, self.xti);
+        let beta = temps.ratio().powf(self.xtb);
+        let leakage = |name: &str, i: f64, n: f64| {
+            let at_t = i * (f / n).exp() / beta;
+            if i == 0.0 {
+                Ok(0.0)
+            } else {
+                temps.positive(name, at_t)
+            }
+        };
+        Ok(BjtModel {
+            is: temps.positive("IS", self.is * f.exp())?,
+            bf: temps.positive("BF", self.bf * beta)?,
+            br: temps.positive("BR", self.br * beta)?,
+            ise: leakage("ISE", self.ise, self.ne)?,
+            isc: leakage("ISC", self.isc, self.nc)?,
+            rc: temps.resistance("RC", self.rc, self.trc[0], self.trc[1])?,
+            re: temps.resistance("RE", self.re, self.tre[0], self.tre[1])?,
+            vt: temps.vt(),
+            ..*self
         })
     }
 
@@ -216,7 +314,7 @@ impl BjtModel {
     /// 2 IS))`, with the plain thermal voltage as in ngspice. Also the
     /// starting `vbe` for a DC operating point.
     pub fn vcrit(&self) -> f64 {
-        let vt = thermal_voltage();
+        let vt = self.vt;
         vt * (vt / (std::f64::consts::SQRT_2 * self.is)).ln()
     }
 
@@ -224,7 +322,7 @@ impl BjtModel {
     /// `vbe`, `vbc` (NPN-normalized: for a PNP, the negated voltages), as
     /// ngspice's `bjtload.c` computes them without charge.
     pub fn eval(&self, vbe: f64, vbc: f64) -> OpPoint {
-        let vt = thermal_voltage();
+        let vt = self.vt;
         let (cbe, gbe) = junction(self.is, self.nf * vt, vbe);
         let (cbc, gbc) = junction(self.is, self.nr * vt, vbc);
         let (mut cben, mut gben) = if self.ise == 0.0 {
@@ -358,7 +456,6 @@ pub struct BjtDevice {
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
-    reject_extras(e, 0)?;
     let (mname, m) = b
         .model(e)
         .ok_or_else(|| DeviceError::at(e.line, format!("{}: no model", e.name)))?;
@@ -372,9 +469,15 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
             ),
         ));
     }
+    let nominal = BjtModel::from_model(m)?;
+    let mut x = Extras::new(e, 0);
+    let temps = b.temperatures(&mut x, nominal.tnom)?;
+    x.finish()?;
     let model = BjtModel {
         gmin: b.gmin(),
-        ..BjtModel::from_model(m)?
+        ..nominal
+            .at_temperature(&temps)
+            .map_err(|why| DeviceError::at(e.line, format!("{}: {why}", e.name)))?
     };
     let nodes = &e.card.nodes;
     let (c, base, em) = (b.node(&nodes[0]), b.node(&nodes[1]), b.node(&nodes[2]));
@@ -568,7 +671,7 @@ impl Nonlinear for BjtDevice {
     }
 
     fn limit(&self, x: &[f64], eval: &mut [f64]) -> bool {
-        let vt = thermal_voltage();
+        let vt = self.model.vt;
         let (vbe, vbc) = self.junctions(x);
         let (vbe, limited_be) = pnjlim(vbe, eval[0], vt, self.vcrit);
         let (vbc, limited_bc) = pnjlim(vbc, eval[1], vt, self.vcrit);
@@ -957,5 +1060,52 @@ mod tests {
         close(start("Q1 c b e qm ic=0.7\n.model qm NPN"), &[0.7, -1.8]);
         close(start("Q1 c b e qm ic=0.7,5\n.model qm NPN"), &[0.7, -4.3]);
         close(start("Q1 c b e qm ic=-0.7,-5\n.model qm PNP"), &[0.7, -4.3]);
+    }
+
+    #[test]
+    fn temperature_scales_the_parameters() {
+        let m = model(
+            "IS=1e-15 BF=100 BR=2 NE=1.6 ISE=1e-14 ISC=1e-13 RB=100 RC=10 RE=1 TNOM=50 EG=1.2 \
+             XTI=2.5 XTB=1.7 TRC1=2m TRC2=10u TRE1=-1m",
+        );
+        let tnom = m.tnom.unwrap();
+        assert_eq!(tnom, 323.15);
+        let same = m.at_temperature(&Temps { t: tnom, tnom }).unwrap();
+        assert_eq!(
+            (same.is, same.bf, same.ise, same.rc),
+            (1e-15, 100.0, 1e-14, 10.0)
+        );
+        let temps = Temps { t: 373.15, tnom };
+        let p = m.at_temperature(&temps).unwrap();
+        let ratio: f64 = 373.15 / 323.15;
+        let (vt, vtnom) = (temps.vt(), crate::temperature::thermal_voltage_at(tnom));
+        let f = 1.2 * (1.0 / vtnom - 1.0 / vt) + 2.5 * ratio.ln();
+        let b = ratio.powf(1.7);
+        for (what, got, want) in [
+            ("is", p.is, 1e-15 * f.exp()),
+            ("bf", p.bf, 100.0 * b),
+            ("br", p.br, 2.0 * b),
+            ("ise", p.ise, 1e-14 * (f / 1.6).exp() / b),
+            ("isc", p.isc, 1e-13 * (f / 2.0).exp() / b),
+            ("rb", p.rb, 100.0),
+            ("rc", p.rc, 11.25),
+            ("re", p.re, 0.95),
+            ("vt", p.vt, vt),
+        ] {
+            assert!((got - want).abs() < 1e-12 * want, "{what}: {got} vs {want}");
+        }
+        assert!(m.at_temperature(&Temps { t: 1e5, tnom }).is_err());
+        for (p, name) in [
+            ("TNOM=-300", "tnom"),
+            ("TRB=1m", "trb"),
+            ("TRB2=1u", "trb2"),
+        ] {
+            let n = parse(&format!(".model qm NPN(RB=100 {p})"));
+            let e = BjtModel::from_model(&n.models["qm"])
+                .unwrap_err()
+                .to_string();
+            assert!(e.starts_with(&format!("line 2: {name} ")), "{e}");
+        }
+        model("RB=100 TRB1=0 TRB2=0");
     }
 }
