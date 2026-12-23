@@ -854,6 +854,66 @@ mod tests {
     }
 
     #[test]
+    fn tran_damped_tank_stays_in_phase() {
+        // A current step into a parallel RLC (Q = 20) rings down as
+        // I / (C wd) exp(-a t) sin(wd t). The trapezoidal rule's phase lag
+        // adds up over the ringing, which the amplitude alone doesn't show.
+        // The worst error is 1.04e-3 of the peak (2.7e-3 with an LTE_RELTOL of
+        // 1e-5).
+        let w = tran(
+            "t\nI1 0 a PULSE(0 10m 0 1n)\nL1 a 0 100u\nC1 a 0 10n\nR1 a 0 2k\n\
+             .tran 0.1u 200u\n.end\n",
+            &Options::default(),
+        )
+        .unwrap();
+        let a: f64 = 1.0 / (2.0 * 2e3 * 10e-9);
+        let wd = (1.0 / (100e-6 * 10e-9) - a * a).sqrt();
+        let peak = 10e-3 / (10e-9 * wd);
+        for (&t, v) in w.time.iter().zip(&w.voltages["a"]) {
+            // The step's 1 ns ramp delays the response by half its length.
+            let s = t - 0.5e-9;
+            if s < 0.5e-9 {
+                continue;
+            }
+            let want = peak * (-a * s).exp() * (wd * s).sin();
+            assert!((v - want).abs() <= 1.5e-3 * peak, "t={t:e}: {v} vs {want}");
+        }
+    }
+
+    #[test]
+    fn a_slow_control_switches_at_its_threshold_crossing() {
+        // The control ramps through the switch's thresholds in the middle of
+        // a time step, with no breakpoint there: up through VT + VH = 1.213 V
+        // at 13.0325 us and down through VT - VH = 0.787 V at 38.0325 us (off
+        // the 0.1 us grid of the largest steps). The capacitor
+        // then follows the closed form of an RC switched at those instants.
+        // (ngspice only approaches this as its largest step shrinks: it
+        // closes the switch for the whole step that contains the crossing.)
+        let w = tran(
+            "t\nV1 in 0 5\nVC c 0 PULSE(0 2 10u 5u 5u 20u)\nS1 in out c 0 smod\n\
+             C1 out 0 10n\nR1 out 0 10k\n\
+             .model smod SW(VT=1 VH=0.213 RON=100 ROFF=1meg)\n.tran 0.1u 100u\n.end\n",
+            &Options::default(),
+        )
+        .unwrap();
+        let (t_on, t_off) = (13.0325e-6, 38.0325e-6);
+        // The final value and time constant with the switch at `rs`.
+        let rc = |rs: f64| (5.0 * 10e3 / (10e3 + rs), 10e-9 * 10e3 * rs / (10e3 + rs));
+        let ((v_on, tau_on), (v_off, tau_off)) = (rc(100.0), rc(1e6));
+        let charged = |t: f64| v_on + (v_off - v_on) * (-(t - t_on) / tau_on).exp();
+        for (&t, v) in w.time.iter().zip(&w.voltages["out"]) {
+            let want = if t <= t_on {
+                v_off
+            } else if t <= t_off {
+                charged(t)
+            } else {
+                v_off + (charged(t_off) - v_off) * (-(t - t_off) / tau_off).exp()
+            };
+            assert!((v - want).abs() <= 1.5e-4, "t={t:e}: {v} vs {want}");
+        }
+    }
+
+    #[test]
     fn tran_newton_failure_is_an_error_naming_the_time() {
         let src = "t\nV1 in 0 SIN(0 5 1k)\nD1 in out dm\nR1 out 0 1k\nC1 out 0 10u\n\
                    .model dm D\n.tran 2u 1m\n.end\n";
