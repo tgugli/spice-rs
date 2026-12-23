@@ -513,6 +513,17 @@ mod tests {
             ("V1 a 0 1\nL1 a 0 1m", ""),
             // A current source into a node with no DC path.
             ("I1 0 a 1m\nC1 a 0 1u", "v(a)"),
+            // Three floating nodes, one with a resistor (then a closed
+            // switch) from the node to itself.
+            (
+                "R1 a c 9478449\nR2 c b 19334.15\nI1 c a 1\nR3 a a 0.00047217534",
+                "v(",
+            ),
+            (
+                "R1 a c 9478449\nR2 c b 19334.15\nI1 c a 1\nV1 g 0 1.8\n\
+                 S1 a a g 0 sm\n.model sm SW(VT=0.5 RON=0.00047)",
+                "v(",
+            ),
             // No ground at all.
             ("V1 a b 1\nR1 a b 1k", ""),
         ] {
