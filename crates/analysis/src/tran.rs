@@ -132,6 +132,13 @@ const MIN_STEP_REL: f64 = 1e-11;
 /// rejected one.
 const MAX_GROWTH: f64 = 2.0;
 const MAX_SHRINK: f64 = 0.25;
+/// How much shorter than the last one a step has to be, with a branch
+/// current's interpolation error still too large, to take that current to be
+/// ringing. The trapezoidal rule leaves an error in a capacitance's current
+/// as it is but turns its sign every step, however short, where no resistance
+/// damps it; the curvature of a real signal would have shrunk its error by
+/// the square of this.
+const RINGING_STEP: f64 = 0.02;
 /// Safety factor on the step predicted from the error estimate.
 const SAFETY: f64 = 0.9;
 /// The step is cut by this factor when Newton-Raphson fails at a time point.
@@ -632,22 +639,41 @@ pub(crate) fn run(
         // difference over the last three points of the segment (none yet
         // right after a breakpoint, where a kink at a sample point is
         // represented exactly anyway).
+        let mut ringing: f64 = 0.0;
         if seg_x.len() >= 2 && !event {
             let (x1, x0) = (&seg_x[seg_x.len() - 1], &seg_x[seg_x.len() - 2]);
             let (t1, t0) = (seg_t[seg_t.len() - 1], seg_t[seg_t.len() - 2]);
-            let mut interp: f64 = 0.0;
-            for &(k, abstol) in &reported {
+            let (mut interp, mut current): (f64, f64) = (0.0, 0.0);
+            // A source's corner makes the current of a capacitance jump, and
+            // the breakpoint's own sample is from before it. The jump isn't
+            // curvature, which would hold the second step to a hundredth of
+            // the first.
+            let settled = match seg_t.len() {
+                2 => &reported[..c.u.nodes.len()],
+                _ => &reported[..],
+            };
+            for &(k, abstol) in settled {
                 let dd = divided_difference(&[t_new, t1, t0], &[x_new[k], x1[k], x0[k]]);
                 // x'' = 2 dd, and the chord's largest error is h^2/8 |x''|.
                 let err = step * step / 4.0 * dd.abs();
                 let peak = x_new[k].abs().max(peak[k]);
                 // Node voltages come before branch currents.
-                let reference = if k < c.u.nodes.len() {
-                    bins.reference(peak)
-                } else {
+                let is_current = k >= c.u.nodes.len();
+                let reference = if is_current {
                     peak
+                } else {
+                    bins.reference(peak)
                 };
-                interp = interp.max(err / (INTERP_RELTOL * reference + abstol));
+                let err = err / (INTERP_RELTOL * reference + abstol);
+                interp = interp.max(err);
+                if is_current {
+                    current = current.max(err);
+                }
+            }
+            // The currents alone are off, by more than the states and the
+            // node voltages: they may be ringing.
+            if current == interp && interp > ratio {
+                ringing = interp;
             }
             if interp > 0.0 {
                 factor = factor.min(SAFETY * interp.powf(-0.5));
@@ -666,6 +692,24 @@ pub(crate) fn run(
         } else {
             ratio.max(delayed_ratio)
         };
+        if ringing > 1.0 && ratio == ringing && h_prev.is_some_and(|p| step < RINGING_STEP * p) {
+            // Start a new segment at the last point instead: its backward
+            // Euler steps end the ringing.
+            logs.corner();
+            seg_t.drain(..seg_t.len() - 1);
+            seg_y.drain(..seg_y.len() - 1);
+            seg_x.drain(..seg_x.len() - 1);
+            snapshot = Snapshot {
+                x: x.clone(),
+                hist: hist.clone(),
+                state_peak: state_peak.clone(),
+                peak: peak.clone(),
+                len: time.len(),
+                logged: logs.len(),
+            };
+            h = step;
+            continue;
+        }
         if ratio.is_nan() || ratio > 1.0 {
             h = step * factor.clamp(MAX_SHRINK, 1.0);
             if h.is_nan() {
