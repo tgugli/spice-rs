@@ -406,7 +406,8 @@ impl Mos2 {
 const SMALL_GAMMA: f64 = 1e-3;
 
 /// [`baum`] by Newton's method, from the exact answer without any body
-/// effect, where the quartic is quadratic in `x²`.
+/// effect, where the quartic is quadratic in `x²`. `None` if that ends on
+/// something that isn't a root, or on one with a negative `vdsat`.
 fn baum_newton(gammad: f64, v1: f64, v2: f64, xv: f64, sarg3: f64) -> Option<f64> {
     let v = v1 - v2;
     let vdsat = 2.0 * v * xv / (v + xv + v.hypot(xv));
@@ -415,13 +416,18 @@ fn baum_newton(gammad: f64, v1: f64, v2: f64, xv: f64, sarg3: f64) -> Option<f64
         let (b1, c1) = (-2.0 * (v1 + xv), -2.0 * gammad * xv);
         let d1 = 2.0 * v1 * (v2 + xv) - v2 * v2 - 4.0 / 3.0 * gammad * sarg3;
         let a1 = gammad / 0.75;
+        let poly = |x: f64| (((x + a1) * x + b1) * x + c1) * x + d1;
         for _ in 0..12 {
-            let poly = (((x + a1) * x + b1) * x + c1) * x + d1;
             let slope = ((4.0 * x + 3.0 * a1) * x + 2.0 * b1) * x + c1;
-            x -= poly / slope;
+            x -= poly(x) / slope;
+        }
+        // (A NaN fails this too.)
+        let is_root = poly(x).abs() < 1e-9 * (b1.abs() * x * x + d1.abs());
+        if !is_root {
+            return None;
         }
     }
-    (x.is_finite() && x > 0.0).then_some(x)
+    (x.is_finite() && x > 0.0 && x * x > v2).then_some(x)
 }
 
 /// The square root of `PHI - vbs + vdsat` when the carriers reach `VMAX`:
@@ -468,13 +474,39 @@ fn baum(gammad: f64, v1: f64, v2: f64, xv: f64, sarg3: f64) -> Option<f64> {
             }
         }
     }
-    // (Rounding can lose the root where xv is large: a very long channel.)
-    best.or_else(|| baum_newton(gammad, v1, v2, xv, sarg3))
+    // Rounding can lose the root where xv is large: a very long channel. (With
+    // vbs above PHI, there is often none that means anything.)
+    best.or_else(|| baum_newton(gammad, v1, v2, xv, sarg3).filter(|_| v2 > 0.0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What Newton's method gives where Ferrari's finds nothing is a root with
+    /// a positive `vdsat`, or it is refused.
+    #[test]
+    fn baum_newton_checks_its_root() {
+        let (mut found, mut refused) = (0, 0);
+        for k in 0..20_000 {
+            let part = |n: u32| f64::from(k * n % 1009) / 1009.0;
+            let (gammad, v2) = (0.1 + 1.4 * part(7), 0.02 + 3.5 * part(31));
+            let (v1, xv) = (v2 + 5.0 * part(101), 10f64.powf(3.0 * part(401) - 1.5));
+            let sarg3 = v2 * v2.sqrt();
+            match baum_newton(gammad, v1, v2, xv, sarg3) {
+                None => refused += 1,
+                Some(x) => {
+                    found += 1;
+                    assert!(x * x > v2, "{gammad} {v1} {v2} {xv}: {x}");
+                    let (a1, b1) = (gammad / 0.75, -2.0 * (v1 + xv));
+                    let d1 = 2.0 * v1 * (v2 + xv) - v2 * v2 - 4.0 / 3.0 * gammad * sarg3;
+                    let p = (((x + a1) * x + b1) * x - 2.0 * gammad * xv) * x + d1;
+                    assert!(p.abs() < 1e-8 * (b1.abs() * x * x + d1.abs()));
+                }
+            }
+        }
+        assert!(found > 1000 && refused > 0, "{found} {refused}");
+    }
 
     /// Without a body effect, `vdsat` with `VMAX` has a formula, and Baum's
     /// quartic has to agree with it, however small the body effect gets.

@@ -165,6 +165,32 @@ fn a_current_without_capacitance_is_resolved_from_the_corner_on() {
     }
 }
 
+/// An edge that is a tiny part of the run is resolved as finely as any: a
+/// current that follows it is steep, but doesn't jump.
+#[test]
+fn a_fast_edge_in_a_long_run_is_resolved() {
+    let body = "t\nVd d 0 5\nM1 d g 0 0 m L=1u W=10u\n.model m NMOS(VTO=1 KP=50u)\n\
+                V1 g 0 PULSE(5 0 1u 0.2n 0.2n 5u 200u)\n.tran 1u 100u\n.end\n";
+    let result = run(&spice_netlist::parse(body).unwrap()).unwrap();
+    let [AnalysisResult::Tran(r)] = &result[..] else {
+        panic!("not a transient result")
+    };
+    let mut inside = 0;
+    for (t, a) in r.time.windows(2).zip(r.currents["vd"].windows(2)) {
+        let part = (0.5 * (t[0] + t[1]) - 1e-6) / 0.2e-9;
+        if (0.0..1.0).contains(&part) {
+            inside += 1;
+            let want = -2.5e-4 * (4.0 - 5.0 * part).max(0.0).powi(2);
+            let got = 0.5 * (a[0] + a[1]);
+            assert!(
+                (got - want).abs() < 2e-3 * 4e-3,
+                "{part}: {got:e}, not {want:e}"
+            );
+        }
+    }
+    assert!(inside > 40, "{inside} steps on the edge");
+}
+
 /// The gate's current rings (the trapezoidal rule leaves an error in it that
 /// alternates at any step length), and with it the voltages behind the
 /// resistances. And a level 2 JFET's gate charge, below its threshold, is

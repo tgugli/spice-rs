@@ -81,9 +81,11 @@
 //!   the checks then. Where the worst error alternates and would shorten the
 //!   next step, one short backward Euler step ends the ringing, and a new
 //!   segment starts after it.
-//! - A branch current that still can't be interpolated over a step of
-//!   `JUMP_RES` of `tmax` is taken to jump there, and a new segment starts
-//!   after that step.
+//! - A branch current that changes by as much over a step as over one several
+//!   times longer around it jumps there, and no step length can interpolate
+//!   it. Once
+//!   such a step is down to `JUMP_RES` of the gap between two breakpoints (or
+//!   of `tmax`), it is accepted, and a new segment starts after it.
 //! - Steps never exceed `tmax` (default `min(tstep, (tstop - tstart) / 50)`,
 //!   as ngspice).
 //! - A device with a delay ([`spice_devices::Delayed`], a transmission line)
@@ -141,11 +143,16 @@ const MIN_STEP_REL: f64 = 1e-11;
 /// rejected one.
 const MAX_GROWTH: f64 = 2.0;
 const MAX_SHRINK: f64 = 0.25;
-/// Where only a branch current's interpolation error keeps the step from
-/// getting longer than this, relative to the largest step, the current is
-/// taken to jump: a capacitance can (a BSIM transistor's does where `vds`
-/// changes sign), and the current of a capacitance jumps with it.
+/// How closely a jump of a branch current is located, relative to the gap
+/// between the breakpoints around it, or to the largest step if that is
+/// shorter. (A capacitance can jump: a BSIM transistor's does where `vds`
+/// changes sign, and its current jumps with it.)
 const JUMP_RES: f64 = 1e-4;
+/// A branch current jumps if its change over a step is still more than
+/// `JUMP_KEPT` of what it was over one around it `JUMP_CUT` times as long.
+/// What curves changes about in proportion to the step.
+const JUMP_KEPT: f64 = 0.5;
+const JUMP_CUT: f64 = 4.0;
 /// The length of the step that ends a ringing, relative to the last one.
 /// Meyer's gate capacitances are averages over a step, so the longer it is,
 /// the more the voltages behind them change once more at the next.
@@ -464,6 +471,11 @@ pub(crate) fn run(
     let mut peak: Vec<f64> = x.iter().map(|v| v.abs()).collect();
     let mut bins = VoltageBins::new(options.vrefmin);
     let mut next_break = 0;
+    let mut last_break = 0.0;
+    // A step that a branch current's interpolation error rejected, and that
+    // isn't past yet: the current, the step's length and end, and the
+    // current's change over it.
+    let mut rejected: Option<(usize, f64, f64, f64)> = None;
     let mut h = (tstop / 100.0).min(tstep) / 10.0;
     h = h.min(0.1 * breaks[0]);
     // The state at the segment's start, to go back to if the second step
@@ -481,6 +493,7 @@ pub(crate) fn run(
         // Fit the step to the next breakpoint: land on it, or split the gap
         // evenly rather than leave a sliver.
         let bp = breaks[next_break];
+        let resolution = JUMP_RES * h_max.min(bp - last_break);
         let mut step = h.min(h_max);
         let hits = bp - t <= step;
         if hits {
@@ -650,7 +663,7 @@ pub(crate) fn run(
         // The second step's own interpolation of the branch currents, which
         // is left out below, is checked at the third, from the three points
         // after the breakpoint.
-        if seg_t.len() == 3 && !event && seg_t[1] - seg_t[0] > JUMP_RES * h_max {
+        if seg_t.len() == 3 && !event && seg_t[1] - seg_t[0] > resolution {
             let [t0, t1] = [seg_t[1], seg_t[2]];
             for &(k, abstol) in &reported[c.u.nodes.len()..] {
                 let (x0, x1) = (seg_x[1][k], seg_x[2][k]);
@@ -705,12 +718,12 @@ pub(crate) fn run(
             zigzags([new].into_iter().chain(old))
         });
         // The interpolation error, if it is a branch current's and larger
-        // than every other error.
-        let mut by_current: f64 = 0.0;
+        // than every other error, and that current.
+        let mut by_current: Option<(f64, usize)> = None;
         if seg_x.len() >= 2 && !event {
             let (x1, x0) = (&seg_x[seg_x.len() - 1], &seg_x[seg_x.len() - 2]);
             let (t1, t0) = (seg_t[seg_t.len() - 1], seg_t[seg_t.len() - 2]);
-            let (mut interp, mut current): (f64, f64) = (0.0, 0.0);
+            let mut interp: f64 = 0.0;
             let mut worst = None;
             // A source's corner makes the current of a capacitance jump, and
             // the breakpoint's own sample is from before it. The jump isn't
@@ -735,13 +748,10 @@ pub(crate) fn run(
                 let err = err / (INTERP_RELTOL * reference + abstol);
                 if err > interp || err.is_nan() {
                     (interp, worst) = (err, Some(k));
-                    current = if is_current { err } else { 0.0 };
                 }
             }
             if interp > ratio {
-                if current == interp {
-                    by_current = interp;
-                }
+                by_current = worst.filter(|&k| k >= c.u.nodes.len()).map(|k| (interp, k));
                 zigzag = worst.is_some_and(|k| zigzags(points_of(k)));
             }
             if interp > 0.0 {
@@ -782,11 +792,20 @@ pub(crate) fn run(
                 len: time.len(),
                 logged: logs.len(),
             };
-            h = (HEAL * step).max(step.min(JUMP_RES * h_max));
+            h = (HEAL * step).max(step.min(resolution));
             continue;
         }
-        let jumps =
-            by_current > 0.0 && ratio == by_current && ratio > 1.0 && step <= JUMP_RES * h_max;
+        let mut jumps = false;
+        if let Some((_, k)) = by_current.filter(|&(r, _)| r > 1.0 && r == ratio) {
+            let change = (x_new[k] - x[k]).abs();
+            match rejected.filter(|&(j, _, end, _)| j == k && t_new <= end) {
+                Some((_, longer, ..)) if longer < JUMP_CUT * step => {}
+                Some((.., before)) if change > JUMP_KEPT * before => {
+                    jumps = step <= resolution;
+                }
+                _ => rejected = Some((k, step, t_new, change)),
+            }
+        }
         if ratio.is_nan() || (ratio > 1.0 && !jumps) {
             h = step * factor.clamp(MAX_SHRINK, 1.0);
             if h.is_nan() {
@@ -821,6 +840,7 @@ pub(crate) fn run(
             logs.corner();
             // A discrete change: start a new segment here, as at a
             // breakpoint, with a step a tenth of the way to the next one.
+            rejected = None;
             seg_t = vec![t];
             seg_y = vec![hist.iter().map(|h| h.y).collect()];
             seg_x = vec![x.clone()];
@@ -840,6 +860,7 @@ pub(crate) fn run(
             heal = false;
         } else if hits {
             heal = false;
+            last_break = bp;
             next_break += 1;
             logs.corner();
             // The corners this breakpoint stands for (those merged into it
