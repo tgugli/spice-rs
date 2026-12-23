@@ -885,6 +885,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "spice-bsim3"
+version = "0.1.0"
+dependencies = [
+ "spice-compact",
+ "spice-netlist",
+]
+
+[[package]]
 name = "spice-cli"
 version = "0.1.0"
 dependencies = [
@@ -894,10 +902,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "spice-compact"
+version = "0.1.0"
+dependencies = [
+ "spice-netlist",
+]
+
+[[package]]
 name = "spice-devices"
 version = "0.1.0"
 dependencies = [
  "num-complex",
+ "spice-bsim3",
+ "spice-compact",
  "spice-mna",
  "spice-netlist",
 ]

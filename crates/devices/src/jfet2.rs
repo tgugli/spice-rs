@@ -23,9 +23,9 @@
 //! are the gate-source and gate-drain capacitances.
 
 use crate::jfet::JfetOp;
-use crate::params::Params;
 use crate::temperature::Temps;
 use crate::{DeviceError, BOLTZMANN, CHARGE};
+use spice_compact::Params;
 
 /// An exponential's argument is cut off below and continued in a straight
 /// line above these.

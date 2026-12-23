@@ -1,0 +1,10 @@
+[package]
+name = "spice-compact"
+description = "What a compact transistor model is made of"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+spice-netlist = { version = "0.1.0", path = "../netlist" }

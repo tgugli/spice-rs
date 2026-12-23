@@ -9,11 +9,18 @@ publish.workspace = true
 name = "spice-rs"
 path = "src/main.rs"
 
+[features]
+# See crates/devices/Cargo.toml.
+bsim3 = ["spice-analysis/bsim3"]
+
 [dependencies]
 spice-analysis = { version = "0.1.0", path = "../analysis" }
 spice-netlist = { version = "0.1.0", path = "../netlist" }
 
 [dev-dependencies]
+# Tests need every model. In a test of the whole workspace, this turns BSIM3
+# on for the corpus tests too; a build without tests doesn't have it.
+spice-analysis = { version = "0.1.0", path = "../analysis", features = ["bsim3"] }
 # The CLI's end-to-end tests read tolerances.toml and compare with the golden
 # data through the acceptance suite's own comparators, not a copy of them.
 spice-acceptance = { version = "0.1.0", path = "../../tests/acceptance" }

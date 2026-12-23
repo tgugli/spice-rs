@@ -24,10 +24,10 @@
 //! the slope of its DC transfer curve, as in ngspice.
 
 use crate::mos_process::{Channel, Process, EPS_SI};
-use crate::mosfet::Polarity;
-use crate::params::Params;
 use crate::temperature::Temps;
 use crate::{DeviceError, CHARGE};
+use spice_compact::Params;
+use spice_compact::Polarity;
 use std::f64::consts::PI;
 
 /// A level 3 model's channel parameters, at `TNOM`.
