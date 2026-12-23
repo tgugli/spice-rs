@@ -1031,6 +1031,7 @@ mod tests {
     fn constants_evaluate() {
         for (src, want) in [
             ("4.7k", 4700.0),
+            ("2a*1e18", 2.0),
             ("1e-12*2", 2e-12),
             ("2e+3", 2000.0),
             ("1 + 2*3", 7.0),

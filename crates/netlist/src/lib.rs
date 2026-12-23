@@ -504,8 +504,9 @@ fn err<T>(line: usize, message: impl Into<String>) -> Result<T, ParseError> {
 ///
 /// Suffixes are case-insensitive: `T`=1e12, `G`=1e9, `MEG`=1e6, `K`=1e3,
 /// `M`=1e-3 (milli, as in SPICE), `MIL`=25.4e-6, `U`=1e-6, `N`=1e-9,
-/// `P`=1e-12, `F`=1e-15. Letters after the number or suffix are ignored, so
-/// `10uF`, `1kohm` and `3.3V` parse as 10e-6, 1e3 and 3.3.
+/// `P`=1e-12, `F`=1e-15, `A`=1e-18. Letters after the number or suffix are
+/// ignored, so `10uF`, `1kohm` and `3.3V` parse as 10e-6, 1e3 and 3.3. As in
+/// ngspice, a suffix wins over a unit: `1F` is 1e-15 and `5A` is 5e-18.
 ///
 /// Anything else after the number (a digit, `.`, `%`, a dangling exponent
 /// such as `1e`), and results that overflow or underflow, are errors.
@@ -572,6 +573,7 @@ fn parse_value_at(s: &str, line: usize) -> Result<f64, ParseError> {
             Some(b'n') => (-9, 1.0, 1),
             Some(b'p') => (-12, 1.0, 1),
             Some(b'f') => (-15, 1.0, 1),
+            Some(b'a') => (-18, 1.0, 1),
             _ => (0, 1.0, 0),
         }
     };
@@ -1562,6 +1564,12 @@ mod tests {
         assert_eq!(parse_value("2.2Meg").unwrap(), 2.2e6);
         assert_eq!(parse_value("0.47k").unwrap(), 470.0);
         assert_eq!(parse_value("159.155n").unwrap(), 159.155e-9);
+        // Atto, whatever letters follow it. ngspice-47 agrees on each.
+        assert_eq!(parse_value("1a").unwrap(), 1e-18);
+        assert_eq!(parse_value("2.5aF").unwrap(), 2.5e-18);
+        assert_eq!(parse_value("5A").unwrap(), 5e-18);
+        assert_eq!(parse_value("1e3amp").unwrap(), 1e-15);
+        assert_eq!(parse_value("1ka").unwrap(), 1e3);
         // MIL is not a power of ten, so it costs one more rounding.
         assert!((parse_value("1mil").unwrap() / 25.4e-6 - 1.0).abs() <= 2.0 * f64::EPSILON);
         assert_eq!(parse_value("-0").unwrap(), 0.0);
