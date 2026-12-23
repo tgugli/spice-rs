@@ -7,5 +7,27 @@
 # that removes a line from it without the approved-reference-change label:
 # turning tests off hides regressions.
 #
-# Every corpus test starts out ignored, so this list starts empty, even for
-# the baseline (phase 0) features already on main.
+# vswitch (phase 0) is built but not listed: the ngspice reference of its one
+# test, p0_vswitch_chopper, closes the switch before the control reaches its
+# threshold, by an amount that depends on ngspice's time step.
+ac
+bjt
+cap
+cccs
+ccvs
+dc
+diode
+ind
+isrc
+iswitch
+jfet
+mos1
+mutual
+op
+res
+src_pulse
+src_sin
+tran
+vccs
+vcvs
+vsrc

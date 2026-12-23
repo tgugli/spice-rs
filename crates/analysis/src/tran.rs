@@ -62,7 +62,13 @@ use std::collections::BTreeMap;
 /// Allowed local truncation error per step, relative to the state's scale.
 /// The acceptance tolerance is 2e-3 of full scale for the whole waveform;
 /// errors from hundreds of steps add up, so each step gets far less.
-const LTE_RELTOL: f64 = 1e-5;
+///
+/// A ringing circuit sets the limit: the trapezoidal rule lags by
+/// `(w h)^3 / 12` radians a step and nothing damps the lag, so it grows for
+/// as long as the circuit rings. On a tank with a Q of 20, 1e-5 lets the
+/// error reach 2.7e-3 of full scale (4.8e-3 without the interpolation check),
+/// and 1e-6 keeps it at 1.0e-3 with or without that check.
+const LTE_RELTOL: f64 = 1e-6;
 /// Absolute floor of the allowed error, for states that stay near zero:
 /// volts for voltage states, amps for current states.
 const LTE_ABSTOL_V: f64 = 1e-9;
