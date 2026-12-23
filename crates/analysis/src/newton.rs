@@ -34,7 +34,7 @@
 
 use crate::circuit::{solve_error, Circuit};
 use crate::SimError;
-use spice_devices::Lin;
+use spice_devices::{History, Lin, Step};
 use spice_mna::System;
 
 /// Relative convergence tolerance on updates and on equation residuals.
@@ -100,7 +100,11 @@ struct Residual {
     rounding: Vec<f64>,
 }
 
-fn residual(c: &Circuit, lin: &[Lin], x: &[f64]) -> Residual {
+/// A transient step's charge currents: the step, and every state variable's
+/// history at its start.
+type Charges<'a> = Option<(&'a Step, &'a [History])>;
+
+fn residual(c: &Circuit, lin: &[Lin], x: &[f64], charges: Charges) -> Residual {
     let n = c.u.len();
     let mut r = Residual {
         f: vec![0.0; n],
@@ -151,8 +155,12 @@ fn residual(c: &Circuit, lin: &[Lin], x: &[f64]) -> Residual {
             }
         }
     }
-    for (d, ..) in c.nonlinear() {
-        d.currents(x, &mut |k, i, rounding| node(k, i, rounding, &mut r));
+    for (d, _, states) in c.nonlinear() {
+        let mut add = |k: Option<usize>, i: f64, rounding: f64| node(k, i, rounding, &mut r);
+        d.currents(x, &mut add);
+        if let (Some((step, hist)), false) = (charges, states.is_empty()) {
+            d.charge_currents(x, step, &hist[states], &mut add);
+        }
     }
     r
 }
@@ -168,6 +176,9 @@ pub(crate) struct Params<'a> {
     pub tol: Tolerances,
     /// Node damping, as ngspice applies it: in the DC operating point only.
     pub damping: bool,
+    /// In a transient step, what the devices' charge currents need; `None`
+    /// at DC, where charges carry no current.
+    pub charges: Charges<'a>,
 }
 
 /// Solve the circuit with linear part `lin` and every nonlinear device.
@@ -190,6 +201,7 @@ pub(crate) fn solve(
         dc_hint,
         damping,
         tol: limits,
+        charges,
     } = *p;
     let n = c.u.len();
     // The linear part is the same in every iteration: stamp it once, and
@@ -206,8 +218,11 @@ pub(crate) fn solve(
     // when the full solve accepts it.
     let mut linear_solve = |eval: &[f64], verified: bool| -> Result<Vec<f64>, NewtonError> {
         sys.reset(&linear_part);
-        for (d, slot, _) in c.nonlinear() {
-            d.load(&mut sys, &eval[slot]);
+        for (d, slot, states) in c.nonlinear() {
+            d.load(&mut sys, &eval[slot.clone()]);
+            if let (Some((step, hist)), false) = (charges, states.is_empty()) {
+                d.load_charges(&mut sys, &eval[slot], step, &hist[states]);
+            }
         }
         let x = if verified {
             spice_mna::solve(&sys).map(|s| s.x)
@@ -270,7 +285,7 @@ pub(crate) fn solve(
         let delta = x_new[worst_at] - x[worst_at];
         x.copy_from_slice(&x_new);
 
-        let res = residual(c, lin, x);
+        let res = residual(c, lin, x, charges);
         let f = &res.f;
         let (mut worst_res, mut worst_res_at) = (0.0, 0);
         for i in 0..n {
@@ -363,14 +378,14 @@ mod tests {
             (x[0] - 6.0).abs() < 1e-12 && (x[1] - 6.0).abs() < 1e-12,
             "{x:?}"
         );
-        let r = residual(&c, &lin, &x);
+        let r = residual(&c, &lin, &x, None);
         for (i, f) in r.f.iter().enumerate() {
             let tol = RELTOL * r.scale[i] + ROUNDING * r.rounding[i] + ABSTOL;
             assert!(f.abs() <= tol, "row {i}: {f:e} vs {tol:e}");
         }
         // Off the solution, each row is A x - b.
         let y = [1.0, 3.0, 0.25];
-        let r = residual(&c, &lin, &y);
+        let r = residual(&c, &lin, &y, None);
         let ay = sys.matrix().mul(&y);
         for i in 0..3 {
             let want = ay[i] - sys.rhs()[i];

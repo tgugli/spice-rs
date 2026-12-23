@@ -328,6 +328,7 @@ pub(crate) fn dc_newton(
         dc_hint: true,
         tol: options.newton_tolerances(),
         damping: true,
+        charges: None,
     };
     match newton::solve(c, lin, x, eval, &params) {
         Ok(_) => Ok(()),

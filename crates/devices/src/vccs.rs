@@ -1,9 +1,9 @@
-//! `Gxxx n+ n- nc+ nc- gm`: a linear voltage-controlled current source.
+//! `Gxxx n+ n- nc+ nc- gm [m=..]`: a linear voltage-controlled current source.
 //!
 //! Supported input: four nodes and a transconductance in siemens (any real
-//! number, including zero and negative values). No parameters or flags;
-//! ngspice's `m` multiplier is not supported. The `POLY`, `VALUE=` and `TABLE`
-//! forms are in [`crate::behavioral`].
+//! number, including zero and negative values), and `m=`, the number of
+//! copies in parallel (1 by default). No other parameters or flags. The
+//! `POLY`, `VALUE=` and `TABLE` forms are in [`crate::behavioral`].
 //!
 //! It drives `gm (v(nc+) - v(nc-))` from `n+`, through the source, to `n-`,
 //! as in ngspice: `G1 0 out in 0 1m` pushes 1 mA per volt of `v(in)` into
@@ -14,7 +14,7 @@
 //!   and `n-`.
 //! - AC: the same real transconductance in the real and imaginary halves.
 
-use crate::device::reject_extras;
+use crate::device::Extras;
 use crate::{
     ac, Ac, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step, Tran,
 };
@@ -30,14 +30,16 @@ pub struct Vccs {
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
-    reject_extras(e, 1)?;
+    let mut x = Extras::new(e, 1);
+    let m = x.multiplier()?;
+    x.finish()?;
     let node = |i: usize| b.node(&e.card.nodes[i]);
     Ok(Box::new(Vccs {
         p: node(0),
         n: node(1),
         cp: node(2),
         cn: node(3),
-        gm: e.card.values[0],
+        gm: m * e.card.values[0],
     }))
 }
 
@@ -169,7 +171,7 @@ mod tests {
         // (A second value is refused by the parser, with its line.)
         for (body, what) in [
             ("G1 o 0 a 0 1m off", "g1: \"off\" is not supported"),
-            ("G1 o 0 a 0 1m m=2", "g1: parameter m is not supported"),
+            ("G1 o 0 a 0 1m tc=2", "g1: parameter tc is not supported"),
         ] {
             let n = parse(&format!("t\nR1 a 0 1\n{body}\n.end\n")).unwrap();
             let node = |_: &str| Some(0);

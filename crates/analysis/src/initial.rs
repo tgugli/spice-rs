@@ -318,6 +318,7 @@ fn short_step(
         dc_hint: false,
         tol: options.newton_tolerances(),
         damping: true,
+        charges: Some((step, hist)),
     };
     let mut lin = Vec::with_capacity(c.devices.len() + hist.len());
     for (d, slot) in c.devices.iter().zip(&c.slots) {

@@ -1,9 +1,9 @@
-//! `Cxxx n1 n2 value [ic=volts]`: a linear capacitor.
+//! `Cxxx n1 n2 value [ic=volts] [m=..]`: a linear capacitor.
 //!
-//! Supported input: two nodes, a capacitance and an initial voltage. No
-//! model, other parameters or flags. As in SPICE, `ic=` is used only by a
-//! transient run with `uic`; without it the run starts from the operating
-//! point.
+//! Supported input: two nodes, a capacitance, an initial voltage, and `m=`,
+//! the number of copies in parallel (1 by default). No model, other
+//! parameters or flags. As in SPICE, `ic=` is used only by a transient run
+//! with `uic`; without it the run starts from the operating point.
 //!
 //! - DC: an open circuit (no stamps).
 //! - AC: a susceptance `jωC`.
@@ -11,7 +11,7 @@
 //!   companion model of [`companion`], a conductance in parallel with a
 //!   current source.
 
-use crate::device::{reject_extras, voltage};
+use crate::device::{voltage, Extras};
 use crate::{
     ac, Ac, Build, Dc, Device, DeviceError, History, Lin, Method, Node, Nonlinear, Quantity,
     Reactive, Step, Tran,
@@ -28,11 +28,13 @@ pub struct Capacitor {
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
-    reject_extras(e, 1)?;
+    let mut x = Extras::new(e, 1);
+    let m = x.multiplier()?;
+    x.finish()?;
     Ok(Box::new(Capacitor {
         a: b.node(&e.card.nodes[0]),
         b: b.node(&e.card.nodes[1]),
-        farads: e.card.values[0],
+        farads: m * e.card.values[0],
         ic: e.card.ic.first().copied(),
     }))
 }

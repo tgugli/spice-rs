@@ -784,7 +784,6 @@ fn parse_element(
     }
     if layout.source {
         card.source = Some(parse_source_spec(c)?);
-        return Ok(card);
     }
     for what in layout.values {
         card.values.push(c.value(what)?);
@@ -797,7 +796,9 @@ fn parse_element(
             _ => break,
         }
     }
-    let after = if !card.values.is_empty() {
+    let after = if layout.source {
+        "the source specification"
+    } else if !card.values.is_empty() {
         "the values"
     } else if card.model.is_some() {
         "the model name"
@@ -844,6 +845,8 @@ fn parse_element(
     Ok(card)
 }
 
+/// A source's value specification, up to the end of the line or the first
+/// `key=value` parameter.
 fn parse_source_spec(c: &mut Cursor) -> Result<SourceSpec, ParseError> {
     let mut spec = SourceSpec::default();
     let line = c.line;
@@ -852,6 +855,9 @@ fn parse_source_spec(c: &mut Cursor) -> Result<SourceSpec, ParseError> {
         let Tok::Word(w) = tok else {
             return err(line, format!("unexpected {}", describe(Some(tok))));
         };
+        if c.toks.get(c.pos + 1) == Some(&Tok::Eq) {
+            break;
+        }
         match w.as_str() {
             "dc" => {
                 c.pos += 1;

@@ -89,6 +89,9 @@ const LTE_RELTOL: f64 = 1e-6;
 /// volts for voltage states, amps for current states.
 const LTE_ABSTOL_V: f64 = 1e-9;
 const LTE_ABSTOL_I: f64 = 1e-12;
+/// The same for charges, C: 1 nV on 10 pF, small enough for the femtofarads
+/// of an integrated transistor to stay under relative control.
+const LTE_ABSTOL_Q: f64 = 1e-20;
 /// Allowed error of linear interpolation between two accepted points,
 /// relative to each reported signal's scale (its largest magnitude so far).
 const INTERP_RELTOL: f64 = 1e-4;
@@ -115,6 +118,9 @@ fn lte_abstol(q: Quantity, options: &Options) -> f64 {
     match q {
         Quantity::Voltage => LTE_ABSTOL_V.min(options.vntol),
         Quantity::Current => LTE_ABSTOL_I.min(options.abstol),
+        Quantity::Charge => LTE_ABSTOL_Q,
+        // No error control: any error is allowed.
+        Quantity::Untracked => f64::INFINITY,
     }
 }
 
@@ -344,6 +350,7 @@ pub(crate) fn run(
             dc_hint: false,
             tol: options.newton_tolerances(),
             damping: false,
+            charges: Some((&step_info, &hist)),
         };
         match newton::solve(c, &lin, &mut x_new, &mut eval, &params) {
             Ok(_) => {}

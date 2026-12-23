@@ -1,12 +1,13 @@
-//! `Rxxx n1 n2 value`: a linear resistor.
+//! `Rxxx n1 n2 value [m=..]`: a linear resistor.
 //!
-//! Supported input: two nodes and a resistance, which must not be zero
-//! (it may be negative). No model, parameters or flags.
+//! Supported input: two nodes, a resistance, which must not be zero
+//! (it may be negative), and `m=`, the number of copies in parallel (1 by
+//! default). No model, other parameters or flags.
 //!
 //! - DC and transient: a conductance `1 / R`.
 //! - AC: the same real conductance.
 
-use crate::device::reject_extras;
+use crate::device::Extras;
 use crate::{
     ac, Ac, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step, Tran,
 };
@@ -20,7 +21,9 @@ pub struct Resistor {
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
-    reject_extras(e, 1)?;
+    let mut x = Extras::new(e, 1);
+    let m = x.multiplier()?;
+    x.finish()?;
     let ohms = e.card.values[0];
     if ohms == 0.0 {
         return Err(DeviceError::at(
@@ -31,7 +34,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
     Ok(Box::new(Resistor {
         a: b.node(&e.card.nodes[0]),
         b: b.node(&e.card.nodes[1]),
-        ohms,
+        ohms: ohms / m,
     }))
 }
 

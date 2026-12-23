@@ -117,7 +117,7 @@ fn coupling(e: &Element, netlist: &Netlist) -> Result<Coupling, DeviceError> {
                 format!("{}: {refname} is not an inductor", e.name),
             ));
         }
-        *l = other.card.values[0];
+        *l = crate::inductor::inductance(other)?;
     }
     let [l1, l2] = &e.card.refs[..] else {
         unreachable!("the layout of K has two references");

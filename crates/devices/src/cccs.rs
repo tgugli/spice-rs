@@ -1,9 +1,9 @@
-//! `Fxxx n+ n- vname gain`: a linear current-controlled current source.
+//! `Fxxx n+ n- vname gain [m=..]`: a linear current-controlled current source.
 //!
 //! Supported input: two nodes, the name of the controlling independent
 //! voltage source, and a current gain (any real number, zero and negative
-//! included). No parameters or flags (ngspice's `m=` multiplier is
-//! refused).
+//! included), and `m=`, the number of copies in parallel (1 by default). No
+//! other parameters or flags.
 //!
 //! The source carries `gain * i(vname)` from `n+`, through the source, to
 //! `n-`: the current leaves node `n+` and enters node `n-`, as in ngspice.
@@ -17,7 +17,7 @@
 //!   branch's column of the `n+` and `n-` KCL rows.
 //! - AC: the same real gain, in both halves of the system.
 
-use crate::device::reject_extras;
+use crate::device::Extras;
 use crate::{
     Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step, Tran,
 };
@@ -37,7 +37,9 @@ pub struct Cccs {
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
-    reject_extras(e, 1)?;
+    let mut x = Extras::new(e, 1);
+    let m = x.multiplier()?;
+    x.finish()?;
     Ok(Box::new(Cccs {
         name: e.name.clone(),
         line: e.line,
@@ -45,7 +47,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         neg: b.node(&e.card.nodes[1]),
         control: e.card.refs[0].clone(),
         kc: usize::MAX,
-        gain: e.card.values[0],
+        gain: m * e.card.values[0],
     }))
 }
 
@@ -281,7 +283,7 @@ pub(crate) mod tests {
             e.to_string(),
             "line 3: f1: controlling source r1 is not an independent voltage source"
         );
-        for body in ["F1 a 0 v1 2 m=2", "F1 a 0 v1 2 off"] {
+        for body in ["F1 a 0 v1 2 tc=2", "F1 a 0 v1 2 off"] {
             let n = spice_netlist::parse(&format!("t\nV1 a 0 1\n{body}\n.end\n")).unwrap();
             let node = |_: &str| None;
             let b = Build::new(&n, &node);

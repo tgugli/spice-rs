@@ -1,16 +1,18 @@
-//! `Lxxx n1 n2 value [ic=amps]`: a linear inductor.
+//! `Lxxx n1 n2 value [ic=amps] [m=..]`: a linear inductor.
 //!
-//! Supported input: two nodes, an inductance and an initial current. No
-//! model, other parameters or flags. As in SPICE, `ic=` is used only by a
-//! transient run with `uic`; without it the run starts from the operating
-//! point. Its current is a branch unknown, reported as `i(lxxx)`.
+//! Supported input: two nodes, an inductance, an initial current (of all the
+//! copies together), and `m=`, the number of copies in parallel (1 by
+//! default), which divides the inductance. No model, other parameters or
+//! flags. As in SPICE, `ic=` is used only by a transient run with `uic`;
+//! without it the run starts from the operating point. Its current is a
+//! branch unknown, reported as `i(lxxx)`.
 //!
 //! - DC: a short circuit (a 0 V source).
 //! - AC: `v(a) - v(b) - jωL i = 0` in its branch.
 //! - Transient: its current is a state variable; each step is the
 //!   companion model of [`companion`], a Thevenin branch.
 
-use crate::device::{reject_extras, voltage};
+use crate::device::{voltage, Extras};
 use crate::{
     ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Method, Node, Nonlinear, Quantity,
     Reactive, Step, Tran, Unknowns,
@@ -29,14 +31,23 @@ pub struct Inductor {
     ic: Option<f64>,
 }
 
+/// Element `e`'s inductance, H: the value over the number of copies in
+/// parallel. The mutual inductances of [`crate::mutual`] are relative to
+/// this one.
+pub(crate) fn inductance(e: &Element) -> Result<f64, DeviceError> {
+    let mut x = Extras::new(e, 1);
+    let m = x.multiplier()?;
+    x.finish()?;
+    Ok(e.card.values[0] / m)
+}
+
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
-    reject_extras(e, 1)?;
     Ok(Box::new(Inductor {
         name: e.name.clone(),
         a: b.node(&e.card.nodes[0]),
         b: b.node(&e.card.nodes[1]),
         k: usize::MAX,
-        henries: e.card.values[0],
+        henries: inductance(e)?,
         ic: e.card.ic.first().copied(),
     }))
 }
