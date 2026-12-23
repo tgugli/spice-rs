@@ -289,6 +289,11 @@ def ngspice(n, options, check_stepping=True, strip_off=False):
                         names[want] = x
             if None in names.values():
                 raise Reject(f"no .tf results in the log: {v}")
+            if any(re.match(r"\.tf\s+i\s*\(", l, re.I) for l in n.lines):
+                # ngspice-47 gives 1e20 for the output impedance of any output
+                # current: it computes 1 / MAX(1e-20, i) (tfanal.c), but i is
+                # negative for a passive circuit. It is not a reference.
+                del names["output_impedance"]
             blocks.append(
                 {"analysis": "tf", "columns": list(names), "rows": [list(names.values())]}
             )
