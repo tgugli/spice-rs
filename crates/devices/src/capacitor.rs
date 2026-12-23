@@ -26,8 +26,8 @@
 use crate::device::{voltage, Extras};
 use crate::temperature::kelvin;
 use crate::{
-    ac, Ac, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Quantity, Reactive,
-    Step, Tran,
+    ac, Ac, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource, Nonlinear, Quantity,
+    Reactive, Step, Tran,
 };
 use spice_mna::System;
 use spice_netlist::{Element, Model};
@@ -199,6 +199,10 @@ impl Device for Capacitor {
 
     fn load_ac(&self, sys: &mut System, ac: &Ac) {
         ac::susceptance(sys, ac.n, self.a, self.b, ac.omega * self.farads);
+    }
+
+    fn noise(&self, _: &Ac) -> Option<Vec<NoiseSource>> {
+        Some(Vec::new())
     }
 
     fn breakpoints(&self, _tran: &Tran) -> Result<Vec<f64>, DeviceError> {

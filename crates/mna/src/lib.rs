@@ -30,6 +30,8 @@
 //! The dense [`Lu`] is kept as a reference: the tests run the same checks
 //! on top of it and compare the two factorizations.
 
+pub mod pencil;
+
 use std::cell::RefCell;
 use std::fmt;
 use std::sync::OnceLock;
@@ -271,6 +273,15 @@ impl System {
         self.dense.get_or_init(|| self.assemble().to_dense())
     }
 
+    /// The assembled matrix's entries, as (row, column, value), by column
+    /// and then row. Entries that were stamped but are zero are included.
+    pub fn entries(&self) -> Vec<(usize, usize, f64)> {
+        let a = self.assemble();
+        (0..self.n)
+            .flat_map(|c| a.col(c).map(move |(r, v)| (r, c, v)).collect::<Vec<_>>())
+            .collect()
+    }
+
     /// The assembled right-hand side.
     pub fn rhs(&self) -> &[f64] {
         &self.rhs
@@ -306,6 +317,42 @@ impl System {
             self.rhs[r] += v;
             self.rhs_terms.push((r, v));
         }
+    }
+
+    /// Make the right-hand side zero, as if nothing had been stamped there.
+    pub fn clear_rhs(&mut self) {
+        self.rhs.fill(0.0);
+        self.rhs_terms.clear();
+    }
+
+    /// How many matrix terms have been stamped so far, for
+    /// [`System::transposed`].
+    pub fn term_count(&self) -> usize {
+        self.terms.len()
+    }
+
+    /// The transposed matrix, with a zero right-hand side. `ends` is
+    /// [`System::term_count`] after each device was stamped: a device's
+    /// terms that land in one equation of the transpose become one group
+    /// there (see [`System::add_group`]).
+    ///
+    /// # Panics
+    ///
+    /// If `ends` isn't increasing or doesn't cover every term.
+    pub fn transposed(&self, ends: &[usize]) -> System {
+        assert_eq!(ends.last().copied().unwrap_or(0), self.terms.len());
+        let mut out = System::new(self.n);
+        let mut start = 0;
+        for &end in ends {
+            let mut terms: Vec<&Term> = self.terms[start..end].iter().collect();
+            terms.sort_by_key(|t| t.col);
+            for group in terms.chunk_by(|a, b| a.col == b.col) {
+                let row: Vec<_> = group.iter().map(|t| (Some(t.row), t.val)).collect();
+                out.add_group(Some(group[0].col), &row);
+            }
+            start = end;
+        }
+        out
     }
 
     /// A conductance `g` between nodes `a` and `b`.

@@ -13,10 +13,10 @@
 //! - DC and transient: the branch equation above, with no right-hand side.
 //! - AC: the same real gain in the real and imaginary halves.
 
-use crate::device::reject_extras;
+use crate::device::{reject_extras, voltage};
 use crate::{
-    ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step,
-    Tran, Unknowns,
+    ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource, Nonlinear,
+    Reactive, Step, Tran, Unknowns,
 };
 use spice_mna::System;
 use spice_netlist::Element;
@@ -96,6 +96,14 @@ impl Device for Vcvs {
             Some(k + n),
             &[(ac::im(n, self.cp), -g), (ac::im(n, self.cn), g)],
         );
+    }
+
+    fn noise(&self, _: &Ac) -> Option<Vec<NoiseSource>> {
+        Some(Vec::new())
+    }
+
+    fn value_derivative(&self, x: &[f64]) -> Option<Vec<(Node, f64)>> {
+        Some(vec![(Some(self.k), -voltage(x, self.cp, self.cn))])
     }
 
     fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {

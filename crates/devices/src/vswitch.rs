@@ -22,6 +22,7 @@
 //!   reloads every switch from a state it never set before `.ac`, so it
 //!   always uses `ROFF` there; this follows the state it means to use,
 //!   which agrees with it for a switch that is off at the operating point.)
+//! - Noise: thermal noise of that conductance.
 //! - Transient: the state is held per accepted time point: each time point
 //!   starts from the last accepted state and is re-decided at every Newton
 //!   iteration, as at DC. The switch adds no truncation error of its own
@@ -39,8 +40,8 @@
 
 use crate::device::voltage;
 use crate::{
-    ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Quantity,
-    Reactive, Step, Tran, GMIN,
+    ac, noise, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource,
+    Nonlinear, Quantity, Reactive, Step, Tran, GMIN,
 };
 use spice_mna::System;
 use spice_netlist::{Element, Model};
@@ -256,6 +257,8 @@ pub(crate) struct SwitchDevice {
     neg: Node,
     control: Control,
     sw: Switch,
+    /// Thermal voltage at the circuit's temperature, V.
+    vt: f64,
     /// The state the last [`Nonlinear::load`] stamped, for
     /// [`Nonlinear::currents`], which gets only the solution: Newton checks
     /// the residual right after the solve that used it, and an iteration
@@ -327,6 +330,7 @@ pub(crate) fn build_switch(
             g_off: 1.0 / p.roff,
             on,
         },
+        vt: b.thermal_voltage(),
         stamped: AtomicU8::new(State::ReallyOff.code()),
     }))
 }
@@ -390,6 +394,16 @@ impl Device for SwitchDevice {
     fn load_ac(&self, sys: &mut System, ac: &Ac) {
         let s = State::from_f64(ac.eval_op[0]);
         ac::conductance(sys, ac.n, self.pos, self.neg, self.sw.g(s));
+    }
+
+    fn noise(&self, ac: &Ac) -> Option<Vec<NoiseSource>> {
+        let s = State::from_f64(ac.eval_op[0]);
+        Some(vec![noise::thermal(
+            self.pos,
+            self.neg,
+            self.sw.g(s),
+            self.vt,
+        )])
     }
 
     fn breakpoints(&self, _tran: &Tran) -> Result<Vec<f64>, DeviceError> {

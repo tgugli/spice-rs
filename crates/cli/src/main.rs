@@ -13,6 +13,13 @@
 //! - `.tran`: `time`, then the signals, then one row per time point.
 //! - `.ac`: `frequency`, then `<signal>.re` and `<signal>.im` for each
 //!   signal, then one row per frequency.
+//! - `.noise`: `frequency,onoise_spectrum,inoise_spectrum`, then one row per
+//!   frequency.
+//! - `.tf`: `transfer_function,output_impedance,input_impedance`, then one row.
+//! - `.sens`: the elements' names, then one row of sensitivities.
+//! - `.pz`: `pole(k).re,pole(k).im` for each pole, then `zero(k).re`,
+//!   `zero(k).im` for each zero, then one row, in rad/s. If there are none
+//!   at all, `poles` and `zeros` (those asked for), then a row of zeros.
 //! - `.meas`: every measurement's name, then one row of values.
 //! - `.four`: `frequency`, then `<signal>.mag` and `<signal>.phase` (in
 //!   degrees, of a sine, as ngspice prints it) for each signal, then one row
@@ -29,7 +36,8 @@
 //! truncated), an empty sweep, a non-finite value, or time going backwards.
 
 use spice_analysis::{
-    AcSweep, AnalysisResult, Complex64, DcSweep, FourierSeries, Measurements, OpPoint, Waveform,
+    AcSweep, AnalysisResult, Complex64, DcSweep, FourierSeries, Measurements, OpPoint, PolesZeros,
+    Table, Waveform,
 };
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -273,6 +281,43 @@ fn four_csv<W: Write>(f: &FourierSeries, out: &mut Csv<W>) -> Result<(), String>
     Ok(())
 }
 
+/// Any result as its [`Table`]: the column names, then the rows.
+fn table_csv<W: Write>(t: &Table, out: &mut Csv<W>) -> Result<(), String> {
+    let rows = t.data.first().map_or(0, Vec::len);
+    if rows == 0 {
+        return Err(format!(".{} has nothing to report", t.analysis));
+    }
+    out.text(&t.columns.join(","));
+    out.text("\n");
+    for k in 0..rows {
+        for (i, (name, values)) in t.columns.iter().zip(&t.data).enumerate() {
+            if i > 0 {
+                out.text(",");
+            }
+            out.value(values[k], || {
+                format!(".{}: {name}, row {}", t.analysis, k + 1)
+            })?;
+        }
+        out.text("\n");
+    }
+    Ok(())
+}
+
+/// The poles and zeros, or, when there are none of either, how many there
+/// are of each that was asked for (0), as a row with no columns can't be
+/// told from no result.
+fn pz_csv<W: Write>(p: &PolesZeros, out: &mut Csv<W>) -> Result<(), String> {
+    let t = AnalysisResult::Pz(p.clone()).table();
+    if !t.columns.is_empty() {
+        return table_csv(&t, out);
+    }
+    let asked = [("poles", &p.poles), ("zeros", &p.zeros)]
+        .into_iter()
+        .filter(|(_, roots)| roots.is_some());
+    let (columns, data) = asked.map(|(name, _)| (name.to_owned(), vec![0.0])).unzip();
+    table_csv(&Table { columns, data, ..t }, out)
+}
+
 /// The CSV for `results`: one block per analysis, separated by blank lines.
 fn results_csv<W: Write>(results: &[AnalysisResult], out: &mut Csv<W>) -> Result<(), String> {
     for (k, r) in results.iter().enumerate() {
@@ -286,6 +331,10 @@ fn results_csv<W: Write>(results: &[AnalysisResult], out: &mut Csv<W>) -> Result
             AnalysisResult::Ac(s) => ac_csv(s, out),
             AnalysisResult::Meas(m) => meas_csv(m, out),
             AnalysisResult::Four(f) => four_csv(f, out),
+            AnalysisResult::Tf(_) | AnalysisResult::Sens(_) | AnalysisResult::Noise(_) => {
+                table_csv(&r.table(), out)
+            }
+            AnalysisResult::Pz(p) => pz_csv(p, out),
         }?;
     }
     Ok(())
@@ -608,5 +657,33 @@ mod tests {
         bad.time.pop();
         let results = [AnalysisResult::Ac(rc_sweep()), AnalysisResult::Tran(bad)];
         assert!(results_csv(&results).is_err());
+    }
+
+    #[test]
+    fn small_signal_results_are_their_tables() {
+        let run = |cards: &str| {
+            let src = format!("t\nV1 a 0 1\nR1 a b 1k\nR2 b 0 1k\n{cards}\n.end\n");
+            let n = spice_netlist::parse(&src).unwrap();
+            results_csv(&spice_analysis::run(&n).unwrap())
+        };
+        assert_eq!(
+            run(".tf v(b) V1").unwrap(),
+            "transfer_function,output_impedance,input_impedance\n\
+             5.000000000000000e-01,5.000000000000000e+02,2.000000000000000e+03\n"
+        );
+        assert_eq!(
+            run(".sens v(b)").unwrap(),
+            "v1,r1,r2\n5.000000000000000e-01,-2.500000000000000e-04,2.500000000000000e-04\n"
+        );
+        let noise = run(".noise v(b) V1 dec 1 1 10").unwrap();
+        assert!(noise.starts_with("frequency,onoise_spectrum,inoise_spectrum\n1.0"));
+        assert_eq!(noise.lines().count(), 3);
+        // No roots is an answer too, and other results are still written.
+        assert_eq!(
+            run(".pz a 0 b 0 vol pz").unwrap(),
+            "poles,zeros\n0.000000000000000e+00,0.000000000000000e+00\n"
+        );
+        let two = run(".op\n.pz a 0 b 0 vol zer").unwrap();
+        assert!(two.ends_with("\n\nzeros\n0.000000000000000e+00\n"), "{two}");
     }
 }

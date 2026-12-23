@@ -57,13 +57,15 @@
 //!   the forward bulk junction.
 //! - AC: the conductances and transconductances at the operating point,
 //!   and `RD`, `RS`. No capacitances.
+//! - Noise: channel thermal noise, `4 k T (2/3) |gm|`, and thermal noise
+//!   of `RD` and `RS`. No flicker noise (`KF`, `AF`).
 //! - Transient: as at DC, at each time point. No charge storage.
 
 use crate::device::{at_terminal, pnjlim, voltage, Extras};
 use crate::temperature::{kelvin, Temps};
 use crate::{
-    ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step,
-    Tran, Unknowns, GMIN,
+    ac, noise, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource,
+    Nonlinear, Reactive, Step, Tran, Unknowns, GMIN,
 };
 use spice_mna::System;
 use spice_netlist::{Element, Model};
@@ -477,6 +479,8 @@ pub struct MosDevice {
     model: Mos1,
     rd: f64,
     rs: f64,
+    /// Thermal voltage at its temperature, V.
+    vt: f64,
     /// `ic=`: vds, vgs, vbs, V, as many as are given.
     ic: Vec<f64>,
 }
@@ -530,6 +534,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         },
         rd: p.rd,
         rs: p.rs,
+        vt: p.vt,
         ic: card.ic.clone(),
     }))
 }
@@ -658,6 +663,17 @@ impl Device for MosDevice {
             sys.add_group(row, &terms);
             sys.add_group(ac::im(a.n, row), &terms.map(|(c, v)| (ac::im(a.n, c), v)));
         }
+    }
+
+    fn noise(&self, ac: &Ac) -> Option<Vec<NoiseSource>> {
+        let e = self.model.eval(self.bias(ac.x_op));
+        let mut out = vec![noise::thermal(self.dp, self.sp, 2.0 / 3.0 * e.gm, self.vt)];
+        for (a, b, r) in [(self.d, self.dp, self.rd), (self.s, self.sp, self.rs)] {
+            if r > 0.0 {
+                out.push(noise::thermal(a, b, 1.0 / r, self.vt));
+            }
+        }
+        Some(out)
     }
 
     fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {

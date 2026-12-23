@@ -10,12 +10,15 @@
 //! `tests/golden/corpus/README.md` for every analysis kind):
 //! - signals are `v(node)` then `i(element)`, each sorted by name;
 //! - a swept analysis puts its scale first: `v-sweep`/`i-sweep` (`.dc`),
-//!   `time` (`.tran`), `frequency` (`.ac`);
+//!   `time` (`.tran`), `frequency` (`.ac`, `.noise`);
 //! - a complex signal is two columns, `<name>.re` and `<name>.im`;
 //! - `.meas` has a column per measurement, by name, and `.four` two per
 //!   harmonic k of each signal, `<name>.h<k>.re` and `.im`.
 
-use crate::{AcSweep, AnalysisResult, DcSweep, FourierSeries, Measurements, OpPoint, Waveform};
+use crate::{
+    AcSweep, AnalysisResult, DcSweep, FourierSeries, Measurements, NoiseSpectrum, OpPoint,
+    PolesZeros, Sensitivities, TransferFunction, Waveform,
+};
 use std::collections::BTreeMap;
 
 /// One analysis result as columns of numbers.
@@ -112,6 +115,28 @@ fn meas_table(m: &Measurements) -> Table {
     t
 }
 
+fn tf_table(r: &TransferFunction) -> Table {
+    let mut t = Table {
+        analysis: "tf".into(),
+        ..Table::default()
+    };
+    t.push("transfer_function".into(), vec![r.gain]);
+    t.push("output_impedance".into(), vec![r.output_resistance]);
+    t.push("input_impedance".into(), vec![r.input_resistance]);
+    t
+}
+
+fn sens_table(s: &Sensitivities) -> Table {
+    let mut t = Table {
+        analysis: "sens".into(),
+        ..Table::default()
+    };
+    for (name, v) in &s.values {
+        t.push(name.clone(), vec![*v]);
+    }
+    t
+}
+
 fn four_table(f: &FourierSeries) -> Table {
     let mut t = Table {
         analysis: "four".into(),
@@ -121,6 +146,31 @@ fn four_table(f: &FourierSeries) -> Table {
         for (k, z) in harmonics.iter().enumerate() {
             t.push(format!("{name}.h{k}.re"), vec![z.re]);
             t.push(format!("{name}.h{k}.im"), vec![z.im]);
+        }
+    }
+    t
+}
+
+fn noise_table(n: &NoiseSpectrum) -> Table {
+    let mut t = Table {
+        analysis: "noise".into(),
+        ..Table::default()
+    };
+    t.push("frequency".into(), n.freq.clone());
+    t.push("onoise_spectrum".into(), n.output.clone());
+    t.push("inoise_spectrum".into(), n.input.clone());
+    t
+}
+
+fn pz_table(r: &PolesZeros) -> Table {
+    let mut t = Table {
+        analysis: "pz".into(),
+        ..Table::default()
+    };
+    for (what, roots) in [("pole", &r.poles), ("zero", &r.zeros)] {
+        for (k, z) in roots.iter().flatten().enumerate() {
+            t.push(format!("{what}({}).re", k + 1), vec![z.re]);
+            t.push(format!("{what}({}).im", k + 1), vec![z.im]);
         }
     }
     t
@@ -136,6 +186,10 @@ impl AnalysisResult {
             AnalysisResult::Ac(s) => ac_table(s),
             AnalysisResult::Meas(m) => meas_table(m),
             AnalysisResult::Four(f) => four_table(f),
+            AnalysisResult::Tf(t) => tf_table(t),
+            AnalysisResult::Sens(s) => sens_table(s),
+            AnalysisResult::Noise(n) => noise_table(n),
+            AnalysisResult::Pz(p) => pz_table(p),
         }
     }
 }

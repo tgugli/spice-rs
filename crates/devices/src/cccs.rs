@@ -19,7 +19,8 @@
 
 use crate::device::Extras;
 use crate::{
-    Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step, Tran,
+    Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource, Nonlinear, Reactive,
+    Step, Tran,
 };
 use spice_mna::System;
 use spice_netlist::Element;
@@ -33,7 +34,10 @@ pub struct Cccs {
     control: String,
     /// The controlling source's branch current unknown, set in `bind`.
     kc: usize,
+    /// All copies together.
     gain: f64,
+    /// The number of copies.
+    m: f64,
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
@@ -48,6 +52,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         control: e.card.refs[0].clone(),
         kc: usize::MAX,
         gain: m * e.card.values[0],
+        m,
     }))
 }
 
@@ -115,6 +120,15 @@ impl Device for Cccs {
             sys.add(at(self.pos), kc, self.gain);
             sys.add(at(self.neg), kc, -self.gain);
         }
+    }
+
+    fn noise(&self, _: &Ac) -> Option<Vec<NoiseSource>> {
+        Some(Vec::new())
+    }
+
+    fn value_derivative(&self, x: &[f64]) -> Option<Vec<(Node, f64)>> {
+        let i = self.m * x[self.kc];
+        Some(vec![(self.pos, i), (self.neg, -i)])
     }
 
     fn breakpoints(&self, _tran: &Tran) -> Result<Vec<f64>, DeviceError> {

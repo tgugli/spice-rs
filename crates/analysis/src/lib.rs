@@ -1,4 +1,5 @@
-//! Analyses: DC operating point, DC sweep, transient, AC.
+//! Analyses: DC operating point, DC sweep, transient, AC, transfer function,
+//! sensitivity, noise, poles and zeros.
 //!
 //! [`run`] executes every analysis card in a netlist, in order, and returns
 //! one [`AnalysisResult`] per card. After those come the numbers computed from
@@ -33,7 +34,10 @@
 //! - the DC sweep (`.dc`) of an independent source, a resistor or the
 //!   temperature, or of two of them nested, one operating point per sweep
 //!   value, each started from the previous one (see the `sweep` module);
-//! - small-signal AC (`.ac`), linearized at the operating point;
+//! - small-signal AC (`.ac`), linearized at the operating point, and on the
+//!   same linearized circuit the DC transfer function (`.tf`), DC
+//!   sensitivity (`.sens`), noise (`.noise`) and poles and zeros (`.pz`),
+//!   each in the module of its name;
 //! - transient (`.tran`), backward Euler after each breakpoint and
 //!   trapezoidal or second-order Gear otherwise, under local truncation
 //!   error and interpolation error step control (see the `tran` module);
@@ -43,13 +47,18 @@ mod ac;
 mod circuit;
 mod four;
 mod initial;
+mod linear;
 mod measure;
 mod newton;
+mod noise;
 mod options;
 mod past;
+mod pz;
+mod sens;
 mod stepping;
 mod sweep;
 mod table;
+mod tf;
 mod tran;
 
 pub use four::FourierSeries;
@@ -57,6 +66,7 @@ pub use measure::Measurements;
 pub use table::Table;
 
 use circuit::Circuit;
+use linear::Linearized;
 use newton::NewtonError;
 use spice_devices::{DcMode, DeviceError, Tran};
 use spice_netlist::{Analysis, Netlist};
@@ -76,6 +86,10 @@ pub enum AnalysisResult {
     Meas(Measurements),
     /// One `.four` card's harmonics.
     Four(FourierSeries),
+    Tf(TransferFunction),
+    Sens(Sensitivities),
+    Noise(NoiseSpectrum),
+    Pz(PolesZeros),
 }
 
 /// DC operating point (`.op`).
@@ -132,6 +146,42 @@ pub struct AcSweep {
     pub freq: Vec<f64>,
     pub voltages: BTreeMap<String, Vec<Complex64>>,
     pub currents: BTreeMap<String, Vec<Complex64>>,
+}
+
+/// DC transfer function (`.tf`): the small-signal gain from a source to an
+/// output, in the output's unit per the source's, and the resistances seen
+/// at the two, in ohms (1e20 for an open circuit).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TransferFunction {
+    pub gain: f64,
+    pub output_resistance: f64,
+    pub input_resistance: f64,
+}
+
+/// DC sensitivities (`.sens`): per element, by lowercase name in netlist
+/// order, the output's change per unit of the element's value.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Sensitivities {
+    pub values: Vec<(String, f64)>,
+}
+
+/// Noise spectral densities (`.noise`) at each frequency, in Hz.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NoiseSpectrum {
+    pub freq: Vec<f64>,
+    /// At the output, V/√Hz.
+    pub output: Vec<f64>,
+    /// Referred to the input source, V/√Hz or A/√Hz.
+    pub input: Vec<f64>,
+}
+
+/// Poles and zeros (`.pz`), in rad/s, each by increasing magnitude, a
+/// complex pair with its positive imaginary part first. The one not asked
+/// for is `None`; one that is empty was asked for, and there are none.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PolesZeros {
+    pub poles: Option<Vec<Complex64>>,
+    pub zeros: Option<Vec<Complex64>>,
 }
 
 /// Why an analysis could not produce an answer.
@@ -301,8 +351,24 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
                 tran::run(&circuit, start, tran, tstart, h_max, options).map(AnalysisResult::Tran)
             }
             Analysis::Ac(ref sweep) => {
-                let (x, eval) = dc_solution(&circuit, options, DcMode::Op)?;
-                ac::sweep(&circuit, &x, &eval, sweep.frequencies()).map(AnalysisResult::Ac)
+                Linearized::at_op(&circuit, options, |l| ac::sweep(l, sweep.frequencies()))
+                    .map(AnalysisResult::Ac)
+            }
+            Analysis::Tf(ref card) => {
+                Linearized::at_op(&circuit, options, |l| tf::run(netlist, l, card))
+                    .map(AnalysisResult::Tf)
+            }
+            Analysis::Sens(ref card) => {
+                Linearized::at_op(&circuit, options, |l| sens::run(netlist, l, card))
+                    .map(AnalysisResult::Sens)
+            }
+            Analysis::Noise(ref card) => {
+                Linearized::at_op(&circuit, options, |l| noise::run(netlist, l, card))
+                    .map(AnalysisResult::Noise)
+            }
+            Analysis::Pz(ref card) => {
+                Linearized::at_op(&circuit, options, |l| pz::run(netlist, l, card))
+                    .map(AnalysisResult::Pz)
             }
         })
         .collect::<Result<Vec<_>, SimError>>()?;

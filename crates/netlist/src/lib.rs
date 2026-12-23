@@ -16,8 +16,9 @@
 //! - the analysis cards are `.op`, `.dc name start stop incr [name2 start2
 //!   stop2 incr2]` (sweeping independent `V` and `I` sources, resistors and
 //!   `temp`; see [`DcSweep`]), `.tran tstep tstop [tstart [tmax]] [uic]` and `.ac
-//!   dec|oct|lin n fstart fstop` (see [`FreqSweep`]), and `.end` ends the
-//!   netlist;
+//!   dec|oct|lin n fstart fstop` (see [`FreqSweep`]), the other small-signal
+//!   analyses (`.tf`, `.sens`, `.noise` and `.pz`, see [`smallsignal`]), and
+//!   `.end` ends the netlist;
 //! - `.ic v(node)=volts ...` and `.nodeset v(node)=volts ...` become
 //!   [`NodeVoltage`]s; what they do is up to the analyses;
 //! - `.options name[=value] ...` entries are kept in [`Netlist::options`];
@@ -40,6 +41,9 @@ pub mod behavioral;
 pub mod expr;
 pub mod layout;
 pub mod measure;
+pub mod smallsignal;
+
+pub use smallsignal::{Noise, Output, PoleZero, Sensitivity, TransferFunction};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -268,6 +272,14 @@ pub enum Analysis {
     },
     /// `.ac dec|oct|lin points fstart fstop`
     Ac(FreqSweep),
+    /// `.tf output source`
+    Tf(TransferFunction),
+    /// `.sens output`
+    Sens(Sensitivity),
+    /// `.noise output source dec|oct|lin points fstart fstop`
+    Noise(Noise),
+    /// `.pz in+ in- out+ out- vol|cur pol|zer|pz`
+    Pz(PoleZero),
 }
 
 /// The name `.dc` sweeps the circuit's temperature under.
@@ -1247,7 +1259,10 @@ fn parse_card(card: &str, c: &mut Cursor) -> Result<Parsed, ParseError> {
             c.finish(".model")?;
             Ok(Parsed::Model(name, Model { kind, params, line }))
         }
-        _ => err(line, format!("card .{card} is not supported")),
+        _ => match smallsignal::parse_card(card, c)? {
+            Some(a) => Ok(Parsed::Analysis(a)),
+            None => err(line, format!("card .{card} is not supported")),
+        },
     }
 }
 
@@ -1410,6 +1425,7 @@ pub fn parse(src: &str) -> Result<Netlist, ParseError> {
             }
         }
     }
+    smallsignal::check(&analyses, &elements)?;
     for (card, voltages) in [(".ic", &initial_voltages), (".nodeset", &nodesets)] {
         check_node_voltages(card, voltages, &elements)?;
     }

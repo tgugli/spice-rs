@@ -77,14 +77,17 @@
 //!   floor), using the plain thermal voltage as ngspice's BJT does.
 //! - AC: the small-signal conductances at the operating point. No junction
 //!   or diffusion capacitance yet.
+//! - Noise: shot noise of the collector and base currents, `2 q |i|`,
+//!   each to the emitter, and thermal noise of `RC`, `RB` and `RE`. No
+//!   flicker noise (`KF`, `AF`).
 //! - Transient: as at DC, at each time point, starting from the last
 //!   accepted point. No charge storage yet.
 
 use crate::device::{at_terminal, pnjlim, voltage, Extras};
 use crate::temperature::{kelvin, Temps};
 use crate::{
-    ac, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear,
-    Reactive, Step, Tran, Unknowns, GMIN,
+    ac, noise, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node,
+    NoiseSource, Nonlinear, Reactive, Step, Tran, Unknowns, GMIN,
 };
 use spice_mna::System;
 use spice_netlist::{Element, Model};
@@ -617,6 +620,18 @@ impl Device for BjtDevice {
                 &terms.map(|(n, g)| (ac::im(ac.n, n), g)),
             );
         }
+    }
+
+    fn noise(&self, ac: &Ac) -> Option<Vec<NoiseSource>> {
+        let (vbe, vbc) = self.junctions(ac.x_op);
+        let op = self.model.eval(vbe, vbc);
+        let mut out: Vec<NoiseSource> = self
+            .resistances()
+            .map(|(a, b, g)| noise::thermal(a, b, g, self.model.vt))
+            .collect();
+        out.push(noise::shot(self.ci, self.ei, op.ic()));
+        out.push(noise::shot(self.bi, self.ei, op.ib()));
+        Some(out)
     }
 
     fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {

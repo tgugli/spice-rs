@@ -26,6 +26,7 @@
 //!   first iterations don't reach is refused as not converging.
 //! - AC: the derivatives at the operating point, at `time` = 0. An infinite
 //!   one (`sqrt` at 0) is refused by the solver.
+//! - Noise: none, as in ngspice.
 //! - Transient: the same at each time point. A comparison or step function
 //!   that changes between two time points is a discrete change
 //!   ([`Nonlinear::discrete_change`]), as for a switch: the transient
@@ -41,8 +42,8 @@
 //!   substitutes one (1e32, -1e99, 0).
 
 use crate::{
-    ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Quantity,
-    Reactive, Step, Tran, Unknowns,
+    ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource, Nonlinear,
+    Quantity, Reactive, Step, Tran, Unknowns,
 };
 use spice_mna::System;
 use spice_netlist::behavioral::Output;
@@ -305,6 +306,10 @@ impl Device for Behavioral {
         self.program.gradient(&v, &mut grad);
         self.stamp(sys, &grad, 0);
         self.stamp(sys, &grad, a.n);
+    }
+
+    fn noise(&self, _: &Ac) -> Option<Vec<NoiseSource>> {
+        Some(Vec::new())
     }
 
     fn breakpoints(&self, _: &Tran) -> Result<Vec<f64>, DeviceError> {

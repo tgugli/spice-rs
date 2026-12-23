@@ -30,8 +30,8 @@
 //! iteration can evaluate the circuit's equations exactly at an iterate
 //! (with each term's own rounding scale), not only assemble the matrix.
 
-use crate::temperature::{kelvin, Temps};
-use crate::{Lin, Node, T_NOMINAL};
+use crate::temperature::{kelvin, thermal_voltage_at, Temps};
+use crate::{Lin, Node, NoiseSource, T_NOMINAL};
 use spice_mna::System;
 use spice_netlist::{layout, Element, Model, Netlist, OptionValue};
 use std::fmt;
@@ -249,6 +249,11 @@ impl<'a> Build<'a> {
             Some(OptionValue::Number(c)) => kelvin(*c).unwrap_or(T_NOMINAL),
             _ => T_NOMINAL,
         }
+    }
+
+    /// Thermal voltage at the circuit's temperature, V.
+    pub fn thermal_voltage(&self) -> f64 {
+        thermal_voltage_at(self.temperature_option("temp"))
     }
 
     /// The temperatures of the element whose line `x` reads, taking its
@@ -514,6 +519,27 @@ pub trait Device {
 
     /// Stamp the small-signal model at the operating point `ac.x_op`.
     fn load_ac(&self, sys: &mut System, ac: &Ac);
+
+    /// The device's noise currents at the operating point `ac.x_op` and
+    /// frequency `ac.omega`: empty for a noiseless device, and `None`, the
+    /// default, for one whose noise isn't implemented, which `.noise` then
+    /// refuses rather than leave out.
+    fn noise(&self, _ac: &Ac) -> Option<Vec<NoiseSource>> {
+        None
+    }
+
+    // ----------------------------------------------------- sensitivity
+
+    /// How the circuit's DC equations at solution `x` change with the
+    /// device's value (a resistor's ohms, a source's volts, a controlled
+    /// source's gain), per unit of it: `(equation, derivative)` terms, where
+    /// an equation is the current leaving a node, or a branch's voltage
+    /// drop less what it should be. `None`, the default, for a device that
+    /// has no single value or whose value doesn't matter at DC: `.sens`
+    /// doesn't list it.
+    fn value_derivative(&self, _x: &[f64]) -> Option<Vec<(Node, f64)>> {
+        None
+    }
 
     // ------------------------------------------------------- transient
 

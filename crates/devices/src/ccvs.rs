@@ -20,8 +20,8 @@
 use crate::cccs::controlling_branch;
 use crate::device::reject_extras;
 use crate::{
-    ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step,
-    Tran, Unknowns,
+    ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource, Nonlinear,
+    Reactive, Step, Tran, Unknowns,
 };
 use spice_mna::System;
 use spice_netlist::Element;
@@ -99,6 +99,14 @@ impl Device for Ccvs {
         ac::branch(sys, n, self.pos, self.neg, self.k);
         sys.add(Some(self.k), Some(self.kc), -self.ohms);
         sys.add(Some(self.k + n), Some(self.kc + n), -self.ohms);
+    }
+
+    fn noise(&self, _: &Ac) -> Option<Vec<NoiseSource>> {
+        Some(Vec::new())
+    }
+
+    fn value_derivative(&self, x: &[f64]) -> Option<Vec<(Node, f64)>> {
+        Some(vec![(Some(self.k), -x[self.kc])])
     }
 
     fn breakpoints(&self, _tran: &Tran) -> Result<Vec<f64>, DeviceError> {
