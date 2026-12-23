@@ -256,6 +256,12 @@ impl<'a> Build<'a> {
         thermal_voltage_at(self.temperature_option("temp"))
     }
 
+    /// `.options tnom`, K: the temperature of the parameters of a model that
+    /// doesn't say.
+    pub fn tnom(&self) -> f64 {
+        self.temperature_option("tnom")
+    }
+
     /// The temperatures of the element whose line `x` reads, taking its
     /// `temp=` (°C) or `dtemp=` (the difference from the circuit's
     /// temperature, `.options temp`). Its parameters' temperature is
@@ -277,7 +283,7 @@ impl<'a> Build<'a> {
         match t {
             Some(t) => Ok(Temps {
                 t,
-                tnom: model_tnom.unwrap_or_else(|| self.temperature_option("tnom")),
+                tnom: model_tnom.unwrap_or_else(|| self.tnom()),
             }),
             None => refuse("its temperature must be above absolute zero"),
         }

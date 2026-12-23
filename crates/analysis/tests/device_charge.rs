@@ -92,3 +92,39 @@ fn rounding_in_a_source_current_does_not_cut_the_step() {
         assert!(out[0] > 1.79 && last < 0.1, "{probe}{last}");
     }
 }
+
+/// Two CMOS inverters whose drain and source resistances (`RD`, or `RSH` at
+/// levels 2 and 3) are ohms and whose capacitances are femtofarads: the
+/// first step after the input's corner is far shorter than what follows, and
+/// the supply's current jumps there. The second output follows the input.
+#[test]
+fn transistors_with_series_resistance_switch() {
+    for (level, more) in [
+        (1, "RD=20 RS=20"),
+        (2, "RSH=20 NSUB=1e16 VMAX=1e5 XJ=0.2u LD=0.05u"),
+        (3, "RSH=20 NSUB=1e16 VMAX=1e5 XJ=0.2u LD=0.05u"),
+    ] {
+        let card = format!("LEVEL={level} GAMMA=0.5 TOX=20n CGSO=0.2n CGDO=0.2n CJ=0.4m CJSW=0.3n");
+        let (time, [a, b]) = tran(
+            &format!(
+                "Vdd vdd 0 5\nV1 in 0 PULSE(0 5 1n 0.5n 0.5n 10n 20n)\n\
+                 M1 a in 0 0 n L=1u W=4u AD=4p AS=4p PD=10u PS=10u\n\
+                 M2 a in vdd vdd p L=1u W=10u AD=10p AS=10p PD=22u PS=22u\n\
+                 M3 b a 0 0 n L=1u W=4u AD=4p AS=4p PD=10u PS=10u\n\
+                 M4 b a vdd vdd p L=1u W=10u AD=10p AS=10p PD=22u PS=22u\n\
+                 .model n NMOS({card} VTO=0.8 KP=60u {more})\n\
+                 .model p PMOS({card} VTO=-0.8 KP=25u)\n.tran 20p 20n"
+            ),
+            ["a", "b"],
+        );
+        let at = |t: f64| time.partition_point(|&s| s < t);
+        for (t, want) in [(0.9e-9, 5.0), (10e-9, 0.0), (20e-9, 5.0)] {
+            let (a, b) = (a[at(t)], b[at(t)]);
+            assert!((a - want).abs() < 1e-3, "level {level} at {t:e}: {a}");
+            assert!(
+                (a + b - 5.0).abs() < 1e-3,
+                "level {level} at {t:e}: {a} {b}"
+            );
+        }
+    }
+}

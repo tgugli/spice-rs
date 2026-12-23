@@ -1,5 +1,11 @@
 //! `Mxxx d g s b model [L=..] [W=..] [ic=vds[,vgs[,vbs]]]` with `.model name
-//! NMOS(...)` or `PMOS(...)`: a MOSFET, ngspice's level 1 (Shichman-Hodges) model.
+//! NMOS(...)` or `PMOS(...)`: a MOSFET, with ngspice's level 1
+//! (Shichman-Hodges), 2 (Grove-Frohman) or 3 (semi-empirical) model.
+//!
+//! What follows is about level 1, and what the other levels share with it.
+//! Their own parameters and equations are described in `mos23.rs`,
+//! `mos2.rs` and `mos3.rs`; they also take the instance parameters `NRD` and
+//! `NRS`.
 //!
 //! Supported input: four nodes (drain, gate, source, bulk), a model name,
 //! the instance parameters `L` and `W` (channel length and width, m,
@@ -11,7 +17,7 @@
 //! temperature, °C, or its difference from the circuit's). Any other instance parameter, value or flag is
 //! refused.
 //!
-//! The model takes `LEVEL` (only 1), `VTO` (zero-bias threshold voltage, V,
+//! The model takes `LEVEL` (1 by default), `VTO` (zero-bias threshold voltage, V,
 //! default 0; negative for an enhancement PMOS), `KP` (transconductance,
 //! A/V², default 2e-5, positive), `GAMMA` (body effect, √V, default 0, not
 //! negative), `PHI` (surface potential, V, default 0.6, positive), `LAMBDA`
@@ -92,8 +98,8 @@
 use crate::device::{at_terminal, pnjlim, voltage, Branch, Depletion, Extras};
 use crate::temperature::{kelvin, Temps};
 use crate::{
-    ac, noise, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource,
-    Nonlinear, Quantity, Reactive, Step, Tran, Unknowns, GMIN,
+    ac, mos23, noise, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource,
+    Nonlinear, Quantity, Reactive, Step, Tran, Unknowns, GMIN, T_NOMINAL,
 };
 use spice_mna::System;
 use spice_netlist::{Element, Model};
@@ -103,7 +109,7 @@ use spice_netlist::{Element, Model};
 pub const DEFAULT_L: f64 = 100e-6;
 pub const DEFAULT_W: f64 = 100e-6;
 /// ngspice's cap on the argument of the junctions' `exp` (`MAX_EXP_ARG`).
-const MAX_EXP_ARG: f64 = 709.0;
+pub(crate) const MAX_EXP_ARG: f64 = 709.0;
 /// The permittivity of silicon dioxide, F/m, with ngspice's constants.
 const EPS_OX: f64 = 3.9 * 8.854214871e-12;
 /// The smallest saturation voltage Meyer's capacitances are split with, V
@@ -180,19 +186,7 @@ pub struct MosModel {
 impl MosModel {
     /// The model's parameters, each checked, with defaults for the rest.
     pub fn from_model(m: &Model) -> Result<MosModel, DeviceError> {
-        let polarity = match m.kind.as_str() {
-            "nmos" => Polarity::N,
-            "pmos" => Polarity::P,
-            other => {
-                return Err(DeviceError::at(
-                    m.line,
-                    format!(
-                        "{} is not a MOSFET model type (NMOS, PMOS)",
-                        other.to_ascii_uppercase()
-                    ),
-                ))
-            }
-        };
+        let polarity = polarity(m)?;
         let mut p = MosModel {
             polarity,
             vto: 0.0,
@@ -223,8 +217,8 @@ impl MosModel {
         for (k, v) in &m.params {
             let v = *v;
             match k.as_str() {
-                "level" if v == 1.0 => {}
-                "level" => return bad(format!("MOSFET level {v} is not supported (only level 1)")),
+                // `level` has chosen this one.
+                "level" => {}
                 "vto" if v.is_finite() => p.vto = v,
                 "kp" if v > 0.0 => kp = Some(v),
                 "gamma" if v >= 0.0 => p.gamma = v,
@@ -339,7 +333,7 @@ impl MosModel {
 
 /// A bulk junction's depletion charges: its bottom's and its sidewall's.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct BulkCharge([Depletion; 2]);
+pub(crate) struct BulkCharge(pub(crate) [Depletion; 2]);
 
 impl BulkCharge {
     pub(crate) fn is_zero(&self) -> bool {
@@ -355,7 +349,40 @@ impl BulkCharge {
 
 /// Check a `.model ... NMOS(...)` or `PMOS(...)` card.
 pub fn check_model(_name: &str, m: &Model) -> Result<(), DeviceError> {
-    MosModel::from_model(m).map(|_| ())
+    let polarity = polarity(m)?;
+    match level(m)? {
+        1 => MosModel::from_model(m).map(|_| ()),
+        level => mos23::Card::read(m, polarity, level, T_NOMINAL).map(|_| ()),
+    }
+}
+
+/// The channel type a card is for.
+fn polarity(m: &Model) -> Result<Polarity, DeviceError> {
+    match m.kind.as_str() {
+        "nmos" => Ok(Polarity::N),
+        "pmos" => Ok(Polarity::P),
+        other => Err(DeviceError::at(
+            m.line,
+            format!(
+                "{} is not a MOSFET model type (NMOS, PMOS)",
+                other.to_ascii_uppercase()
+            ),
+        )),
+    }
+}
+
+/// The card's `LEVEL`, 1 by default: which equations it is for.
+fn level(m: &Model) -> Result<u8, DeviceError> {
+    match m.params.iter().find(|(k, _)| k == "level") {
+        None => Ok(1),
+        Some((_, 1.0)) => Ok(1),
+        Some((_, 2.0)) => Ok(2),
+        Some((_, 3.0)) => Ok(3),
+        Some((_, v)) => Err(DeviceError::at(
+            m.line,
+            format!("MOSFET level {v} is not supported (only levels 1, 2 and 3)"),
+        )),
+    }
 }
 
 /// The intrinsic device (channel and bulk junctions) of one instance,
@@ -560,35 +587,149 @@ impl Mos1 {
     /// `pnjlim` on the bulk junction at the source (drain in inverse mode).
     /// Returns the bias to evaluate at, and whether any limiting applied.
     pub fn limit(&self, new: [f64; 3], old: [f64; 3]) -> ([f64; 3], bool) {
-        let [mut vgs, mut vds, mut vbs] = new;
-        let [vgs0, vds0, vbs0] = old;
-        let von = self.von(vds0, vbs0);
-        let mut vgd = vgs - vds;
-        let (l1, l2);
-        if vds0 >= 0.0 {
-            (vgs, l1) = fetlim(vgs, vgs0, von);
-            (vds, l2) = limvds(vgs - vgd, vds0);
-        } else {
-            (vgd, l1) = fetlim(vgd, vgs0 - vds0, von);
-            let (minus_vds, l) = limvds(-(vgs - vgd), -vds0);
-            (vds, l2) = (-minus_vds, l);
-            vgs = vgd + vds;
-        }
-        let l3;
-        if vds >= 0.0 {
-            (vbs, l3) = pnjlim(vbs, vbs0, self.vt, self.vcrit());
-        } else {
-            let vbd;
-            (vbd, l3) = pnjlim(vbs - vds, vbs0 - vds0, self.vt, self.vcrit());
-            vbs = vbd + vds;
-        }
-        ([vgs, vds, vbs], l1 || l2 || l3)
+        let von = self.von(old[1], old[2]);
+        limit(new, old, von, self.vt, [self.vcrit(); 2])
     }
 
     /// The starting bias for a DC operating point, ngspice's MODEINITJCT
     /// guess: `vgs = VTO`, `vds = 0`, `vbs = -1`.
     pub fn dc_start(&self) -> [f64; 3] {
         [self.vto, 0.0, -1.0]
+    }
+}
+
+/// ngspice's step limiting of a MOSFET's `[vgs, vds, vbs]` from `old` to
+/// `new`, for the threshold `von` at `old` and the bulk junctions' critical
+/// voltages `vcrit` at the source and the drain: see [`Mos1::limit`].
+pub(crate) fn limit(
+    new: [f64; 3],
+    old: [f64; 3],
+    von: f64,
+    vt: f64,
+    vcrit: [f64; 2],
+) -> ([f64; 3], bool) {
+    let [mut vgs, mut vds, mut vbs] = new;
+    let [vgs0, vds0, vbs0] = old;
+    let mut vgd = vgs - vds;
+    let (l1, l2);
+    if vds0 >= 0.0 {
+        (vgs, l1) = fetlim(vgs, vgs0, von);
+        (vds, l2) = limvds(vgs - vgd, vds0);
+    } else {
+        (vgd, l1) = fetlim(vgd, vgs0 - vds0, von);
+        let (minus_vds, l) = limvds(-(vgs - vgd), -vds0);
+        (vds, l2) = (-minus_vds, l);
+        vgs = vgd + vds;
+    }
+    let l3;
+    if vds >= 0.0 {
+        (vbs, l3) = pnjlim(vbs, vbs0, vt, vcrit[0]);
+    } else {
+        let vbd;
+        (vbd, l3) = pnjlim(vbs - vds, vbs0 - vds0, vt, vcrit[1]);
+        vbs = vbd + vds;
+    }
+    ([vgs, vds, vbs], l1 || l2 || l3)
+}
+
+/// The intrinsic device (channel and bulk junctions) of one instance, for
+/// any level. Every bias is `[vgs, vds, vbs]`, in the NMOS frame (see
+/// [`Mos1`]).
+pub(crate) trait Intrinsic {
+    fn polarity(&self) -> Polarity;
+
+    /// The channel and junctions at bias `v`.
+    fn eval(&self, v: [f64; 3]) -> MosEval;
+
+    /// See [`Mos1::limit`].
+    fn limit(&self, new: [f64; 3], old: [f64; 3]) -> ([f64; 3], bool);
+
+    /// See [`Mos1::meyer`].
+    fn meyer(&self, v: [f64; 3], cox: f64) -> [(f64, [f64; 3]); 3];
+
+    /// Where the DC iteration starts.
+    fn dc_start(&self) -> [f64; 3];
+}
+
+impl Intrinsic for Mos1 {
+    fn polarity(&self) -> Polarity {
+        self.polarity
+    }
+
+    fn eval(&self, v: [f64; 3]) -> MosEval {
+        Mos1::eval(self, v)
+    }
+
+    fn limit(&self, new: [f64; 3], old: [f64; 3]) -> ([f64; 3], bool) {
+        Mos1::limit(self, new, old)
+    }
+
+    fn meyer(&self, v: [f64; 3], cox: f64) -> [(f64, [f64; 3]); 3] {
+        Mos1::meyer(self, v, cox)
+    }
+
+    fn dc_start(&self) -> [f64; 3] {
+        Mos1::dc_start(self)
+    }
+}
+
+/// An instance's own dimensions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Layout {
+    /// Channel length and width, m.
+    pub l: f64,
+    pub w: f64,
+    /// Drain and source junction areas, m², and perimeters, m.
+    pub ad: f64,
+    pub as_: f64,
+    pub pd: f64,
+    pub ps: f64,
+    /// The drain's and source's lengths in squares.
+    pub nrd: f64,
+    pub nrs: f64,
+    /// The number of copies in parallel.
+    pub m: f64,
+}
+
+/// What a level's equations and an instance's dimensions come to.
+pub(crate) struct Parts {
+    pub model: Box<dyn Intrinsic>,
+    /// Drain and source resistance, ohms.
+    pub rd: f64,
+    pub rs: f64,
+    /// Thermal voltage at its temperature, V.
+    pub vt: f64,
+    /// Gate oxide capacitance, F.
+    pub cox: f64,
+    /// Overlap capacitances from the gate to source, drain and bulk, F.
+    pub overlap: [f64; 3],
+    /// The bulk-source and bulk-drain depletion charges.
+    pub qbs: BulkCharge,
+    pub qbd: BulkCharge,
+}
+
+impl MosModel {
+    /// The level 1 transistor with this layout, at `temps`; `Err` says why
+    /// the model doesn't hold there.
+    fn at(&self, x: &Layout, temps: &Temps, gmin: f64) -> Result<Parts, String> {
+        let p = self.at_temperature(temps)?;
+        let Layout { l, w, m, .. } = *x;
+        Ok(Parts {
+            // `m` in parallel are one transistor `m` times as wide, with `m`
+            // times the bulk junctions.
+            model: Box::new(Mos1 {
+                gmin,
+                is: p.is * m,
+                ..Mos1::new(&p, l, w * m)
+            }),
+            vt: p.vt,
+            rd: p.rd / m,
+            rs: p.rs / m,
+            cox: p.cox * w * l * m,
+            overlap: [p.cgso * w * m, p.cgdo * w * m, p.cgbo * l * m],
+            qbs: p.bulk_junction(p.cbs, x.as_, x.ps, m),
+            qbd: p.bulk_junction(p.cbd, x.ad, x.pd, m),
+        })
     }
 }
 
@@ -736,18 +877,7 @@ pub struct MosDevice {
     dp: Node,
     /// `s` itself without `RS`; otherwise the internal node.
     sp: Node,
-    model: Mos1,
-    rd: f64,
-    rs: f64,
-    /// Thermal voltage at its temperature, V.
-    vt: f64,
-    /// Gate oxide capacitance, F.
-    cox: f64,
-    /// Overlap capacitances from the gate to source, drain and bulk, F.
-    overlap: [f64; 3],
-    /// The bulk-source and bulk-drain depletion charges.
-    qbs: BulkCharge,
-    qbd: BulkCharge,
+    parts: Parts,
     /// Whether a DC solution starts with the transistor off.
     off: bool,
     /// `ic=`: vds, vgs, vbs, V, as many as are given.
@@ -763,12 +893,6 @@ const Q_GATE: usize = 6;
 const Q_BULK: usize = 9;
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
-    let mut x = Extras::new(e, 0);
-    let l = x.take_positive("l")?.unwrap_or(DEFAULT_L);
-    let w = x.take_positive("w")?.unwrap_or(DEFAULT_W);
-    let mut size = |key: &str| Ok(x.take_non_negative(key)?.unwrap_or(0.0));
-    let (ad, area_s, pd, ps) = (size("ad")?, size("as")?, size("pd")?, size("ps")?);
-    let (mult, off) = (x.multiplier()?, x.flag("off"));
     let (mname, m) = b
         .model(e)
         .ok_or_else(|| DeviceError::at(e.line, format!("{}: no model", e.name)))?;
@@ -782,12 +906,41 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
             ),
         ));
     }
-    let p = MosModel::from_model(m)?;
-    let temps = b.temperatures(&mut x, p.tnom)?;
+    let (polarity, level) = (polarity(m)?, level(m)?);
+    let mut x = Extras::new(e, 0);
+    let l = x.take_positive("l")?.unwrap_or(DEFAULT_L);
+    let w = x.take_positive("w")?.unwrap_or(DEFAULT_W);
+    let mut size = |key: &str| Ok(x.take_non_negative(key)?.unwrap_or(0.0));
+    let (ad, as_, pd, ps) = (size("ad")?, size("as")?, size("pd")?, size("ps")?);
+    // Level 1 has no RSH to use these with, so there they are refused.
+    let mut squares = |key: &str| match level {
+        1 => Ok(1.0),
+        _ => Ok(x.take_non_negative(key)?.unwrap_or(1.0)),
+    };
+    let (nrd, nrs) = (squares("nrd")?, squares("nrs")?);
+    let (mult, off) = (x.multiplier()?, x.flag("off"));
+    let layout = Layout {
+        l,
+        w,
+        ad,
+        as_,
+        pd,
+        ps,
+        nrd,
+        nrs,
+        m: mult,
+    };
+    let parts = if level == 1 {
+        let p = MosModel::from_model(m)?;
+        let temps = b.temperatures(&mut x, p.tnom)?;
+        p.at(&layout, &temps, b.gmin())
+    } else {
+        let p = mos23::Card::read(m, polarity, level, b.tnom())?;
+        let temps = b.temperatures(&mut x, p.tnom)?;
+        p.at(&layout, &temps, b.gmin())
+    };
     x.finish()?;
-    let p = p
-        .at_temperature(&temps)
-        .map_err(|why| DeviceError::at(e.line, format!("{}: {why}", e.name)))?;
+    let parts = parts.map_err(|why| DeviceError::at(e.line, format!("{}: {why}", e.name)))?;
     let node = |i: usize| b.node(&e.card.nodes[i]);
     let (d, s) = (node(0), node(2));
     Ok(Box::new(MosDevice {
@@ -798,20 +951,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         b: node(3),
         dp: d,
         sp: s,
-        // `m` in parallel are one transistor `m` times as wide, with `m`
-        // times the bulk junctions.
-        model: Mos1 {
-            gmin: b.gmin(),
-            is: p.is * mult,
-            ..Mos1::new(&p, l, w * mult)
-        },
-        vt: p.vt,
-        rd: p.rd / mult,
-        rs: p.rs / mult,
-        cox: p.cox * w * l * mult,
-        overlap: [p.cgso * w * mult, p.cgdo * w * mult, p.cgbo * l * mult],
-        qbs: p.bulk_junction(p.cbs, area_s, ps, mult),
-        qbd: p.bulk_junction(p.cbd, ad, pd, mult),
+        parts,
         off,
         ic: e.card.ic.clone(),
     }))
@@ -819,7 +959,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
 
 impl MosDevice {
     fn sign(&self) -> f64 {
-        self.model.polarity.sign()
+        self.parts.model.polarity().sign()
     }
 
     /// `[vgs, vds, vbs]` in solution `x`, in the NMOS frame.
@@ -833,7 +973,7 @@ impl MosDevice {
     }
 
     fn has_gate_capacitance(&self) -> bool {
-        self.cox != 0.0 || self.overlap.iter().any(|&c| c != 0.0)
+        self.parts.cox != 0.0 || self.parts.overlap.iter().any(|&c| c != 0.0)
     }
 
     /// The voltages from the gate to source, drain and bulk at bias `v`.
@@ -846,7 +986,11 @@ impl MosDevice {
     /// node, the junction voltage, the charge and the capacitance.
     fn bulk_charges(&self, v: [f64; 3]) -> [(Node, f64, f64, f64); 2] {
         let [_, vds, vbs] = v;
-        [(self.sp, vbs, &self.qbs), (self.dp, vbs - vds, &self.qbd)].map(|(node, v, charge)| {
+        [
+            (self.sp, vbs, &self.parts.qbs),
+            (self.dp, vbs - vds, &self.parts.qbd),
+        ]
+        .map(|(node, v, charge)| {
             let (q, c) = charge.eval(v);
             (node, v, q, c)
         })
@@ -858,11 +1002,11 @@ impl MosDevice {
     fn gate_charges(&self, v: [f64; 3], hist: &[History]) -> [(f64, [f64; 3]); 3] {
         // Each voltage's own derivatives.
         const ALONG: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [1.0, -1.0, 0.0], [1.0, 0.0, -1.0]];
-        let half = self.model.meyer(v, self.cox);
+        let half = self.parts.model.meyer(v, self.parts.cox);
         let volts = Self::gate_voltages(v);
         std::array::from_fn(|k| {
             let (h, dh) = half[k];
-            let cap = h + hist[HALF_CAP + k].y + self.overlap[k];
+            let cap = h + hist[HALF_CAP + k].y + self.parts.overlap[k];
             let dv = volts[k] - hist[V_GATE + k].y;
             (
                 hist[Q_GATE + k].y + dv * cap,
@@ -911,18 +1055,18 @@ impl MosDevice {
 
     /// The `RD` and `RS` stamps, if any.
     fn series_lin(&self, out: &mut Vec<Lin>) {
-        if self.rd > 0.0 {
+        if self.parts.rd > 0.0 {
             out.push(Lin::G {
                 a: self.d,
                 b: self.dp,
-                g: 1.0 / self.rd,
+                g: 1.0 / self.parts.rd,
             });
         }
-        if self.rs > 0.0 {
+        if self.parts.rs > 0.0 {
             out.push(Lin::G {
                 a: self.s,
                 b: self.sp,
-                g: 1.0 / self.rs,
+                g: 1.0 / self.parts.rs,
             });
         }
     }
@@ -971,13 +1115,13 @@ impl MosDevice {
 impl Device for MosDevice {
     fn unknowns(&self) -> Unknowns {
         let mut u = Unknowns::default();
-        if self.rd > 0.0 {
+        if self.parts.rd > 0.0 {
             u.internal.push(format!(
                 "the internal drain node of {} (between RD and the channel)",
                 self.name
             ));
         }
-        if self.rs > 0.0 {
+        if self.parts.rs > 0.0 {
             u.internal.push(format!(
                 "the internal source node of {} (between RS and the channel)",
                 self.name
@@ -988,10 +1132,10 @@ impl Device for MosDevice {
 
     fn bind(&mut self, b: &Bind) -> Result<(), DeviceError> {
         let mut internal = b.internal.iter().copied();
-        if self.rd > 0.0 {
+        if self.parts.rd > 0.0 {
             self.dp = internal.next();
         }
-        if self.rs > 0.0 {
+        if self.parts.rs > 0.0 {
             self.sp = internal.next();
         }
         Ok(())
@@ -1007,17 +1151,17 @@ impl Device for MosDevice {
     }
 
     fn load_ac(&self, sys: &mut System, a: &Ac) {
-        if self.rd > 0.0 {
-            ac::conductance(sys, a.n, self.d, self.dp, 1.0 / self.rd);
+        if self.parts.rd > 0.0 {
+            ac::conductance(sys, a.n, self.d, self.dp, 1.0 / self.parts.rd);
         }
-        if self.rs > 0.0 {
-            ac::conductance(sys, a.n, self.s, self.sp, 1.0 / self.rs);
+        if self.parts.rs > 0.0 {
+            ac::conductance(sys, a.n, self.s, self.sp, 1.0 / self.parts.rs);
         }
         let v = self.bias(a.x_op);
         if self.has_gate_capacitance() {
-            let half = self.model.meyer(v, self.cox);
+            let half = self.parts.model.meyer(v, self.parts.cox);
             for (k, node) in [self.sp, self.dp, self.b].into_iter().enumerate() {
-                let cap = 2.0 * half[k].0 + self.overlap[k];
+                let cap = 2.0 * half[k].0 + self.parts.overlap[k];
                 ac::susceptance(sys, a.n, self.g, node, a.omega * cap);
             }
         }
@@ -1026,7 +1170,7 @@ impl Device for MosDevice {
                 ac::susceptance(sys, a.n, self.b, node, a.omega * cap);
             }
         }
-        let e = self.model.eval(v);
+        let e = self.parts.model.eval(v);
         for (row, terms) in self.jacobian(&e) {
             sys.add_group(row, &terms);
             sys.add_group(ac::im(a.n, row), &terms.map(|(c, v)| (ac::im(a.n, c), v)));
@@ -1034,11 +1178,19 @@ impl Device for MosDevice {
     }
 
     fn noise(&self, ac: &Ac) -> Option<Vec<NoiseSource>> {
-        let e = self.model.eval(self.bias(ac.x_op));
-        let mut out = vec![noise::thermal(self.dp, self.sp, 2.0 / 3.0 * e.gm, self.vt)];
-        for (a, b, r) in [(self.d, self.dp, self.rd), (self.s, self.sp, self.rs)] {
+        let e = self.parts.model.eval(self.bias(ac.x_op));
+        let mut out = vec![noise::thermal(
+            self.dp,
+            self.sp,
+            2.0 / 3.0 * e.gm,
+            self.parts.vt,
+        )];
+        for (a, b, r) in [
+            (self.d, self.dp, self.parts.rd),
+            (self.s, self.sp, self.parts.rs),
+        ] {
             if r > 0.0 {
-                out.push(noise::thermal(a, b, 1.0 / r, self.vt));
+                out.push(noise::thermal(a, b, 1.0 / r, self.parts.vt));
             }
         }
         Some(out)
@@ -1054,7 +1206,7 @@ impl Device for MosDevice {
     }
 
     fn reactive(&self) -> Option<&dyn Reactive> {
-        (self.has_gate_capacitance() || !self.qbs.is_zero() || !self.qbd.is_zero())
+        (self.has_gate_capacitance() || !self.parts.qbs.is_zero() || !self.parts.qbd.is_zero())
             .then_some(self as &dyn Reactive)
     }
 
@@ -1083,7 +1235,7 @@ impl MosDevice {
                 ..History::default()
             };
         }
-        let half = self.model.meyer(v, self.cox);
+        let half = self.parts.model.meyer(v, self.parts.cox);
         for (h, (c, _)) in hist[HALF_CAP..Q_GATE].iter_mut().zip(half) {
             h.y = c;
         }
@@ -1121,7 +1273,7 @@ impl Reactive for MosDevice {
         let v = self.bias(x);
         if self.has_gate_capacitance() {
             let charges = self.gate_charges(v, hist);
-            let half = self.model.meyer(v, self.cox);
+            let half = self.parts.model.meyer(v, self.parts.cox);
             let volts = Self::gate_voltages(v);
             for k in 0..3 {
                 hist[Q_GATE + k] = step.advance(&hist[Q_GATE + k], charges[k].0);
@@ -1144,7 +1296,7 @@ impl Nonlinear for MosDevice {
         if self.off {
             eval.fill(0.0);
         } else {
-            eval.copy_from_slice(&self.model.dc_start());
+            eval.copy_from_slice(&self.parts.model.dc_start());
         }
     }
 
@@ -1163,7 +1315,7 @@ impl Nonlinear for MosDevice {
 
     fn limit(&self, x: &[f64], eval: &mut [f64]) -> bool {
         let old = [eval[0], eval[1], eval[2]];
-        let (next, limited) = self.model.limit(self.bias(x), old);
+        let (next, limited) = self.parts.model.limit(self.bias(x), old);
         eval.copy_from_slice(&next);
         limited
     }
@@ -1172,7 +1324,7 @@ impl Nonlinear for MosDevice {
         let v = [eval[0], eval[1], eval[2]];
         let [vgs, vds, vbs] = v;
         let (vgd, vbd) = (vgs - vds, vbs - vds);
-        let e = self.model.eval(v);
+        let e = self.parts.model.eval(v);
         for (row, terms) in self.jacobian(&e) {
             sys.add_group(row, &terms);
         }
@@ -1192,7 +1344,7 @@ impl Nonlinear for MosDevice {
 
     fn currents(&self, x: &[f64], add: &mut dyn FnMut(Node, f64, f64)) {
         let v = |n: Node| n.map_or(0.0, |i| x[i]).abs();
-        let e = self.model.eval(self.bias(x));
+        let e = self.parts.model.eval(self.bias(x));
         let g = e.gm + e.gds + e.gmbs + e.gbd + e.gbs;
         let rounding = g * (v(self.dp) + v(self.g) + v(self.sp) + v(self.b));
         let [id, is, ib] = self.terminal_currents(&e);
@@ -1600,7 +1752,7 @@ mod tests {
                 "w must be positive",
             ),
             ("M1 d g s b mm\n.model mm D", 2, "not a MOSFET"),
-            ("M1 d g s b mm\n.model mm NMOS(LEVEL=2)", 3, "level 2"),
+            ("M1 d g s b mm\n.model mm NMOS(LEVEL=6)", 3, "level 6"),
             ("M1 d g s b mm\n.model mm NMOS(NSUB=1e16)", 3, "\"nsub\""),
             (
                 "M1 d g s b mm\n.model mm PMOS(CGSO=-1p)",
@@ -1770,6 +1922,67 @@ mod tests {
             ));
             for v in biases(sign) {
                 crate::testing::assert_charges_consistent(&*b.devices[0], &v);
+            }
+        }
+    }
+
+    #[test]
+    fn other_levels_stamp_their_derivatives_too() {
+        for (kind, sign) in [("NMOS", 1.0), ("PMOS", -1.0)] {
+            for level in [2, 3] {
+                let b = bench(&format!(
+                    "M1 d g s b mm L=2u W=10u AD=5p AS=6p PD=8u PS=9u NRD=2 m=2\n\
+                     .model mm {kind}(LEVEL={level} VTO={} KP=110u GAMMA=0.4 PHI=0.65 TOX=20n \
+                     LD=0.1u CGSO=0.3n CGDO=0.2n CGBO=0.1n CJ=0.4m CJSW=0.3n)",
+                    0.7 * sign
+                ));
+                for v in biases(sign) {
+                    crate::testing::assert_charges_consistent(&*b.devices[0], &v);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn levels_2_and_3_refuse_what_they_do_not_have() {
+        for (body, line, text) in [
+            (
+                "M1 d g s b mm L=1u\n.model mm NMOS(LEVEL=2 THETA=0.1)",
+                3,
+                "\"theta\"",
+            ),
+            (
+                "M1 d g s b mm L=1u\n.model mm NMOS(LEVEL=3 LAMBDA=0.1)",
+                3,
+                "\"lambda\"",
+            ),
+            (
+                "M1 d g s b mm L=1u\n.model mm NMOS(LEVEL=3 VTO=1 VT0=1)",
+                3,
+                "same parameter",
+            ),
+            (
+                "M1 d g s b mm L=1u\n.model mm NMOS(LEVEL=2 KF=1)",
+                3,
+                "\"kf\"",
+            ),
+            (
+                "M1 d g s b mm L=1u\n.model mm NMOS(LEVEL=2 LD=0.5u)",
+                2,
+                "no channel",
+            ),
+            (
+                "M1 d g s b mm W=1u\n.model mm NMOS(LEVEL=3 WD=0.6u)",
+                2,
+                "no channel",
+            ),
+        ] {
+            match build_err(body) {
+                DeviceError::Netlist { line: l, message } => {
+                    assert_eq!(l, line, "{body}: {message}");
+                    assert!(message.contains(text), "{body}: {message}");
+                }
+                other => panic!("{body}: {other}"),
             }
         }
     }
