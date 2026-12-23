@@ -348,6 +348,7 @@ fn short_step(
         tol: options.newton_tolerances(),
         damping: true,
         charges: Some((step, hist)),
+        solver: options.solver,
     };
     let lin = logs.stamps(c, step, hist)?;
     let solve_from = |mut x: Vec<f64>, mut eval: Vec<f64>| {

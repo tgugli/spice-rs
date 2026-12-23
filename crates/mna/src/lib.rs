@@ -27,12 +27,17 @@
 //!   shunt between two 100 MOhm nodes) is still answered when its answer is
 //!   insensitive to rounding, and refused when it isn't.
 //!
+//! [`solve_with_solver`] can use faer's block (supernodal) LU instead
+//! ([`LinearSolver::Block`]), with the same checks around it. It is off
+//! unless a caller asks for it.
+//!
 //! The dense [`Lu`] is kept as a reference: the tests run the same checks
 //! on top of it and compare the two factorizations.
 
+mod block;
 pub mod pencil;
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::OnceLock;
@@ -40,6 +45,8 @@ use std::sync::OnceLock;
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::sparse::linalg::amd;
 use faer::sparse::SymbolicSparseColMatRef;
+
+use block::BlockLu;
 
 /// The largest accepted 1-norm condition number of the equilibrated matrix.
 /// Refinement converges while `condition * f64::EPSILON` is well below 1
@@ -474,7 +481,8 @@ struct Pattern {
     slots: Vec<usize>,
     col_ptr: Vec<usize>,
     row_idx: Vec<usize>,
-    order: Ordering,
+    /// See [`Pattern::order`].
+    order: OnceCell<Ordering>,
 }
 
 impl Pattern {
@@ -495,10 +503,16 @@ impl Pattern {
             n: sys.n,
             positions,
             slots,
-            order: Ordering::of(&a),
+            order: OnceCell::new(),
             col_ptr: a.col_ptr,
             row_idx: a.row_idx,
         }
+    }
+
+    /// The column ordering for `a`, a matrix with this structure. Found on
+    /// first use: the block solver has its own.
+    fn order(&self, a: &Csc) -> &Ordering {
+        self.order.get_or_init(|| Ordering::of(a))
     }
 
     /// Whether `sys` has exactly this structure: the same size, and terms
@@ -535,8 +549,9 @@ impl Pattern {
 /// [`SparseLu::refactor`]), and, after [`solve_unverified`], the refined
 /// answer, to finish checking if [`solve`] is asked for the same system.
 struct Cache {
+    solver: LinearSolver,
     pattern: Pattern,
-    lu: Option<SparseLu>,
+    lu: Option<Factors>,
     draft: Option<Draft>,
 }
 
@@ -1268,6 +1283,48 @@ impl Factorization for SparseLu {
     }
 }
 
+/// Which factorization [`solve_with_solver`] uses. Every check on the
+/// answer is the same for all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinearSolver {
+    /// The sparse LU described in the module documentation, which works
+    /// entry by entry. The fastest on most circuits, whose factors stay
+    /// about as sparse as the matrix.
+    #[default]
+    Sparse,
+    /// faer's block (supernodal) LU: several times faster on large meshes
+    /// and supply grids, slower on most other circuits, and very slow with a
+    /// lot of memory when thousands of devices share a node that no ideal
+    /// source holds (a supply behind a resistance).
+    ///
+    /// It never has the last word on refusing a system: one it can't answer
+    /// within every check is solved by [`LinearSolver::Sparse`] instead,
+    /// whose answer or error is the result. So both refuse a circuit with
+    /// the same error, naming the same unknown.
+    Block,
+}
+
+/// The factorization kept for the next system.
+enum Factors {
+    Sparse(Box<SparseLu>),
+    Block(Box<BlockLu>),
+}
+
+impl Factorization for Factors {
+    fn solve(&self, b: &[f64]) -> Vec<f64> {
+        match self {
+            Factors::Sparse(lu) => lu.solve(b),
+            Factors::Block(lu) => lu.solve(b),
+        }
+    }
+    fn solve_transpose(&self, b: &[f64]) -> Vec<f64> {
+        match self {
+            Factors::Sparse(lu) => lu.solve_transpose(b),
+            Factors::Block(lu) => lu.solve_transpose(b),
+        }
+    }
+}
+
 /// Estimate `||A^-1||_1` from a factorization of the `n` x `n` matrix `A`.
 fn inverse_norm1_estimate(n: usize, lu: &impl Factorization) -> f64 {
     norm1_estimate(
@@ -1353,7 +1410,17 @@ fn pow2_recip(m: f64) -> f64 {
 /// on the structure and pivot sequence alone is skipped. Every check above
 /// still runs on every call.
 pub fn solve(sys: &System) -> Result<Solution, SolveError> {
-    solve_cached(sys, Checks::All)
+    solve_with_solver(sys, LinearSolver::Sparse)
+}
+
+/// [`solve`] with a choice of factorization.
+///
+/// With [`LinearSolver::Block`], once a system had to be given to the sparse
+/// solver, so are the ones after it that have the same structure. An answer
+/// can then differ in its last digits from solving that system alone, within
+/// the same error bound.
+pub fn solve_with_solver(sys: &System, solver: LinearSolver) -> Result<Solution, SolveError> {
+    solve_cached(sys, Checks::All, solver)
 }
 
 /// [`solve`] without its last two checks, the condition estimate and the
@@ -1369,7 +1436,16 @@ pub fn solve(sys: &System) -> Result<Solution, SolveError> {
 /// [`solve`] and use that answer, or its refusal. (The repeat costs little:
 /// it replays the factorization kept from this call.)
 pub fn solve_unverified(sys: &System) -> Result<Vec<f64>, SolveError> {
-    solve_cached(sys, Checks::Refined).map(|s| s.x)
+    solve_unverified_with_solver(sys, LinearSolver::Sparse)
+}
+
+/// [`solve_unverified`] with a choice of factorization: the counterpart of
+/// [`solve_with_solver`].
+pub fn solve_unverified_with_solver(
+    sys: &System,
+    solver: LinearSolver,
+) -> Result<Vec<f64>, SolveError> {
+    solve_cached(sys, Checks::Refined, solver).map(|s| s.x)
 }
 
 /// How much of [`solve`]'s checking to do.
@@ -1382,15 +1458,66 @@ enum Checks {
     Refined,
 }
 
-/// [`solve`], with the factorization cache, doing `checks`.
-fn solve_cached(sys: &System, checks: Checks) -> Result<Solution, SolveError> {
+/// [`solve_with_solver`], with the factorization cache, doing `checks`.
+fn solve_cached(
+    sys: &System,
+    checks: Checks,
+    solver: LinearSolver,
+) -> Result<Solution, SolveError> {
     if sys.n == 0 {
         return Err(SolveError::Empty);
     }
     let (pattern, last_lu, draft) = match LAST.with(|last| last.borrow_mut().take()) {
-        Some(c) if c.pattern.matches(sys) => (c.pattern, c.lu, c.draft),
+        Some(c) if c.pattern.matches(sys) => {
+            if c.solver == solver {
+                (c.pattern, c.lu, c.draft)
+            } else {
+                (c.pattern, None, None)
+            }
+        }
         _ => (Pattern::of(sys), None, None),
     };
+    // A structure the block solver gave up on stays with the sparse one.
+    let block = solver == LinearSolver::Block && !matches!(last_lu, Some(Factors::Sparse(_)));
+    let first = if block {
+        LinearSolver::Block
+    } else {
+        LinearSolver::Sparse
+    };
+    let mut solved = solve_once(sys, checks, &pattern, last_lu, draft, first);
+    if block && solved.result.is_err() {
+        solved = solve_once(sys, checks, &pattern, None, None, LinearSolver::Sparse);
+    }
+    LAST.with(|last| {
+        *last.borrow_mut() = Some(Cache {
+            solver,
+            pattern,
+            lu: solved.lu,
+            draft: solved.draft,
+        })
+    });
+    solved.result
+}
+
+/// What [`solve_once`] leaves: the result, and what to keep for the next
+/// system (see [`Cache`]).
+struct Solved {
+    result: Result<Solution, SolveError>,
+    lu: Option<Factors>,
+    draft: Option<Draft>,
+}
+
+/// Solve `sys`, which has structure `pattern`, with one solver. `last_lu`,
+/// a factorization by that solver, and `draft` are what the last system
+/// with this structure left, if anything.
+fn solve_once(
+    sys: &System,
+    checks: Checks,
+    pattern: &Pattern,
+    last_lu: Option<Factors>,
+    draft: Option<Draft>,
+    solver: LinearSolver,
+) -> Solved {
     // The full solve of the system just solved unverified: finish checking
     // that answer, which is exactly what solving afresh would refine.
     if checks == Checks::All {
@@ -1398,14 +1525,11 @@ fn solve_cached(sys: &System, checks: Checks) -> Result<Solution, SolveError> {
             if d.answers(sys) {
                 let d = draft.expect("matched above");
                 let result = verify(sys, d.refined, lu);
-                LAST.with(|last| {
-                    *last.borrow_mut() = Some(Cache {
-                        pattern,
-                        lu: last_lu,
-                        draft: None,
-                    })
-                });
-                return result.map(|(solution, _)| solution);
+                return Solved {
+                    result: result.map(|(solution, _)| solution),
+                    lu: last_lu,
+                    draft: None,
+                };
             }
         }
     }
@@ -1413,14 +1537,7 @@ fn solve_cached(sys: &System, checks: Checks) -> Result<Solution, SolveError> {
     let refined = refine(
         sys,
         pattern.assemble(sys),
-        |a: &Csc| {
-            if let Some(mut lu) = last_lu {
-                if lu.refactor(a)? {
-                    return Ok(lu);
-                }
-            }
-            SparseLu::factor(a, &pattern.order)
-        },
+        |a: &Csc| factor(a, pattern, last_lu, solver),
         &mut lu,
     );
     let (result, draft) = match (refined, checks) {
@@ -1429,8 +1546,11 @@ fn solve_cached(sys: &System, checks: Checks) -> Result<Solution, SolveError> {
             verify(sys, r, lu.as_ref().expect("refining factored")).map(|(s, _)| s),
             None,
         ),
-        (Ok(r), Checks::Refined) => {
-            if r.x.iter().any(|v| !v.is_finite()) {
+        (Ok(mut r), Checks::Refined) => {
+            let lu = lu.as_ref().expect("refining factored");
+            if r.x.iter().any(|v| !v.is_finite())
+                || (solver == LinearSolver::Block && !r.settled(sys, lu))
+            {
                 (
                     Err(SolveError::Inaccurate {
                         error_bound: f64::INFINITY,
@@ -1453,8 +1573,37 @@ fn solve_cached(sys: &System, checks: Checks) -> Result<Solution, SolveError> {
             }
         }
     };
-    LAST.with(|last| *last.borrow_mut() = Some(Cache { pattern, lu, draft }));
-    result
+    Solved { result, lu, draft }
+}
+
+/// Factor `a`, which has structure `pattern`, with `solver`, reusing what it
+/// can of `last_lu`, that solver's factorization of a matrix with the same
+/// structure.
+fn factor(
+    a: &Csc,
+    pattern: &Pattern,
+    last_lu: Option<Factors>,
+    solver: LinearSolver,
+) -> Result<Factors, SolveError> {
+    if solver == LinearSolver::Block {
+        let lu = match last_lu {
+            Some(Factors::Block(mut lu)) => lu.refactor(a).map(|()| lu),
+            _ => BlockLu::factor(a).map(Box::new),
+        };
+        // This error is never reported: `solve_cached` goes on to the
+        // sparse solver.
+        return lu
+            .map(Factors::Block)
+            .map_err(|block::Declined| SolveError::Inaccurate {
+                error_bound: f64::INFINITY,
+            });
+    }
+    if let Some(Factors::Sparse(mut lu)) = last_lu {
+        if lu.refactor(a)? {
+            return Ok(Factors::Sparse(lu));
+        }
+    }
+    SparseLu::factor(a, pattern.order(a)).map(|lu| Factors::Sparse(Box::new(lu)))
 }
 
 /// A checked answer with its column scales (see [`solve_with`]), or why
@@ -1489,6 +1638,28 @@ struct Refined {
     x: Vec<f64>,
     /// The last refinement correction, if `x` hasn't changed since.
     correction: Option<Vec<f64>>,
+}
+
+impl Refined {
+    /// Whether refinement got to within [`MAX_RELATIVE_ERROR`], judging by
+    /// one more correction. The block solver can't see a pivot that is only
+    /// roundoff, as [`SparseLu`] does; dividing by one leaves an answer that
+    /// refinement can't settle.
+    fn settled<F: Factorization>(&mut self, sys: &System, lu: &F) -> bool {
+        // Refinement can stop at its step limit with `x` still changing in
+        // the last digits. The correction is kept for `verify`.
+        let correction = self
+            .correction
+            .get_or_insert_with(|| solve_scaled(lu, &self.rs, &self.cs, &sys.residual(&self.x)));
+        let max = |v: &[f64]| {
+            v.iter()
+                .zip(&self.cs)
+                .fold(0.0_f64, |m, (v, c)| m.max((v / c).abs()))
+        };
+        // (`f64::max` passes over NaN.)
+        correction.iter().all(|d| d.is_finite())
+            && max(correction) <= MAX_RELATIVE_ERROR * max(&self.x)
+    }
 }
 
 /// `x` scaled into the equilibrated system, solved with `lu`, and scaled
@@ -1910,6 +2081,7 @@ mod tests {
 #[cfg(test)]
 mod sparse_tests {
     use super::*;
+    use faer::sparse::linalg::SupernodalThreshold;
     use proptest::prelude::*;
 
     /// [`solve`] with the dense LU in place of the sparse one; every other
@@ -2025,9 +2197,41 @@ mod sparse_tests {
         s.condition > MAX_CONDITION * 1e-3 || s.error_bound > MAX_RELATIVE_ERROR * 1e-3
     }
 
+    /// Both ways faer can work: as it chooses, which on matrices as small
+    /// as these is mostly column by column, and always in blocks.
+    const THRESHOLDS: [SupernodalThreshold; 2] = [
+        SupernodalThreshold::AUTO,
+        SupernodalThreshold::FORCE_SUPERNODAL,
+    ];
+
+    /// [`solve`] with the block solver, from scratch and with no fallback
+    /// to the sparse one.
+    fn solve_with_block_lu(sys: &System, threshold: SupernodalThreshold) -> Checked {
+        solve_with(sys, sys.assemble(), |a: &Csc| {
+            BlockLu::factor_above(a, threshold).map_err(|_| SolveError::Inaccurate {
+                error_bound: f64::INFINITY,
+            })
+        })
+        .0
+    }
+
+    /// Whether the last solve on this thread left a block factorization.
+    fn last_was_block() -> bool {
+        LAST.with(|last| {
+            matches!(
+                last.borrow().as_ref().and_then(|c| c.lu.as_ref()),
+                Some(Factors::Block(_))
+            )
+        })
+    }
+
     /// Compare the sparse and dense results for one system.
     fn compare(sys: &System) -> Result<(), TestCaseError> {
-        let sparse = solve_with_sparse_lu(sys);
+        compare_with_dense(sys, solve_with_sparse_lu(sys))
+    }
+
+    /// Compare a result for one system with the dense one.
+    fn compare_with_dense(sys: &System, sparse: Checked) -> Result<(), TestCaseError> {
         let dense = solve_with_dense_lu(sys);
         match (&sparse, &dense) {
             (Ok((s, cs)), Ok((d, _))) => {
@@ -2076,6 +2280,60 @@ mod sparse_tests {
         #[test]
         fn sparse_matches_dense_on_grounded_networks((n, stamps) in grounded_network()) {
             compare(&build(n, &stamps))?;
+        }
+
+        /// The block solver alone: it answers what the dense LU answers,
+        /// within both error bounds, and nothing else.
+        #[test]
+        fn block_matches_dense_on_random_systems((n, mut stamps) in system()) {
+            // Leave out conductances from a node to itself. They should do
+            // nothing, but `+g - g` rounds, and that can make a floating
+            // network pass every check with some answer, a different one
+            // from each factorization.
+            stamps.retain(|s| !matches!(s, Stamp::Conductance(a, b, _) if a == b));
+            let sys = build(n, &stamps);
+            for threshold in THRESHOLDS {
+                compare_with_dense(&sys, solve_with_block_lu(&sys, threshold))?;
+            }
+        }
+
+        #[test]
+        fn block_matches_dense_on_grounded_networks((n, stamps) in grounded_network()) {
+            let sys = build(n, &stamps);
+            for threshold in THRESHOLDS {
+                compare_with_dense(&sys, solve_with_block_lu(&sys, threshold))?;
+            }
+        }
+
+        /// Asking for the block solver never changes an error: a system it
+        /// can't answer gets the sparse solver's result, bit for bit.
+        #[test]
+        fn block_errors_are_the_sparse_solvers((n, stamps) in system()) {
+            let sys = build(n, &stamps);
+            LAST.with(|last| last.borrow_mut().take());
+            let block = solve_with_solver(&sys, LinearSolver::Block);
+            let used_block = last_was_block();
+            let sparse = solve_with_sparse_lu(&sys).map(|(s, _)| s);
+            if !used_block {
+                prop_assert_eq!(exact(&block), exact(&sparse));
+            } else if sparse.is_err() {
+                prop_assert!(near_threshold(&block.unwrap()));
+            }
+        }
+
+        /// The default solver's answers are the same, bit for bit, whether
+        /// or not the block solver ran in between.
+        #[test]
+        fn the_default_ignores_block_solves(
+            (n, stamps) in system(),
+            k in magnitude(-6.0, 6.0, true),
+        ) {
+            let systems = [build(n, &stamps), build(n, &rescaled(&stamps, k))];
+            for sys in &systems {
+                let _ = solve_unverified_with_solver(&systems[0], LinearSolver::Block);
+                let fresh = solve_with_sparse_lu(sys).map(|(s, _)| s);
+                prop_assert_eq!(exact(&solve(sys)), exact(&fresh));
+            }
         }
 
         /// Assembly gives exactly the matrix that adding every stamp into a
@@ -2279,7 +2537,10 @@ mod sparse_tests {
             prop_assert!(pattern.matches(&second));
             prop_assert_eq!(bits(&pattern.assemble(&first)), bits(&first.assemble()));
             prop_assert_eq!(bits(&pattern.assemble(&second)), bits(&second.assemble()));
-            prop_assert_eq!(&pattern.order, &Ordering::of(&second.assemble()));
+            prop_assert_eq!(
+                pattern.order(&first.assemble()),
+                &Ordering::of(&second.assemble())
+            );
         }
 
         /// `solve`, reusing the last pattern whenever the structure allows,
@@ -2381,6 +2642,56 @@ mod sparse_tests {
             prop_assert!(lu.clone().refactor(&first).unwrap());
         }
 
+        /// The block solver reusing its plan on new values gives bit for bit
+        /// what it gives from scratch, and an unverified answer is the
+        /// checked one.
+        #[test]
+        fn block_refactoring_is_exact(
+            (n, stamps) in grounded_network(),
+            k in magnitude(-6.0, 6.0, true),
+        ) {
+            LAST.with(|last| last.borrow_mut().take());
+            for sys in [build(n, &stamps), build(n, &rescaled(&stamps, k))] {
+                let quick = solve_unverified_with_solver(&sys, LinearSolver::Block);
+                let full = solve_with_solver(&sys, LinearSolver::Block);
+                let fresh = solve_with_block_lu(&sys, SupernodalThreshold::AUTO).map(|(s, _)| s);
+                if !last_was_block() {
+                    // Handed to the sparse solver, as is what comes after.
+                    break;
+                }
+                prop_assert_eq!(exact(&full), exact(&fresh));
+                prop_assert_eq!(exact_x(&quick.unwrap()), exact_x(&full.unwrap().x));
+            }
+        }
+
+        /// The block solver's solves and transpose solves are backward
+        /// stable, with ideal sources in the network: some nodes and all
+        /// source currents are then solved outside the factorization.
+        #[test]
+        fn block_solves_are_backward_stable(
+            (n, stamps) in grounded_network(),
+            sources in prop::collection::vec((any::<bool>(), -2.0..2.0f64), 1..4),
+        ) {
+            // Source `i` drives node `i`, from ground or from node `i - 1`,
+            // so they never form a loop.
+            let sources = &sources[..sources.len().min(n)];
+            let mut stamps = stamps;
+            for (i, &(grounded, v)) in sources.iter().enumerate() {
+                let from = if grounded { None } else { i.checked_sub(1) };
+                stamps.push(Stamp::Branch(Some(i), from, n + i, v));
+            }
+            let a = build(n + sources.len(), &stamps).assemble();
+            for threshold in THRESHOLDS {
+                let mut lu = BlockLu::factor_above(&a, threshold).unwrap();
+                prop_assert!(lu.core_size() < a.n);
+                backward_stable(&a, &lu)?;
+                // Again, reusing the plan and the memory.
+                let first = lu.solve(&vec![1.0; a.n]);
+                lu.refactor(&a).unwrap();
+                prop_assert_eq!(exact_x(&lu.solve(&vec![1.0; a.n])), exact_x(&first));
+            }
+        }
+
         /// The sparse factorization's solves and transpose solves are
         /// backward stable: each answer exactly solves a system within a
         /// small relative distance of the real one.
@@ -2388,26 +2699,34 @@ mod sparse_tests {
         fn sparse_solves_are_backward_stable((n, stamps) in grounded_network()) {
             let a = build(n, &stamps).assemble();
             let lu = SparseLu::factor(&a, &Ordering::of(&a)).unwrap();
-            let dense = a.to_dense();
-            let mut dense_t = Matrix::zeros(n);
-            for r in 0..n {
-                for c in 0..n {
-                    dense_t.add(c, r, dense.get(r, c));
-                }
-            }
-            let b: Vec<f64> = (0..n).map(|i| 1.0 + i as f64 / 7.0).collect();
-            let inf = |v: &[f64]| v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-            let norm = |m: &Matrix| {
-                (0..n)
-                    .map(|r| (0..n).map(|c| m.get(r, c).abs()).sum::<f64>())
-                    .fold(0.0, f64::max)
-            };
-            for (m, x) in [(&dense, lu.solve(&b)), (&dense_t, lu.solve_transpose(&b))] {
-                let r: Vec<f64> = m.mul(&x).iter().zip(&b).map(|(ax, b)| ax - b).collect();
-                let tol = 1e-11 * (norm(m) * inf(&x) + inf(&b));
-                prop_assert!(inf(&r) <= tol, "residual {:e} > {tol:e}", inf(&r));
+            backward_stable(&a, &lu)?;
+        }
+    }
+
+    /// Whether `lu`'s solves with `a` and its transpose each exactly solve a
+    /// system within a small relative distance of the real one.
+    fn backward_stable(a: &Csc, lu: &impl Factorization) -> Result<(), TestCaseError> {
+        let n = a.n;
+        let dense = a.to_dense();
+        let mut dense_t = Matrix::zeros(n);
+        for r in 0..n {
+            for c in 0..n {
+                dense_t.add(c, r, dense.get(r, c));
             }
         }
+        let b: Vec<f64> = (0..n).map(|i| 1.0 + i as f64 / 7.0).collect();
+        let inf = |v: &[f64]| v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        let norm = |m: &Matrix| {
+            (0..n)
+                .map(|r| (0..n).map(|c| m.get(r, c).abs()).sum::<f64>())
+                .fold(0.0, f64::max)
+        };
+        for (m, x) in [(&dense, lu.solve(&b)), (&dense_t, lu.solve_transpose(&b))] {
+            let r: Vec<f64> = m.mul(&x).iter().zip(&b).map(|(ax, b)| ax - b).collect();
+            let tol = 1e-11 * (norm(m) * inf(&x) + inf(&b));
+            prop_assert!(inf(&r) <= tol, "residual {:e} > {tol:e}", inf(&r));
+        }
+        Ok(())
     }
 
     fn exact_x(x: &[f64]) -> Vec<u64> {
@@ -2482,11 +2801,9 @@ mod sparse_tests {
         assert_eq!(solve(&s).unwrap().x, [0.0, 2.0, 2.0]);
     }
 
-    /// N branches hanging off one shared node, as N rectifiers on one
-    /// source are: the factorization must fill in linearly, not as N^2.
-    #[test]
-    fn a_shared_node_does_not_fill_in() {
-        let branches = 200;
+    /// `branches` branches hanging off one shared node, as rectifiers on one
+    /// source are.
+    fn star(branches: usize) -> System {
         let n = 1 + 2 * branches;
         let mut s = System::new(n + 1);
         // A source on node 0 through branch current n.
@@ -2498,6 +2815,93 @@ mod sparse_tests {
             s.conductance(a, b, 1e-3 * (1 + k % 7) as f64);
             s.conductance(b, None, 1e-3);
         }
+        s
+    }
+
+    /// The block solver takes a node held by an ideal source, and the
+    /// source's current, out of the matrix it factors, so that the node
+    /// doesn't join all its branches into one block.
+    #[test]
+    fn the_block_solver_takes_out_source_held_nodes() {
+        let s = star(200);
+        let lu = BlockLu::factor(&s.assemble()).unwrap();
+        assert_eq!(lu.core_size(), 400);
+        let block = solve_with_solver(&s, LinearSolver::Block).unwrap();
+        assert!(last_was_block());
+        let sparse = solve(&s).unwrap();
+        for (b, s) in block.x.iter().zip(&sparse.x) {
+            assert!((b - s).abs() <= 4.0 * f64::EPSILON * s.abs(), "{b} vs {s}");
+        }
+    }
+
+    /// An answer refinement was still polishing when it hit its step limit
+    /// counts as settled; one whose next correction is large or not finite
+    /// doesn't.
+    #[test]
+    fn settled_judges_the_next_correction() {
+        let s = star(20);
+        let mut lu = None;
+        let factor = |a: &Csc| Ok(BlockLu::factor(a).unwrap());
+        let mut r = refine(&s, s.assemble(), factor, &mut lu).ok().unwrap();
+        let lu = lu.unwrap();
+        r.correction = None;
+        assert!(r.settled(&s, &lu));
+        assert!(r.correction.is_some());
+        r.correction.as_mut().unwrap()[3] = f64::NAN;
+        assert!(!r.settled(&s, &lu));
+        r.x[3] += 1e-3;
+        r.correction = None;
+        assert!(!r.settled(&s, &lu));
+    }
+
+    /// A circuit with nothing left to factor: a source and its load.
+    #[test]
+    fn the_block_solver_solves_a_circuit_with_no_core() {
+        let mut s = System::new(2);
+        s.branch(Some(0), None, 1);
+        s.add_rhs(Some(1), 10.0);
+        s.conductance(Some(0), None, 1e-3);
+        assert_eq!(BlockLu::factor(&s.assemble()).unwrap().core_size(), 0);
+        let x = solve_with_solver(&s, LinearSolver::Block).unwrap().x;
+        assert!(last_was_block());
+        assert_eq!(x, solve(&s).unwrap().x);
+    }
+
+    /// A mesh, large enough for blocks of several columns, against the
+    /// sparse solver.
+    #[test]
+    fn block_and_sparse_agree_on_a_mesh() {
+        let side = 40;
+        let n = side * side;
+        let mut s = System::new(n + 1);
+        for i in 0..side {
+            for j in 0..side {
+                let k = i * side + j;
+                if j + 1 < side {
+                    s.conductance(Some(k), Some(k + 1), 1e-3 * (1 + k % 5) as f64);
+                }
+                if i + 1 < side {
+                    s.conductance(Some(k), Some(k + side), 1e-3 * (1 + k % 3) as f64);
+                }
+            }
+        }
+        s.conductance(Some(n - 1), None, 1e-3);
+        s.branch(Some(0), None, n);
+        s.add_rhs(Some(n), 1.0);
+        let sparse = solve(&s).unwrap();
+        for threshold in THRESHOLDS {
+            let (block, _) = solve_with_block_lu(&s, threshold).unwrap();
+            for (b, s) in block.x.iter().zip(&sparse.x) {
+                assert!((b - s).abs() <= 1e-13 * s.abs(), "{b} vs {s}");
+            }
+        }
+    }
+
+    /// The factorization must fill in linearly with the branches on a
+    /// shared node, not as their square.
+    #[test]
+    fn a_shared_node_does_not_fill_in() {
+        let s = star(200);
         let a = s.assemble();
         let lu = SparseLu::factor(&a, &Ordering::of(&a)).unwrap();
         let (l, u) = lu.nnz();

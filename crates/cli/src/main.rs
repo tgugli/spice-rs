@@ -29,6 +29,10 @@
 //! by a blank line. The `.meas` block follows them, then one block per `.four`
 //! card.
 //!
+//! `--solver block` solves the matrices with a block LU factorization, which
+//! is faster on large resistor meshes and supply grids and slower on most
+//! other circuits. The default is `--solver sparse`.
+//!
 //! Any parse or simulation error goes to stderr with a non-zero exit status
 //! and nothing on stdout, so a failed run can't be mistaken for a result. A
 //! result the CSV can't represent faithfully is an error too: a signal whose
@@ -36,8 +40,8 @@
 //! truncated), an empty sweep, a non-finite value, or time going backwards.
 
 use spice_analysis::{
-    AcSweep, AnalysisResult, Complex64, DcSweep, FourierSeries, Measurements, OpPoint, PolesZeros,
-    Table, Waveform,
+    AcSweep, AnalysisResult, Complex64, DcSweep, FourierSeries, LinearSolver, Measurements,
+    OpPoint, Options, PolesZeros, Table, Waveform,
 };
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -352,23 +356,43 @@ fn write_results(results: &[AnalysisResult], out: impl Write) -> Result<(), Stri
         .map_err(|e| format!("writing the output: {e}"))
 }
 
-fn run(path: &str) -> Result<(), String> {
+fn run(path: &str, options: &Options) -> Result<(), String> {
     let src = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let netlist = spice_netlist::parse(&src).map_err(|e| format!("{path}:{e}"))?;
     if netlist.analyses.is_empty() {
         eprintln!("spice-rs: {path}: no analysis cards (.op, .dc, .tran, .ac); nothing to do");
     }
-    let results = spice_analysis::run(&netlist).map_err(|e| format!("{path}: {e}"))?;
+    let results =
+        spice_analysis::run_with(&netlist, options).map_err(|e| format!("{path}: {e}"))?;
     write_results(&results, io::stdout().lock()).map_err(|e| format!("{path}: {e}"))
 }
 
+/// The netlist path and options on the command line, `None` if it isn't
+/// one netlist and options that exist.
+fn parse_args(args: impl Iterator<Item = String>) -> Option<(String, Options)> {
+    let mut args = args;
+    let mut path = None;
+    let mut options = Options::default();
+    while let Some(arg) = args.next() {
+        if arg == "--solver" {
+            options.solver = match args.next()?.as_str() {
+                "sparse" => LinearSolver::Sparse,
+                "block" => LinearSolver::Block,
+                _ => return None,
+            };
+        } else if arg.starts_with("--") || path.replace(arg).is_some() {
+            return None;
+        }
+    }
+    Some((path?, options))
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let [path] = args.as_slice() else {
-        eprintln!("usage: spice-rs <file.cir>");
+    let Some((path, options)) = parse_args(std::env::args().skip(1)) else {
+        eprintln!("usage: spice-rs [--solver sparse|block] <file.cir>");
         return ExitCode::from(2);
     };
-    match run(path) {
+    match run(&path, &options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("spice-rs: {e}");
@@ -567,6 +591,37 @@ mod tests {
             let mut s = rc_sweep();
             s.currents.get_mut("v1").unwrap().resize(n, c(0.0, 0.0));
             assert!(ac_csv(&s).unwrap_err().contains("i(v1)"));
+        }
+    }
+
+    #[test]
+    fn arguments() {
+        let parse = |args: &[&str]| {
+            parse_args(args.iter().map(|a| a.to_string())).map(|(p, o)| (p, o.solver))
+        };
+        let ok = |solver| Some(("a.cir".to_string(), solver));
+        assert_eq!(parse(&["a.cir"]), ok(LinearSolver::Sparse));
+        assert_eq!(
+            parse(&["--solver", "sparse", "a.cir"]),
+            ok(LinearSolver::Sparse)
+        );
+        assert_eq!(
+            parse(&["--solver", "block", "a.cir"]),
+            ok(LinearSolver::Block)
+        );
+        assert_eq!(
+            parse(&["a.cir", "--solver", "block"]),
+            ok(LinearSolver::Block)
+        );
+        for bad in [
+            &[][..],
+            &["a.cir", "b.cir"],
+            &["--solver", "block"],
+            &["a.cir", "--solver"],
+            &["--solver", "fast", "a.cir"],
+            &["--sovler", "block", "a.cir"],
+        ] {
+            assert_eq!(parse(bad), None, "{bad:?}");
         }
     }
 
