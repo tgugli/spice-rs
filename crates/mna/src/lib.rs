@@ -2,10 +2,10 @@
 //!
 //! [`System`] holds an MNA system as stamped, with stamping helpers in which
 //! `None` stands for ground (ground has no row or column). [`solve`] solves
-//! it with a sparse LU factorization (left-looking, after an AMD
-//! fill-reducing column ordering of `A + A^T`, with threshold partial
-//! pivoting that prefers the diagonal) and refuses to return an answer it
-//! can't vouch for:
+//! it with a sparse LU factorization (left-looking, after taking out the
+//! unknowns that a single equation fixes and an AMD fill-reducing column
+//! ordering of `A + A^T` for the rest, with threshold partial pivoting that
+//! prefers the diagonal) and refuses to return an answer it can't vouch for:
 //!
 //! - rows and columns are equilibrated by powers of two (exact), so badly
 //!   scaled but well-posed circuits (milliohms next to megohms) factor well;
@@ -33,12 +33,13 @@
 pub mod pencil;
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::OnceLock;
 
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::sparse::linalg::amd;
-use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
+use faer::sparse::SymbolicSparseColMatRef;
 
 /// The largest accepted 1-norm condition number of the equilibrated matrix.
 /// Refinement converges while `condition * f64::EPSILON` is well below 1
@@ -128,21 +129,6 @@ impl Csc {
             }
         }
         m
-    }
-
-    fn as_faer(&self) -> SparseColMatRef<'_, usize, f64> {
-        // The constructor checks the structure (pointers, index bounds,
-        // sorted rows), so a bug here panics instead of factoring garbage.
-        SparseColMatRef::new(
-            SymbolicSparseColMatRef::new_checked(
-                self.n,
-                self.n,
-                &self.col_ptr,
-                None,
-                &self.row_idx,
-            ),
-            &self.val,
-        )
     }
 
     /// The 1-norm: the largest column sum of absolute values.
@@ -765,38 +751,192 @@ impl Factorization for Lu {
     }
 }
 
-/// A fill-reducing column ordering: approximate minimum degree on the
-/// pattern of `A + A^T`, as KLU uses for circuit matrices. MNA matrices are
-/// structurally almost symmetric, and an ordering for `A + A^T` keeps a node
-/// that many devices share (a supply rail, a common input) to the end, so
-/// its row doesn't fill in. (COLAMD, which orders for `A^T A`, sees such a
-/// row as a clique of every column it touches, and a circuit of N branches
-/// on one node fills in as N^2.) It depends only on where a matrix has
-/// entries, not on their values, so a system with the same structure as an
-/// earlier one reuses its ordering (see [`Pattern`]).
+/// A column ordering in three parts: the matrix's singletons come off first
+/// (see [`Singletons`]), and what is left is ordered to reduce fill, by
+/// approximate minimum degree on the pattern of `A + A^T`, as KLU does for
+/// circuit matrices.
+///
+/// Taking the singletons out matters for accuracy, not only for speed. The
+/// current of a source holding a supply node appears in that node's equation
+/// alone. Left to the fill-reducing order it can come last, and the supply
+/// node's equation, which has large entries for every device on the supply,
+/// is then used as the pivot row of some other node. The source current is
+/// carried along from node to node, multiplied by a small factor each time,
+/// until its own pivot is too small to tell from zero.
+///
+/// For the rest, MNA matrices are structurally almost symmetric, and an
+/// ordering for `A + A^T` keeps a node that many devices share (a common
+/// input, a supply behind a resistance) to the end, so its row doesn't fill
+/// in. (COLAMD, which orders for `A^T A`, sees such a row as a clique of
+/// every column it touches, and a circuit of N branches on one node fills
+/// in as N^2.)
+///
+/// The ordering depends only on where a matrix has entries, not on their
+/// values, so a system with the same structure as an earlier one reuses it
+/// (see [`Pattern`]).
 #[derive(Debug, Clone, PartialEq)]
 struct Ordering {
     perm: Vec<usize>,
-    perm_inv: Vec<usize>,
 }
 
 impl Ordering {
     fn of(a: &Csc) -> Ordering {
         let n = a.n;
+        let singletons = Singletons::of(a);
+        let mut perm = Vec::with_capacity(n);
+        perm.extend_from_slice(&singletons.columns);
+        perm.extend(singletons.order_rest(a));
+        perm.extend(singletons.rows.iter().rev());
+        Ordering { perm }
+    }
+}
+
+/// The unknowns that can be eliminated without changing the rest of the
+/// matrix, found by repeatedly taking out a column or row that has a single
+/// entry among those left, together with the row or column it meets there
+/// (the 1 x 1 blocks at the two ends of a block triangular form).
+///
+/// - A column with one entry left is eliminated at the start: its pivot is
+///   the only candidate, so it has no `L` entries and updates nothing.
+/// - A row with one entry left fixes that unknown from ones already known.
+///   Its column is eliminated at the end, in reverse order of removal. No
+///   other column left has an entry in the row, so the row is untouched
+///   until then, and is the only candidate.
+///
+/// A voltage source from a node to ground gives one of each: its current is
+/// in the node's equation alone, and its own equation holds the node's
+/// voltage alone. With both gone, a source from that node to another one is
+/// next, and so on through any tree of grounded sources.
+struct Singletons {
+    /// The columns to eliminate first, in order.
+    columns: Vec<usize>,
+    /// The columns to eliminate last, in reverse order.
+    rows: Vec<usize>,
+    /// The column each row was taken out with (`usize::MAX` if it wasn't).
+    partner: Vec<usize>,
+    /// Whether each row and each column is still there afterwards.
+    row_left: Vec<bool>,
+    col_left: Vec<bool>,
+}
+
+impl Singletons {
+    fn of(a: &Csc) -> Singletons {
+        /// How many entries a line (row or column) has left, and the XOR of
+        /// their positions: with one entry left, that is its position.
+        #[derive(Clone, Copy, Default)]
+        struct Line {
+            count: usize,
+            xor: usize,
+        }
+        enum Single {
+            Column(usize),
+            Row(usize),
+        }
+        let n = a.n;
+        let mut rows = vec![Line::default(); n];
+        let mut cols = vec![Line::default(); n];
+        // The columns of each row's entries.
+        let mut by_row = vec![Vec::new(); n];
+        for c in 0..n {
+            for &r in &a.row_idx[a.col_ptr[c]..a.col_ptr[c + 1]] {
+                rows[r].count += 1;
+                rows[r].xor ^= c;
+                cols[c].count += 1;
+                cols[c].xor ^= r;
+                by_row[r].push(c);
+            }
+        }
+        let mut found = Singletons {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            partner: vec![usize::MAX; n],
+            row_left: vec![true; n],
+            col_left: vec![true; n],
+        };
+        let mut queue: VecDeque<Single> = VecDeque::new();
+        queue.extend((0..n).filter(|&c| cols[c].count == 1).map(Single::Column));
+        queue.extend((0..n).filter(|&r| rows[r].count == 1).map(Single::Row));
+        while let Some(next) = queue.pop_front() {
+            // It may have lost its last entry, or been taken out, since.
+            let (r, c) = match next {
+                Single::Column(c) if found.col_left[c] && cols[c].count == 1 => {
+                    found.columns.push(c);
+                    (cols[c].xor, c)
+                }
+                Single::Row(r) if found.row_left[r] && rows[r].count == 1 => {
+                    let c = rows[r].xor;
+                    found.rows.push(c);
+                    (r, c)
+                }
+                _ => continue,
+            };
+            found.partner[r] = c;
+            found.row_left[r] = false;
+            found.col_left[c] = false;
+            for &c in &by_row[r] {
+                cols[c].count -= 1;
+                cols[c].xor ^= r;
+                if found.col_left[c] && cols[c].count == 1 {
+                    queue.push_back(Single::Column(c));
+                }
+            }
+            for &r in &a.row_idx[a.col_ptr[c]..a.col_ptr[c + 1]] {
+                rows[r].count -= 1;
+                rows[r].xor ^= c;
+                if found.row_left[r] && rows[r].count == 1 {
+                    queue.push_back(Single::Row(r));
+                }
+            }
+        }
+        found
+    }
+
+    /// The fill-reducing order of the columns that are left.
+    fn order_rest(&self, a: &Csc) -> Vec<usize> {
+        let cols: Vec<usize> = (0..a.n).filter(|&c| self.col_left[c]).collect();
+        let n = cols.len();
+        if n == 0 {
+            return cols;
+        }
+        // The order works on the pattern of A + A^T, so it matters which row
+        // is numbered like which column. A column goes with its own row, or,
+        // if that was taken out with another column, with that one's row,
+        // and so on.
+        let mut number = vec![usize::MAX; a.n];
+        for (k, &c) in cols.iter().enumerate() {
+            let mut r = c;
+            while !self.row_left[r] {
+                r = self.partner[r];
+            }
+            number[r] = k;
+        }
+        let mut col_ptr = vec![0];
+        let mut row_idx = Vec::new();
+        for &c in &cols {
+            let start = row_idx.len();
+            row_idx.extend(
+                a.row_idx[a.col_ptr[c]..a.col_ptr[c + 1]]
+                    .iter()
+                    .filter(|&&r| self.row_left[r])
+                    .map(|&r| number[r]),
+            );
+            row_idx[start..].sort_unstable();
+            col_ptr.push(row_idx.len());
+        }
         let mut perm = vec![0usize; n];
         let mut perm_inv = vec![0usize; n];
-        let nnz = a.row_idx.len();
         // AMD forms the pattern of A + A^T itself from the whole of A.
-        let mut mem = MemBuffer::new(amd::order_scratch::<usize>(n, nnz));
+        let mut mem = MemBuffer::new(amd::order_scratch::<usize>(n, row_idx.len()));
         amd::order(
             &mut perm,
             &mut perm_inv,
-            a.as_faer().symbolic(),
+            // The constructor checks the structure, so a bug here panics.
+            SymbolicSparseColMatRef::new_checked(n, n, &col_ptr, None, &row_idx),
             amd::Control::default(),
             MemStack::new(&mut mem),
         )
         .unwrap_or_else(|e| panic!("sparse LU ordering failed: {e:?}"));
-        Ordering { perm, perm_inv }
+        perm.iter().map(|&k| cols[k]).collect()
     }
 }
 
@@ -2283,6 +2423,63 @@ mod sparse_tests {
             bits(&lu.u_val),
             bits(&lu.u_diag),
         )
+    }
+
+    /// A tree of grounded sources comes out of the matrix whole, from both
+    /// ends of the order, and only the nodes that need solving are left.
+    #[test]
+    fn grounded_sources_are_eliminated_as_singletons() {
+        // Sources 0 -> ground (current 4) and 1 -> 0 (current 5), then
+        // resistors 1 - 2 - 3 - ground and 2 - ground.
+        let mut s = System::new(6);
+        s.conductance(Some(1), Some(2), 1.0);
+        s.conductance(Some(2), Some(3), 2.0);
+        s.conductance(Some(3), None, 3.0);
+        s.conductance(Some(2), None, 0.5);
+        s.branch(Some(1), Some(0), 5);
+        s.branch(Some(0), None, 4);
+        s.add_rhs(Some(4), 5.0);
+        s.add_rhs(Some(5), -1.0);
+        let a = s.assemble();
+        let found = Singletons::of(&a);
+        assert_eq!(found.col_left, [false, false, true, true, false, false]);
+        assert_eq!(found.row_left, found.col_left);
+        // Current 5 is also in node 0's equation, until current 4 takes it.
+        assert_eq!(found.columns, [4, 5]);
+        assert_eq!(found.rows, [0, 1]);
+        let order = Ordering::of(&a);
+        assert_eq!(order.perm[..2], [4, 5]);
+        assert_eq!(order.perm[4..], [1, 0]);
+        let lu = SparseLu::factor(&a, &order).unwrap();
+        for (c, r) in [(5, 1), (4, 0), (1, 5), (0, 4)] {
+            let step = order.perm.iter().position(|&p| p == c).unwrap();
+            assert_eq!(lu.pivot_row[step], r, "pivot row of column {c}");
+        }
+        let x = solve(&s).unwrap().x;
+        assert_eq!((x[0], x[1]), (5.0, 4.0));
+    }
+
+    /// When the rows and columns left are different unknowns (here a sense
+    /// source's current is left with the equation of the node it holds),
+    /// the order is still a permutation and the answer is right.
+    #[test]
+    fn singletons_that_leave_unlike_rows_and_columns() {
+        // Node 0 is held at 0 V by the sense source with current 2; node
+        // 1 gets twice that current, and feeds node 0 through a resistor.
+        let mut s = System::new(3);
+        s.branch(Some(0), None, 2);
+        s.conductance(Some(0), Some(1), 1.0);
+        s.conductance(Some(1), None, 1.0);
+        s.add(Some(1), Some(2), 2.0);
+        s.add_rhs(Some(1), 8.0);
+        let found = Singletons::of(&s.assemble());
+        assert_eq!(found.col_left, [false, true, true]);
+        assert_eq!(found.row_left, [true, true, false]);
+        let mut perm = Ordering::of(&s.assemble()).perm;
+        perm.sort_unstable();
+        assert_eq!(perm, [0, 1, 2]);
+        // i = v1 (into the sense source), and 2 v1 + 2 i = 8.
+        assert_eq!(solve(&s).unwrap().x, [0.0, 2.0, 2.0]);
     }
 
     /// N branches hanging off one shared node, as N rectifiers on one

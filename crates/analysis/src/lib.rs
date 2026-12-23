@@ -505,6 +505,55 @@ mod tests {
         }
     }
 
+    /// Randomly wired CMOS inverters on one ideal supply, each driving later
+    /// ones through a wire resistance. The supply's current used to be
+    /// eliminated last, through a chain of small pivots that made it look
+    /// like zero, and valid circuits of about 400 nodes and up were refused
+    /// as singular.
+    #[test]
+    fn random_logic_on_one_supply_is_not_singular() {
+        for seed in 1..=8_u64 {
+            let mut state = seed;
+            let mut below = |n: usize| {
+                // The MMIX linear congruential generator's high bits.
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) as usize % n
+            };
+            let inverters = 300;
+            let mut src = String::from(
+                "t\nVDD vdd 0 1.8\nVIN in 0 0\n\
+                 .model nm NMOS(VTO=0.45 KP=300u GAMMA=0.4 PHI=0.8 LAMBDA=0.1)\n\
+                 .model pm PMOS(VTO=-0.45 KP=100u GAMMA=0.4 PHI=0.8 LAMBDA=0.1)\n",
+            );
+            let mut driver = Vec::new();
+            for i in 0..inverters {
+                let from = (i >= 8).then(|| i - 1 - below(i.min(40)));
+                let gate = from.map_or("in".to_owned(), |k| format!("w{k}"));
+                src += &format!(
+                    "MP{i} o{i} {gate} vdd vdd pm L=0.18u W=2u\n\
+                     MN{i} o{i} {gate} 0 0 nm L=0.18u W=1u\n\
+                     R{i} o{i} w{i} 50\n"
+                );
+                driver.push(from);
+            }
+            src += ".op\n.end\n";
+            let r = op(&src).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            let mut high: Vec<bool> = Vec::new();
+            for (i, from) in driver.iter().enumerate() {
+                high.push(from.is_none_or(|k| !high[k]));
+                let (v, want) = (
+                    r.voltages[&format!("o{i}")],
+                    if high[i] { 1.8 } else { 0.0 },
+                );
+                assert!((v - want).abs() < 1e-3, "seed {seed}, o{i}: {v}");
+            }
+            // The inverters are all off one way or the other.
+            assert!(r.currents["vdd"].abs() < 1e-6, "{}", r.currents["vdd"]);
+        }
+    }
+
     #[test]
     fn low_value_shunt_between_high_impedance_nodes_is_answered() {
         // Normwise condition about 2e11, but the answer is insensitive to
