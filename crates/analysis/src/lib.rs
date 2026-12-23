@@ -883,31 +883,33 @@ mod tests {
     #[test]
     fn a_slow_control_switches_at_its_threshold_crossing() {
         // The control ramps through the switch's thresholds in the middle of
-        // a time step, with no breakpoint there: up through VT + VH = 1.2 V
-        // at 13 us and down through VT - VH = 0.8 V at 38 us. The capacitor
+        // a time step, with no breakpoint there: up through VT + VH = 1.213 V
+        // at 13.0325 us and down through VT - VH = 0.787 V at 38.0325 us (off
+        // the 0.1 us grid of the largest steps). The capacitor
         // then follows the closed form of an RC switched at those instants.
         // (ngspice only approaches this as its largest step shrinks: it
         // closes the switch for the whole step that contains the crossing.)
         let w = tran(
             "t\nV1 in 0 5\nVC c 0 PULSE(0 2 10u 5u 5u 20u)\nS1 in out c 0 smod\n\
              C1 out 0 10n\nR1 out 0 10k\n\
-             .model smod SW(VT=1 VH=0.2 RON=100 ROFF=1meg)\n.tran 0.1u 100u\n.end\n",
+             .model smod SW(VT=1 VH=0.213 RON=100 ROFF=1meg)\n.tran 0.1u 100u\n.end\n",
             &Options::default(),
         )
         .unwrap();
+        let (t_on, t_off) = (13.0325e-6, 38.0325e-6);
         // The final value and time constant with the switch at `rs`.
         let rc = |rs: f64| (5.0 * 10e3 / (10e3 + rs), 10e-9 * 10e3 * rs / (10e3 + rs));
         let ((v_on, tau_on), (v_off, tau_off)) = (rc(100.0), rc(1e6));
-        let charged = |t: f64| v_on + (v_off - v_on) * (-(t - 13e-6) / tau_on).exp();
+        let charged = |t: f64| v_on + (v_off - v_on) * (-(t - t_on) / tau_on).exp();
         for (&t, v) in w.time.iter().zip(&w.voltages["out"]) {
-            let want = if t <= 13e-6 {
+            let want = if t <= t_on {
                 v_off
-            } else if t <= 38e-6 {
+            } else if t <= t_off {
                 charged(t)
             } else {
-                v_off + (charged(38e-6) - v_off) * (-(t - 38e-6) / tau_off).exp()
+                v_off + (charged(t_off) - v_off) * (-(t - t_off) / tau_off).exp()
             };
-            assert!((v - want).abs() <= 5e-4, "t={t:e}: {v} vs {want}");
+            assert!((v - want).abs() <= 1.5e-4, "t={t:e}: {v} vs {want}");
         }
     }
 
