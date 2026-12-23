@@ -43,6 +43,25 @@ pub(crate) const RELTOL: f64 = 1e-9;
 pub(crate) const VNTOL: f64 = 1e-12;
 /// Absolute tolerance on branch currents and on node (KCL) equations, A.
 pub(crate) const ABSTOL: f64 = 1e-15;
+/// The convergence test's tolerances. A netlist's `.options` can only tighten
+/// them (see the `options` module).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Tolerances {
+    pub reltol: f64,
+    pub vntol: f64,
+    pub abstol: f64,
+}
+
+impl Default for Tolerances {
+    fn default() -> Self {
+        Tolerances {
+            reltol: RELTOL,
+            vntol: VNTOL,
+            abstol: ABSTOL,
+        }
+    }
+}
+
 /// The rounding of the unknowns allowed for in equation residuals, relative
 /// (a few ulps: the linear solver refines each unknown to about one).
 const ROUNDING: f64 = 16.0 * f64::EPSILON;
@@ -141,6 +160,8 @@ pub(crate) struct Params<'a> {
     pub context: &'a str,
     /// Whether a singular matrix gets the DC hints (see `solve_error`).
     pub dc_hint: bool,
+    /// The convergence tolerances (see [`Tolerances`]).
+    pub tol: Tolerances,
     /// Node damping, as ngspice applies it: in the DC operating point only.
     pub damping: bool,
 }
@@ -164,6 +185,7 @@ pub(crate) fn solve(
         context,
         dc_hint,
         damping,
+        tol: limits,
     } = *p;
     let n = c.u.len();
     // The linear part is the same in every iteration: stamp it once, and
@@ -228,8 +250,12 @@ pub(crate) fn solve(
         // The largest update, relative to its tolerance.
         let (mut worst, mut worst_at) = (0.0, 0);
         for i in 0..n {
-            let abs = if i < nodes { VNTOL } else { ABSTOL };
-            let tol = RELTOL * x_new[i].abs().max(x[i].abs()) + abs;
+            let abs = if i < nodes {
+                limits.vntol
+            } else {
+                limits.abstol
+            };
+            let tol = limits.reltol * x_new[i].abs().max(x[i].abs()) + abs;
             let r = (x_new[i] - x[i]).abs() / tol;
             if r.is_nan() || r > worst {
                 (worst, worst_at) = (r, i);
@@ -243,8 +269,12 @@ pub(crate) fn solve(
         let f = &res.f;
         let (mut worst_res, mut worst_res_at) = (0.0, 0);
         for i in 0..n {
-            let abs = if i < nodes { ABSTOL } else { VNTOL };
-            let tol = RELTOL * res.scale[i] + ROUNDING * res.rounding[i] + abs;
+            let abs = if i < nodes {
+                limits.abstol
+            } else {
+                limits.vntol
+            };
+            let tol = limits.reltol * res.scale[i] + ROUNDING * res.rounding[i] + abs;
             let r = f[i].abs() / tol;
             if r.is_nan() || r > worst_res {
                 (worst_res, worst_res_at) = (r, i);

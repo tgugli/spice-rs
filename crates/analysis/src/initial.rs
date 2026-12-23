@@ -316,6 +316,7 @@ fn short_step(
         max_iterations: options.dc_max_iterations,
         context: &context,
         dc_hint: false,
+        tol: options.newton_tolerances(),
         damping: true,
     };
     let mut lin = Vec::with_capacity(c.devices.len() + hist.len());

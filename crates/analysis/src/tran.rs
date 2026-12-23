@@ -111,10 +111,10 @@ const NEWTON_CUT: f64 = 8.0;
 const EVENT_RES: f64 = 1e-6;
 
 /// The absolute floor of the allowed local truncation error of a state.
-fn lte_abstol(q: Quantity) -> f64 {
+fn lte_abstol(q: Quantity, options: &Options) -> f64 {
     match q {
-        Quantity::Voltage => LTE_ABSTOL_V,
-        Quantity::Current => LTE_ABSTOL_I,
+        Quantity::Voltage => LTE_ABSTOL_V.min(options.vntol),
+        Quantity::Current => LTE_ABSTOL_I.min(options.abstol),
     }
 }
 
@@ -213,6 +213,7 @@ pub(crate) fn run(
             ..Waveform::default()
         });
     }
+    let lte_reltol = LTE_RELTOL.min(options.reltol);
     let mut breaks: Vec<f64> = Vec::new();
     let mut corners: Vec<Corner> = Vec::new();
     for d in &c.devices {
@@ -341,6 +342,7 @@ pub(crate) fn run(
             max_iterations: options.tran_max_iterations,
             context: &context,
             dc_hint: false,
+            tol: options.newton_tolerances(),
             damping: false,
         };
         match newton::solve(c, &lin, &mut x_new, &mut eval, &params) {
@@ -402,7 +404,7 @@ pub(crate) fn run(
                     Method::Trapezoidal => step * step * step / 2.0 * dd,
                 };
                 let scale = y_new.abs().max(h.y.abs()).max(state_peak[j]);
-                let allowed = LTE_RELTOL * scale + lte_abstol(c.states[j]);
+                let allowed = lte_reltol * scale + lte_abstol(c.states[j], options);
                 ratio = ratio.max(lte / allowed);
                 if let Some(h1) = first {
                     first_ratio = first_ratio.max(h1 * h1 * dd / allowed);

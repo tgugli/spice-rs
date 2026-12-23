@@ -32,7 +32,7 @@
 
 use crate::{Lin, Node};
 use spice_mna::System;
-use spice_netlist::{layout, Element, Model, Netlist};
+use spice_netlist::{layout, Element, Model, Netlist, OptionValue};
 use std::fmt;
 
 /// Why a device can't be built or evaluated.
@@ -136,6 +136,16 @@ impl<'a> Build<'a> {
     /// The unknown index of node `name` (`None` for ground).
     pub fn node(&self, name: &str) -> Node {
         (self.node)(name)
+    }
+
+    /// The conductance across every junction, S: `.options gmin`, or
+    /// [`GMIN`](crate::GMIN) without one. (The analyses refuse a netlist
+    /// whose `gmin` isn't a positive number before building any device.)
+    pub fn gmin(&self) -> f64 {
+        match self.netlist.options.get("gmin") {
+            Some(OptionValue::Number(g)) => *g,
+            _ => crate::GMIN,
+        }
     }
 
     /// The model `e` names. The parser guarantees it exists.

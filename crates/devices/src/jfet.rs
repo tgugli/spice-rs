@@ -213,6 +213,9 @@ pub struct Jfet {
     pub csat: f64,
     /// ngspice's `vcrit`, from `IS` without the area factor.
     pub vcrit: f64,
+    /// The conductance across each gate junction, S: [`GMIN`] unless
+    /// `.options gmin` changes it.
+    pub gmin: f64,
 }
 
 /// The intrinsic JFET's currents and their derivatives at one point, in the
@@ -261,10 +264,11 @@ impl Jfet {
             bfac: (1.0 - m.b) / (m.pb - m.vto),
             csat: m.is * area,
             vcrit: vt * (vt / (std::f64::consts::SQRT_2 * m.is)).ln(),
+            gmin: GMIN,
         }
     }
 
-    /// One gate junction's current and its derivative (with [`GMIN`]) at
+    /// One gate junction's current and its derivative (with `gmin`) at
     /// junction voltage `v`, as ngspice evaluates it: exponential down to
     /// `-3 vt`, then approaching `-IS` as a cubic in `1 / v`.
     pub fn junction(&self, v: f64) -> (f64, f64) {
@@ -273,14 +277,14 @@ impl Jfet {
             let arg = 3.0 * vt / (v * std::f64::consts::E);
             let arg = arg * arg * arg;
             (
-                -self.csat * (1.0 + arg) + GMIN * v,
-                self.csat * 3.0 * arg / v + GMIN,
+                -self.csat * (1.0 + arg) + self.gmin * v,
+                self.csat * 3.0 * arg / v + self.gmin,
             )
         } else {
             let ev = (v / vt).exp();
             (
-                self.csat * (ev - 1.0) + GMIN * v,
-                self.csat * ev / vt + GMIN,
+                self.csat * (ev - 1.0) + self.gmin * v,
+                self.csat * ev / vt + self.gmin,
             )
         }
     }
@@ -417,7 +421,10 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         source,
         dp: drain,
         sp: source,
-        fet: Jfet::new(&jm, area),
+        fet: Jfet {
+            gmin: b.gmin(),
+            ..Jfet::new(&jm, area)
+        },
         gdpr: conductance(jm.rd),
         gspr: conductance(jm.rs),
         ic: e.card.ic.clone(),

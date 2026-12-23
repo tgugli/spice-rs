@@ -40,7 +40,8 @@ pub const BOLTZMANN: f64 = 1.380_648_52e-23;
 pub const CHARGE: f64 = 1.602_176_620_8e-19;
 /// The simulation temperature, 27 °C, as ngspice uses by default.
 pub const T_NOMINAL: f64 = 300.15;
-/// The conductance ngspice puts across every junction by default, S. It is
+/// The conductance ngspice puts across every junction, S, unless `.options
+/// gmin` changes it (see [`crate::Build::gmin`]). It is
 /// part of the diode model: it is in the reported currents.
 pub const GMIN: f64 = 1e-12;
 
@@ -60,6 +61,9 @@ pub struct Diode {
     pub is: f64,
     /// Emission coefficient (positive).
     pub n: f64,
+    /// The conductance across the junction, S: [`GMIN`] unless `.options
+    /// gmin` changes it.
+    pub gmin: f64,
 }
 
 impl Diode {
@@ -78,7 +82,7 @@ impl Diode {
     }
 
     /// Junction current and its derivative (the small-signal conductance),
-    /// both including [`GMIN`], at junction voltage `v`, as ngspice's
+    /// both including `gmin`, at junction voltage `v`, as ngspice's
     /// `dioload.c` computes them without breakdown. Either is infinite if
     /// `exp` overflows; callers keep `v` bounded with [`Diode::limit`].
     pub fn eval(&self, v: f64) -> (f64, f64) {
@@ -90,7 +94,7 @@ impl Diode {
             let arg = (3.0 * vte / (v * std::f64::consts::E)).powi(3);
             (-self.is * (1.0 + arg), self.is * 3.0 * arg / v)
         };
-        (i + GMIN * v, g + GMIN)
+        (i + self.gmin * v, g + self.gmin)
     }
 
     /// Junction voltage limiting: the shared `pnjlim` ([`pnjlim`]) with
@@ -193,7 +197,11 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         anode,
         junction: anode,
         cathode: b.node(&e.card.nodes[1]),
-        model: Diode { is: p.is, n: p.n },
+        model: Diode {
+            is: p.is,
+            n: p.n,
+            gmin: b.gmin(),
+        },
         rs: p.rs,
         ic: e.card.ic.first().copied(),
     }))
@@ -316,7 +324,11 @@ mod tests {
 
     #[test]
     fn diode_conductance_is_the_derivative() {
-        let d = Diode { is: 1e-14, n: 1.5 };
+        let d = Diode {
+            is: 1e-14,
+            n: 1.5,
+            gmin: GMIN,
+        };
         // -3 N vt is about -0.116 V here: both sides of it are covered.
         for v in [-5.0, -0.5, -0.2, -0.1, 0.0, 0.3, 0.6, 0.9] {
             let (_, g) = d.eval(v);
@@ -375,7 +387,11 @@ mod tests {
 
     #[test]
     fn junction_limiting() {
-        let d = Diode { is: 1e-14, n: 1.0 };
+        let d = Diode {
+            is: 1e-14,
+            n: 1.0,
+            gmin: GMIN,
+        };
         let (vte, vcrit) = (d.vte(), d.vcrit());
         assert!((0.7..0.8).contains(&vcrit), "{vcrit}");
         // Below vcrit, or a small step: unchanged.
@@ -394,7 +410,11 @@ mod tests {
         assert!(limited && (v - vte * (100.0 / vte).ln()).abs() < 1e-15);
         // An IS so large that vcrit is negative: no log of a non-positive
         // voltage, at 0 or below.
-        let big = Diode { is: 0.1, n: 1.0 };
+        let big = Diode {
+            is: 0.1,
+            n: 1.0,
+            gmin: GMIN,
+        };
         assert!(big.vcrit() < 0.0);
         for vnew in [-0.01, 0.0] {
             let (v, limited) = big.limit(vnew, -0.1);
