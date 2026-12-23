@@ -116,6 +116,35 @@ impl Drop for TempNetlist {
 }
 
 #[test]
+fn included_files_are_found_from_the_netlists_directory() {
+    let out = spice_rs(
+        repo("tests/golden/corpus/p1/p1_include_models.cir")
+            .to_str()
+            .unwrap(),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let (columns, _) = csv(&String::from_utf8(out.stdout).unwrap());
+    assert!(columns.contains(&"v(e)".to_owned()), "{columns:?}");
+}
+
+#[test]
+fn a_device_error_in_an_included_file_names_the_file() {
+    let models = TempNetlist::new("models", "* models\n.model dm D(IS=-1)\n");
+    let main = TempNetlist::new(
+        "includes",
+        &format!(
+            "t\nV1 a 0 1\nD1 a 0 dm\n.include '{}'\n.op\n.end\n",
+            models.0.display()
+        ),
+    );
+    let out = spice_rs(main.0.to_str().unwrap());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let want = format!("line 4: {} line 2: is must be positive", models.0.display());
+    assert!(!out.status.success() && stderr.contains(&want), "{stderr}");
+}
+
+#[test]
 fn errors_go_to_stderr_with_nothing_on_stdout() {
     // Circuits that must fail at every stage, so this test doesn't depend on
     // what isn't implemented yet.

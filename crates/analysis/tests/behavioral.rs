@@ -5,7 +5,10 @@ use spice_analysis::{run, AnalysisResult, SimError, Waveform};
 use spice_netlist::parse;
 
 fn analyze(body: &str) -> Result<AnalysisResult, SimError> {
-    let n = parse(&format!("t\n{body}\n.end\n")).expect("parse");
+    let n = parse(&format!("t\n{body}\n.end\n")).map_err(|e| SimError::Netlist {
+        line: e.line,
+        message: e.message,
+    })?;
     run(&n).map(|mut r| r.pop().expect("one analysis"))
 }
 
@@ -81,7 +84,7 @@ fn unknown_references_are_refused() {
         ("i(vx)", "is not in the netlist"),
         ("i(r2)", "has no branch current"),
         ("2*gain", "\"gain\" is not defined"),
-        ("temper", "\"temper\" is not defined, or not supported"),
+        ("temper", "\"temper\" is not supported"),
         ("foo(1)", "function foo() is not supported"),
     ] {
         let m = op(&format!("B1 o 0 V = {e}\nR2 o 0 1"), "o")

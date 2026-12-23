@@ -14,6 +14,7 @@
 //! splits on, so expressions are read from the line's text.
 
 use crate::expr::{BinOp, Expr};
+use crate::scope::Scope;
 use crate::{err, Card, Cursor, ParseError};
 
 /// What an element with an expression holds at the expression's value.
@@ -33,10 +34,21 @@ pub struct Behavior {
     pub expr: Expr,
 }
 
-/// Whether `text`, an element line starting with `letter`, is one this
-/// module reads.
-pub(crate) fn is_behavioral(letter: char, text: &str) -> bool {
-    letter == 'b' || form(letter, text).is_some()
+/// If `text`, an element line starting with `letter`, is one this module
+/// reads, the part of it that is made of tokens: all of a `POLY`, and
+/// otherwise only the name and nodes, as the rest holds expressions.
+pub(crate) fn tokenized_part(letter: char, text: &str) -> Option<&str> {
+    match form(letter, text) {
+        Some((key, _)) if key == "poly" => Some(text),
+        None if letter != 'b' => None,
+        _ => {
+            let mut rest = text;
+            for _ in 0..3 {
+                (_, rest) = word(rest);
+            }
+            Some(&text[..text.len() - rest.len()])
+        }
+    }
 }
 
 /// The next word of `s` and what follows it. Words end at whitespace and
@@ -66,9 +78,14 @@ fn form(letter: char, text: &str) -> Option<(String, &str)> {
     forms.contains(&key.as_str()).then_some((key, rest))
 }
 
-/// Read the line `text`, for which [`is_behavioral`] holds. `c` is a cursor
-/// over the same line's tokens, after the element's name.
-pub(crate) fn parse(letter: char, text: &str, c: &mut Cursor) -> Result<Card, ParseError> {
+/// Read the line `text`, in `scope`. `c` is a cursor over its
+/// [`tokenized_part`], after the element's name.
+pub(crate) fn parse(
+    letter: char,
+    text: &str,
+    c: &mut Cursor,
+    scope: &Scope,
+) -> Result<Card, ParseError> {
     let line = c.line;
     skip_parens(c);
     let nodes = vec![c.node("node")?, c.node("node")?];
@@ -96,11 +113,14 @@ pub(crate) fn parse(letter: char, text: &str, c: &mut Cursor) -> Result<Card, Pa
         let rest = after_equals(rest);
         let expr = match key.as_str() {
             "value" => whole(rest, line)?,
-            "table" => table(rest, line)?,
+            "table" => table(rest, line, scope)?,
             _ => poly(letter, c)?,
         };
         (output, expr)
     };
+    let expr = scope
+        .reduce(&expr)
+        .or_else(|m| err(line, format!("{}: {m}", word(text).0.to_ascii_lowercase())))?;
     Ok(Card {
         nodes,
         behavior: Some(Behavior { output, expr }),
@@ -126,12 +146,13 @@ fn whole(text: &str, line: usize) -> Result<Expr, ParseError> {
 }
 
 /// `{expr} [=] (x, y) (x, y) ...`
-fn table(text: &str, line: usize) -> Result<Expr, ParseError> {
+fn table(text: &str, line: usize, scope: &Scope) -> Result<Expr, ParseError> {
     if !text.starts_with(['{', '\'']) {
         return err(line, "TABLE needs its expression in braces");
     }
     let (e, rest) = Expr::parse_prefix(text).or_else(|m| err(line, m))?;
-    let toks = crate::tokenize(after_equals(rest));
+    let toks = crate::tokenize(after_equals(rest), line)?;
+    let toks = scope.resolve(&toks, false, line)?;
     let mut c = crate::cursor(&toks, line);
     let numbers = numbers(&mut c, "TABLE value")?;
     if numbers.len() % 2 != 0 || numbers.len() < 4 {

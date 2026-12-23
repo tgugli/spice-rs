@@ -332,6 +332,16 @@ pub fn run(netlist: &Netlist) -> Result<Vec<AnalysisResult>, SimError> {
 /// [`run`] with explicit [`Options`], which the netlist's own `.options` can
 /// tighten or extend but not loosen, except `vrefmin`, which they replace.
 pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResult>, SimError> {
+    run_all(netlist, options).map_err(|e| match e {
+        SimError::Netlist { line, message } => {
+            let (line, message) = netlist.place(line, message);
+            SimError::Netlist { line, message }
+        }
+        e => e,
+    })
+}
+
+fn run_all(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResult>, SimError> {
     let options = &options::apply(&netlist.options, options)?;
     let circuit = Circuit::compile(netlist)?;
     measure::check_signals(netlist, &circuit.u)?;

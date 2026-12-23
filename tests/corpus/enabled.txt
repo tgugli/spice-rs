@@ -72,6 +72,14 @@ res_tc
 source_stepping
 temp
 options
+param
+func
+subckt
+subckt_params
+global
+include
+lib
+inline_comment
 
 # Phase 6.
 four
