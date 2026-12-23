@@ -61,6 +61,12 @@
 //!   new segment, as a breakpoint does.
 //! - Steps never exceed `tmax` (default `min(tstep, (tstop - tstart) / 50)`,
 //!   as ngspice).
+//! - A device with a delay ([`spice_devices::Delayed`], a transmission line)
+//!   gets everything it recorded at each accepted point. Steps are at most
+//!   half of its delay. A corner at one of its ports comes back out at the
+//!   other one a delay later, so once the step after a breakpoint shows that
+//!   something it records did change slope there (by more than
+//!   [`crate::past`]'s tolerance), that later time becomes a breakpoint too.
 //! - A time point where Newton-Raphson doesn't converge is retried with an
 //!   eighth of the step. A step that would fall below `1e-11 tmax` (ngspice's
 //!   minimum), for either reason, ends the run with
@@ -159,14 +165,26 @@ fn state_value(c: &Circuit, j: usize, x: &[f64]) -> f64 {
         .state(local, x)
 }
 
+/// Add a breakpoint at `t`, unless there is one within `apart` of it (which
+/// includes the end of the run) or the run ends before it.
+fn add_break(breaks: &mut Vec<f64>, t: f64, apart: f64) {
+    let k = breaks.partition_point(|&b| b < t);
+    let near = |b: Option<&f64>| b.is_some_and(|b| (b - t).abs() < apart);
+    let before = k.checked_sub(1).and_then(|k| breaks.get(k));
+    if k < breaks.len() && !near(before) && !near(breaks.get(k)) {
+        breaks.insert(k, t);
+    }
+}
+
 /// What to restore when going back to the start of a segment.
 struct Snapshot {
     x: Vec<f64>,
     hist: Vec<History>,
     state_peak: Vec<f64>,
     peak: Vec<f64>,
-    /// The waveform's length there.
+    /// The waveform's length there, and the delayed devices' record's.
     len: usize,
+    logged: usize,
 }
 
 /// Drop the samples before `tstart`, which is before the last one, and
@@ -199,16 +217,21 @@ fn tran_error(t: f64, detail: String) -> SimError {
     }
 }
 
-/// The largest step of a run: `tmax`, or ngspice's default.
-pub(crate) fn largest_step(tran: &Tran, tstart: f64, tmax: Option<f64>) -> f64 {
-    tmax.unwrap_or(tran.tstep.min((tran.tstop - tstart) / 50.0))
+/// The largest step of a run: `tmax`, or ngspice's default, and at most half
+/// of any device's delay.
+pub(crate) fn largest_step(c: &Circuit, tran: &Tran, tstart: f64, tmax: Option<f64>) -> f64 {
+    let delays = c.devices.iter().filter_map(|d| d.delayed()?.delay().into());
+    delays.filter(|&delay| delay > 0.0).fold(
+        tmax.unwrap_or(tran.tstep.min((tran.tstop - tstart) / 50.0)),
+        |h, delay: f64| h.min(delay / 2.0),
+    )
 }
 
 /// The transient run of `c` from `start`, with steps of at most `h_max`,
 /// reported from `tstart` on.
 pub(crate) fn run(
     c: &Circuit,
-    start: &Start,
+    start: Start,
     tran: Tran,
     tstart: f64,
     h_max: f64,
@@ -232,6 +255,7 @@ pub(crate) fn run(
     }
     corners.sort_by(|a, b| a.t.total_cmp(&b.t));
     let mut corners = corners.into_iter().peekable();
+    let mut logs = start.logs;
     breaks.push(tstop);
     breaks.sort_by(f64::total_cmp);
     let h_min = MIN_STEP_REL * h_max;
@@ -242,6 +266,9 @@ pub(crate) fn run(
     breaks.dedup_by(|later, earlier| *later - *earlier < 10.0 * h_min);
     if let Some(last) = breaks.last_mut() {
         *last = tstop;
+    }
+    for echo in logs.take_echoes() {
+        add_break(&mut breaks, echo, 10.0 * h_min);
     }
 
     // Every state variable at the last accepted time point, and the largest
@@ -293,6 +320,7 @@ pub(crate) fn run(
         state_peak: state_peak.clone(),
         peak: peak.clone(),
         len: 1,
+        logged: logs.len(),
     };
 
     while t < tstop {
@@ -333,10 +361,7 @@ pub(crate) fn run(
             h: step,
             method,
         };
-        let mut lin = Vec::with_capacity(c.devices.len() + hist.len());
-        for (d, slot) in c.devices.iter().zip(&c.slots) {
-            d.tran_linear(&step_info, &hist[slot.states.clone()], &mut lin)?;
-        }
+        let lin = logs.stamps(c, &step_info, &hist)?;
 
         let mut x_new = x.clone();
         if let [.., x0, x1] = &seg_x[..] {
@@ -443,6 +468,7 @@ pub(crate) fn run(
             for v in &mut columns {
                 v.truncate(snapshot.len);
             }
+            logs.truncate(snapshot.logged);
             t = seg_t[0];
             seg_t.truncate(1);
             seg_y.truncate(1);
@@ -506,8 +532,13 @@ pub(crate) fn run(
         for (v, &k) in columns.iter_mut().zip(&reported_at) {
             v.push(x[k]);
         }
+        logs.record(c, t, &x);
+        for echo in logs.take_echoes() {
+            add_break(&mut breaks, echo, 10.0 * h_min);
+        }
         h = step * factor.min(MAX_GROWTH);
         if event && !hits {
+            logs.corner();
             // A discrete change: start a new segment here, as at a
             // breakpoint, with a step a tenth of the way to the next one.
             seg_t = vec![t];
@@ -519,10 +550,12 @@ pub(crate) fn run(
                 state_peak: state_peak.clone(),
                 peak: peak.clone(),
                 len: time.len(),
+                logged: logs.len(),
             };
             h = (0.1 * (breaks[next_break] - t)).min(h_max);
         } else if hits {
             next_break += 1;
+            logs.corner();
             // The corners this breakpoint stands for (those merged into it
             // are less than 10 h_min later).
             let (mut jump, mut first_step) = (false, f64::INFINITY);
@@ -540,7 +573,11 @@ pub(crate) fn run(
                     &mut x,
                     &mut eval,
                     &mut hist,
+                    &mut logs,
                 )?;
+                for echo in logs.take_echoes() {
+                    add_break(&mut breaks, echo, 10.0 * h_min);
+                }
                 for (p, h) in state_peak.iter_mut().zip(&hist) {
                     *p = p.max(h.y.abs());
                 }
@@ -562,6 +599,7 @@ pub(crate) fn run(
                 state_peak: state_peak.clone(),
                 peak: peak.clone(),
                 len: time.len(),
+                logged: logs.len(),
             };
             if let Some(&next) = breaks.get(next_break) {
                 h = h.min(0.1 * (next - t));

@@ -764,6 +764,7 @@ dependencies = [
 name = "spice-devices"
 version = "0.1.0"
 dependencies = [
+ "num-complex",
  "spice-mna",
  "spice-netlist",
 ]

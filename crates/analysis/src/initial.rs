@@ -27,6 +27,7 @@
 
 use crate::circuit::Circuit;
 use crate::newton::{self, NewtonError};
+use crate::past::Logs;
 use crate::stepping::dc_solve;
 use crate::{dc_newton, dc_start, Options, SimError};
 use spice_devices::{DcMode, History, Lin, Method, Step, Tran};
@@ -113,6 +114,8 @@ pub(crate) struct Start {
     /// `.ic`, the operating point with the nodes still held, as ngspice
     /// reports it.
     pub reported: Option<Vec<f64>>,
+    /// The delayed devices' record up to then.
+    pub logs: Logs,
 }
 
 /// The start of a transient run: its operating point, with any `.ic` nodes
@@ -131,6 +134,7 @@ pub(crate) fn start(
     if c.ics.is_empty() {
         let (x, eval) = crate::dc_solution(c, options, DcMode::TranOp)?;
         return Ok(Start {
+            logs: Logs::new(c, 0.0, &x, h_max),
             x,
             eval,
             reported: None,
@@ -172,11 +176,12 @@ pub(crate) fn start(
         d.accept(&eval[slot], &mut hist[states]);
     }
     restart(c, &held, &hist, &mut eval);
-    let (x, eval) = release(c, options, tran, h_max, hist, &held, &eval)?;
+    let (x, eval, logs) = release(c, options, tran, h_max, hist, &held, &eval)?;
     Ok(Start {
         x,
         eval,
         reported: Some(held),
+        logs,
     })
 }
 
@@ -205,11 +210,12 @@ fn from_initial_conditions(
         d.uic_start(&x, &hist[states.clone()], &mut eval[slot.clone()]);
         d.accept(&eval[slot], &mut hist[states]);
     }
-    let (x, eval) = release(c, options, tran, h_max, hist, &x, &eval)?;
+    let (x, eval, logs) = release(c, options, tran, h_max, hist, &x, &eval)?;
     Ok(Start {
         x,
         eval,
         reported: None,
+        logs,
     })
 }
 
@@ -224,6 +230,10 @@ fn from_initial_conditions(
 /// step is taken from where the first one ends. It has nothing left to
 /// jump, and gives the values after the impulse.
 ///
+/// A transmission line had been in the state of solution `x` forever before
+/// that. For its record, which must have increasing times, the two steps are
+/// the last ones up to t = 0.
+///
 /// Newton-Raphson starts from guess `x` and evaluation points `eval`; if
 /// that fails, from scratch.
 fn release(
@@ -234,25 +244,32 @@ fn release(
     mut hist: Vec<History>,
     x: &[f64],
     eval: &[f64],
-) -> Result<(Vec<f64>, Vec<f64>), SimError> {
+) -> Result<(Vec<f64>, Vec<f64>, Logs), SimError> {
+    let h = RELEASE_STEP_REL * h_max;
+    let mut logs = Logs::new(c, -2.0 * h, x, h_max);
     let step = Step {
         tran,
         t: 0.0,
-        h: RELEASE_STEP_REL * h_max,
+        h,
         method: Method::BackwardEuler,
     };
     let scratch = || Some((vec![0.0; c.u.len()], dc_start(c)));
-    let (x, mut eval) = short_step(c, options, &step, &hist, x, eval, scratch)?;
+    let (x, mut eval) = short_step(c, options, &step, (&hist, &logs), x, eval, scratch)?;
     accept(c, &step, &x, &eval, &mut hist);
+    logs.record(c, -h, &x);
+    logs.corner();
     restart(c, &x, &hist, &mut eval);
-    short_step(c, options, &step, &hist, &x, &eval, scratch)
+    let (x, eval) = short_step(c, options, &step, (&hist, &logs), &x, &eval, scratch)?;
+    logs.record(c, 0.0, &x);
+    logs.corner();
+    Ok((x, eval, logs))
 }
 
 /// Cross a jump of a source at time `t` in the middle of a run, as
 /// [`release`] crosses t = 0: two short steps, of which the first takes
 /// the impulse. `x`, `eval` and `hist` are the solution, evaluation points
 /// and history at `t`, before the jump, and become those at the time
-/// returned, after it. That is at most a quarter of the way to `next`.
+/// returned, after it; `logs` gets both steps. That is at most a quarter of the way to `next`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn settle(
     c: &Circuit,
@@ -263,6 +280,7 @@ pub(crate) fn settle(
     x: &mut Vec<f64>,
     eval: &mut Vec<f64>,
     hist: &mut [History],
+    logs: &mut Logs,
 ) -> Result<f64, SimError> {
     let h = (RELEASE_STEP_REL * h_max).min((next - t) / 8.0);
     let mut now = t;
@@ -276,8 +294,10 @@ pub(crate) fn settle(
         now = step.t;
         restart(c, x, hist, eval);
         // Starting from scratch would forget the state of a switch.
-        (*x, *eval) = short_step(c, options, &step, hist, x, eval, || None)?;
+        (*x, *eval) = short_step(c, options, &step, (hist, logs), x, eval, || None)?;
         accept(c, &step, x, eval, hist);
+        logs.record(c, now, x);
+        logs.corner();
     }
     Ok(now)
 }
@@ -314,7 +334,7 @@ fn short_step(
     c: &Circuit,
     options: &Options,
     step: &Step,
-    hist: &[History],
+    (hist, logs): (&[History], &Logs),
     x: &[f64],
     eval: &[f64],
     fallback: impl Fn() -> Option<(Vec<f64>, Vec<f64>)>,
@@ -329,10 +349,7 @@ fn short_step(
         damping: true,
         charges: Some((step, hist)),
     };
-    let mut lin = Vec::with_capacity(c.devices.len() + hist.len());
-    for (d, slot) in c.devices.iter().zip(&c.slots) {
-        d.tran_linear(step, &hist[slot.states.clone()], &mut lin)?;
-    }
+    let lin = logs.stamps(c, step, hist)?;
     let solve_from = |mut x: Vec<f64>, mut eval: Vec<f64>| {
         newton::solve(c, &lin, &mut x, &mut eval, &params).map(|_| (x, eval))
     };

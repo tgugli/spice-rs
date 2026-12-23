@@ -63,3 +63,9 @@ four
 meas_ac
 meas_dc
 meas_tran
+
+# Phase 8.
+semi_rc
+tline
+ltra
+urc

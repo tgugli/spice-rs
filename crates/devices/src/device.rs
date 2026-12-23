@@ -550,6 +550,93 @@ pub trait Device {
     /// [`Nonlinear::uic_start`] read the initial state from: it needn't
     /// satisfy the circuit's equations.
     fn uic_unknowns(&self, _x: &mut [f64]) {}
+
+    /// The part of a device whose transient behaviour depends on its own
+    /// past further back than the last time point (a transmission line).
+    /// When it is `Some`, the transient analysis stamps
+    /// [`Delayed::tran_delayed`] instead of [`Device::tran_linear`], which
+    /// should then refuse, so that neither is dropped silently.
+    fn delayed(&self) -> Option<&dyn Delayed> {
+        None
+    }
+}
+
+/// A device whose transient equations need its whole past.
+pub trait Delayed {
+    /// How long a signal takes through the device, s: what it does at `t`
+    /// depends on the past only up to `t - delay()`, so a corner comes back
+    /// out of it that much later. The analysis takes at least two steps
+    /// within this time. 0 when there is no such delay.
+    fn delay(&self) -> f64;
+
+    /// The quantities the device wants kept from solution `x`, always the
+    /// same number of them.
+    fn record(&self, x: &[f64], out: &mut Vec<f64>);
+
+    /// The device's linear stamps for `step`, given what it recorded at
+    /// every accepted time point.
+    fn tran_delayed(&self, step: &Step, past: &Past, out: &mut Vec<Lin>)
+        -> Result<(), DeviceError>;
+}
+
+/// What a [`Delayed`] device recorded at each accepted time point of the run,
+/// from t = 0 to the last one.
+#[derive(Debug, Clone, Copy)]
+pub struct Past<'a> {
+    times: &'a [f64],
+    /// `width` quantities for each time.
+    values: &'a [f64],
+    width: usize,
+    /// The points where a signal may have a corner (indices, increasing):
+    /// the start of the run, and every breakpoint.
+    corners: &'a [usize],
+}
+
+impl<'a> Past<'a> {
+    pub fn new(times: &'a [f64], values: &'a [f64], corners: &'a [usize]) -> Past<'a> {
+        assert!(!times.is_empty() && values.len().is_multiple_of(times.len()));
+        Past {
+            times,
+            values,
+            width: values.len() / times.len(),
+            corners,
+        }
+    }
+
+    pub fn times(&self) -> &'a [f64] {
+        self.times
+    }
+
+    /// Everything recorded at time point `k`.
+    pub fn at(&self, k: usize) -> &'a [f64] {
+        &self.values[k * self.width..(k + 1) * self.width]
+    }
+
+    /// Quantity `j` at time `t`, no later than the last time point: its
+    /// value at the start of the run before that, and otherwise interpolated
+    /// with a parabola through three neighbouring points that no corner
+    /// separates, or a straight line if there are no such three.
+    pub fn value(&self, t: f64, j: usize) -> f64 {
+        let (ts, y) = (self.times, |k: usize| self.at(k)[j]);
+        // The interval [k, k + 1] that holds t.
+        let k = match ts.partition_point(|&p| p <= t) {
+            0 => return y(0),
+            n if n == ts.len() => return y(n - 1),
+            n => n - 1,
+        };
+        let line = y(k) + (y(k + 1) - y(k)) * (t - ts[k]) / (ts[k + 1] - ts[k]);
+        let corner = |k: usize| self.corners.binary_search(&k).is_ok();
+        let third = if k > 0 && !corner(k) {
+            k - 1
+        } else if k + 2 < ts.len() && !corner(k + 1) {
+            k + 2
+        } else {
+            return line;
+        };
+        let slope = |a: usize, b: usize| (y(b) - y(a)) / (ts[b] - ts[a]);
+        let curvature = (slope(k + 1, third) - slope(k, k + 1)) / (ts[third] - ts[k]);
+        line + curvature * (t - ts[k]) * (t - ts[k + 1])
+    }
 }
 
 /// The nonlinear part of a device.
@@ -828,6 +915,33 @@ impl Depletion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn past_values_are_interpolated_within_a_segment() {
+        // y = t^2 up to the corner at t = 2, then a line from 4 to 0.
+        let t = [0.0, 0.5, 1.5, 2.0, 3.0, 4.0];
+        let y: Vec<f64> = t
+            .iter()
+            .map(|&t: &f64| if t <= 2.0 { t * t } else { 8.0 - 2.0 * t })
+            .collect();
+        let p = Past::new(&t, &y, &[0, 3]);
+        for (at, want) in [
+            (-1.0, 0.0),
+            (0.0, 0.0),
+            (0.25, 0.0625),
+            (1.0, 1.0),
+            (1.75, 3.0625),
+            (2.0, 4.0),
+            (2.25, 3.5),
+            (3.9, 0.2),
+            (4.0, 0.0),
+        ] {
+            assert!((p.value(at, 0) - want).abs() < 1e-14, "{at}");
+        }
+        // One interval between two corners: a straight line.
+        let p = Past::new(&t[..3], &y[..3], &[0, 1, 2]);
+        assert_eq!(p.value(1.0, 0), 1.25);
+    }
 
     fn element(line: &str) -> Element {
         let n = spice_netlist::parse(&format!("t\n{line}\n.model m D\n.end\n")).unwrap();

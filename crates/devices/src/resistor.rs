@@ -6,18 +6,27 @@
 //! default). `tc1=` (or `tc=`) and `tc2=` are temperature coefficients, 1/K
 //! and 1/K²: the resistance is `value (1 + tc1 dt + tc2 dt²)`, with `dt` the
 //! resistor's temperature (`temp=`, or the circuit's plus `dtemp=`) less
-//! `.options tnom`. It must not reach zero either. No model, other
-//! parameters or flags.
+//! `.options tnom`. It must not reach zero either. No other parameters or
+//! flags.
+//!
+//! With `.model name R(...)`, `Rxxx n1 n2 [value] name [l=..] [w=..]`: a
+//! semiconductor resistor. A given value is used as it is. Otherwise, as in
+//! ngspice, the resistance is `RSH (l - 2 SHORT) / (w - 2 NARROW)` when the
+//! model has a sheet resistance `RSH` (ohms per square), or its `R`. `l` and
+//! `w` default to the model's `L` and `W` (or `DEFW`), 10 um each. The model
+//! also takes `TC1`, `TC2` (used where the line has none) and `TNOM` (°C).
+//! Any other model parameter is refused.
 //!
 //! - DC and transient: a conductance `1 / R`.
 //! - AC: the same real conductance.
 
 use crate::device::Extras;
+use crate::temperature::kelvin;
 use crate::{
     ac, Ac, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step, Tran,
 };
 use spice_mna::System;
-use spice_netlist::Element;
+use spice_netlist::{Element, Model};
 
 pub struct Resistor {
     a: Node,
@@ -25,37 +34,132 @@ pub struct Resistor {
     ohms: f64,
 }
 
+/// `.model <name> R(...)`, with ngspice's defaults.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ResistorModel {
+    /// Resistance of a square, ohms. Default 0: not sized by geometry.
+    rsh: f64,
+    /// Default resistance, ohms.
+    r: Option<f64>,
+    /// Default length and width, m.
+    l: f64,
+    w: f64,
+    /// How much each end and each side falls short of the drawn size, m.
+    short: f64,
+    narrow: f64,
+    tc1: f64,
+    tc2: f64,
+    /// Kelvin.
+    tnom: Option<f64>,
+}
+
+impl ResistorModel {
+    fn from_model(name: &str, m: &Model) -> Result<ResistorModel, DeviceError> {
+        let mut p = ResistorModel {
+            rsh: 0.0,
+            r: None,
+            l: 10e-6,
+            w: 10e-6,
+            short: 0.0,
+            narrow: 0.0,
+            tc1: 0.0,
+            tc2: 0.0,
+            tnom: None,
+        };
+        let refuse = |why: String| {
+            Err(DeviceError::at(
+                m.line,
+                format!("resistor model {name}: {why}"),
+            ))
+        };
+        for (k, v) in &m.params {
+            let v = *v;
+            match k.as_str() {
+                "rsh" if v >= 0.0 => p.rsh = v,
+                "r" | "res" if v != 0.0 => p.r = Some(v),
+                "l" if v > 0.0 => p.l = v,
+                "w" | "defw" if v > 0.0 => p.w = v,
+                "short" | "dlr" => p.short = v,
+                "narrow" | "dw" => p.narrow = v,
+                "tc1" | "tc1r" => p.tc1 = v,
+                "tc2" | "tc2r" => p.tc2 = v,
+                "tnom" => match kelvin(v) {
+                    Some(t) => p.tnom = Some(t),
+                    None => return refuse("tnom must be above absolute zero".into()),
+                },
+                "rsh" => return refuse("rsh must not be negative".into()),
+                "r" | "res" => return refuse(format!("{k} must not be zero")),
+                "l" | "w" | "defw" => return refuse(format!("{k} must be positive")),
+                _ => {
+                    return refuse(format!(
+                        "parameter {k:?} is not supported (RSH, R, L, W, DEFW, SHORT, NARROW, \
+                         TC1, TC2, TNOM)"
+                    ))
+                }
+            }
+        }
+        Ok(p)
+    }
+}
+
+/// Check a `.model ... R(...)` card.
+pub fn check_model(name: &str, m: &Model) -> Result<(), DeviceError> {
+    ResistorModel::from_model(name, m).map(|_| ())
+}
+
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
-    let mut x = Extras::new(e, 1);
+    let refuse = |why: String| Err(DeviceError::at(e.line, format!("{}: {why}", e.name)));
+    let model = match b.model(e) {
+        Some((name, m)) if m.kind != "r" => {
+            return refuse(format!("model {name} is not a resistor (R) model"))
+        }
+        Some((name, m)) => Some(ResistorModel::from_model(name, m)?),
+        None => None,
+    };
+    let mut x = Extras::new(e, e.card.values.len());
     let m = x.multiplier()?;
-    let temps = b.temperatures(&mut x, None)?;
+    let temps = b.temperatures(&mut x, model.and_then(|p| p.tnom))?;
     let tc1 = match (x.take("tc"), x.take("tc1")) {
         (Some(_), Some(_)) => {
-            return Err(DeviceError::at(
-                e.line,
-                format!("{}: tc and tc1 are the same parameter, given twice", e.name),
-            ))
+            return refuse("tc and tc1 are the same parameter, given twice".into())
         }
-        (a, b) => a.or(b).unwrap_or(0.0),
+        (a, b) => a.or(b).or(model.map(|p| p.tc1)).unwrap_or(0.0),
     };
-    let tc2 = x.take("tc2").unwrap_or(0.0);
+    let tc2 = x.take("tc2").or(model.map(|p| p.tc2)).unwrap_or(0.0);
+    let ohms = match (e.card.values.first(), model) {
+        (Some(0.0), _) => return refuse("it has zero resistance".into()),
+        // A given resistance is used as it is: the size doesn't matter.
+        (Some(r), Some(_)) => {
+            x.take_positive("l")?;
+            x.take_positive("w")?;
+            *r
+        }
+        (Some(r), None) => *r,
+        (None, None) => return refuse("it has no resistance and no model".into()),
+        (None, Some(p)) => {
+            let l = x.take_positive("l")?.unwrap_or(p.l) - 2.0 * p.short;
+            let w = x.take_positive("w")?.unwrap_or(p.w) - 2.0 * p.narrow;
+            if p.rsh > 0.0 {
+                if !(l > 0.0 && w > 0.0) {
+                    return refuse(format!(
+                        "nothing is left of its size after the model's short and narrow \
+                         ({l:e} m by {w:e} m)"
+                    ));
+                }
+                l / w * p.rsh
+            } else if let Some(r) = p.r {
+                r
+            } else {
+                return refuse("neither it nor its model gives a resistance (R or RSH)".into());
+            }
+        }
+    };
     x.finish()?;
-    let ohms = e.card.values[0];
-    if ohms == 0.0 {
-        return Err(DeviceError::at(
-            e.line,
-            format!("{} has zero resistance", e.name),
-        ));
-    }
     let factor = temps.quadratic(tc1, tc2);
     if factor.is_nan() || factor <= 0.0 {
-        return Err(DeviceError::at(
-            e.line,
-            format!(
-                "{}: its temperature coefficients take its resistance to zero or \
-                 past it (by a factor of {factor:e})",
-                e.name
-            ),
+        return refuse(format!(
+            "its temperature coefficients take its resistance to zero or past it (by a \
+             factor of {factor:e})"
         ));
     }
     let ohms = ohms * factor;
@@ -143,6 +247,41 @@ mod tests {
         match lin[..] {
             [crate::Lin::G { g, .. }] => Ok(1.0 / g),
             _ => panic!("{lin:?}"),
+        }
+    }
+
+    #[test]
+    fn sized_by_its_model() {
+        for (body, want) in [
+            ("R1 a 0 rm L=20u W=2u\n.model rm R(RSH=100)", 1e3),
+            ("R1 a 0 rm\n.model rm R(RSH=100)", 100.0),
+            ("R1 a 0 rm W=5u M=2\n.model rm R(RSH=100 L=20u)", 200.0),
+            (
+                "R1 a 0 rm L=22u W=3u\n.model rm R(RSH=100 SHORT=1u NARROW=0.5u)",
+                1e3,
+            ),
+            ("R1 a 0 rm\n.model rm R(R=2k RSH=0 DEFW=1u)", 2e3),
+            ("R1 a 0 5k rm L=20u\n.model rm R(RSH=100)", 5e3),
+            ("R1 a 0 1k rm temp=127\n.model rm R(TC1=1m TC2=10u)", 1.2e3),
+            (
+                "R1 a 0 1k rm temp=127 tc1=2m\n.model rm R(TC1=1m TNOM=77)",
+                1.1e3,
+            ),
+        ] {
+            let got = ohms(body).unwrap();
+            assert!((got - want).abs() < 1e-10 * want, "{body}: {got}");
+        }
+        for (body, want) in [
+            ("R1 a 0 rm\n.model rm R(TC1=1m)", "gives a resistance"),
+            ("R1 a 0 rm W=1u\n.model rm R(RSH=1 NARROW=1u)", "is left"),
+            ("R1 a 0 rm L=0\n.model rm R(RSH=1)", "l must be positive"),
+            ("R1 a 0 rm\n.model rm R(RSH=-1)", "rsh must not be"),
+            ("R1 a 0 rm\n.model rm R(RSH=1 KF=1)", "\"kf\" is not"),
+            ("R1 a 0 cm\n.model cm C(CJ=1)", "not a resistor"),
+            ("R1 a 0 1k L=1u", "parameter l is not supported"),
+        ] {
+            let e = ohms(body).unwrap_err();
+            assert!(e.contains(want), "{body}: {e}");
         }
     }
 

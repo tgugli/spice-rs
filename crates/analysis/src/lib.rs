@@ -46,6 +46,7 @@ mod initial;
 mod measure;
 mod newton;
 mod options;
+mod past;
 mod stepping;
 mod sweep;
 mod table;
@@ -286,9 +287,9 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
                 uic,
             } => {
                 let tran = Tran { tstep, tstop };
-                let h_max = tran::largest_step(&tran, tstart, tmax);
+                let h_max = tran::largest_step(&circuit, &tran, tstart, tmax);
                 let start = initial::start(&circuit, options, tran, h_max, uic)?;
-                tran::run(&circuit, &start, tran, tstart, h_max, options).map(AnalysisResult::Tran)
+                tran::run(&circuit, start, tran, tstart, h_max, options).map(AnalysisResult::Tran)
             }
             Analysis::Ac(ref sweep) => {
                 let (x, eval) = dc_solution(&circuit, options, DcMode::Op)?;
