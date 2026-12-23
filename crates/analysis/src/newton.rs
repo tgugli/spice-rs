@@ -28,8 +28,9 @@
 //! at each node plus `ABSTOL`. In DC the first iteration never counts: its
 //! update is from the starting guess, so it is small by coincidence when the
 //! answer is the guess (all zeros, for two diodes back to back with no
-//! input), while the devices are still linearized far from it. Otherwise, after the iteration cap, the
-//! answer is an error: the last iterate is never returned as a result.
+//! input), while the devices are still linearized far from it. Otherwise,
+//! after the iteration cap, the answer is an error: the last iterate is never
+//! returned as a result.
 
 use crate::circuit::{solve_error, Circuit};
 use crate::SimError;

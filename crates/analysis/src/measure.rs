@@ -16,7 +16,9 @@
 //!   also when a DC sweep runs downwards.
 //! - A phase is in radians, in `(-pi, pi]`, as ngspice's `vp()` is. The jump
 //!   where it wraps isn't a crossing: between two points the phase takes the
-//!   shorter way round, so a crossing of `-pi` is found where it happens.
+//!   shorter way round, so a crossing of `-pi` is found where it happens. A
+//!   crossed phase is a direction, so levels 2 pi apart are the same level.
+//!   `MIN`, `MAX` and `PP` of a phase that wraps inside the window are errors.
 //!
 //! A measurement with no answer (a crossing that doesn't happen, a position
 //! or window outside the result) is an error naming its line, not a missing
@@ -141,7 +143,10 @@ fn measure(m: &Measure, results: &[AnalysisResult]) -> Result<f64, String> {
             statistic,
             signal,
             window,
-        } => over(&scale, &samples(result, signal)?, *statistic, window),
+        } => {
+            let wraps = signal.part == Some(Part::Phase);
+            over(&scale, &samples(result, signal)?, *statistic, window, wraps)
+        }
     }
 }
 
@@ -214,6 +219,9 @@ impl<'a> Scale<'a> {
 
 /// `angle` in `(-pi, pi]`.
 fn principal(angle: f64) -> f64 {
+    if angle > -PI && angle <= PI {
+        return angle; // exactly, whatever its sign
+    }
     let a = angle.rem_euclid(2.0 * PI);
     if a > PI {
         a - 2.0 * PI
@@ -312,8 +320,12 @@ fn crossing(scale: &Scale, result: &AnalysisResult, c: &Crossing) -> Result<f64,
     let mut last = None;
     for (x, d) in scale.x.windows(2).zip(d.windows(2)) {
         let (d0, d1) = if wraps {
-            let d0 = principal(d[0]);
-            (d0, d0 + principal(d[1] - d[0]))
+            // d1 is the next interval's d0, plus whole turns to follow on
+            // from this one: the two intervals must agree, to the last bit,
+            // on which side of the level the point between them is.
+            let (d0, next) = (principal(d[0]), principal(d[1]));
+            let turns = ((d0 + principal(d[1] - d[0]) - next) / (2.0 * PI)).round();
+            (d0, next + turns * 2.0 * PI)
         } else {
             (d[0], d[1])
         };
@@ -350,12 +362,18 @@ fn crossing(scale: &Scale, result: &AnalysisResult, c: &Crossing) -> Result<f64,
 }
 
 /// A statistic of the signal `y` over `window`.
-fn over(scale: &Scale, y: &[f64], statistic: Statistic, window: &Window) -> Result<f64, String> {
+fn over(
+    scale: &Scale,
+    y: &[f64],
+    statistic: Statistic,
+    window: &Window,
+    wraps: bool,
+) -> Result<f64, String> {
     let (lo, hi) = scale.ends();
     let from = window.from.map_or(Ok(lo), |x| scale.position(x))?;
     let to = window.to.map_or(Ok(hi), |x| scale.position(x))?;
     // The polyline inside the window, with its ends interpolated.
-    let mut points = vec![(from, scale.value_at(y, from, false))];
+    let mut points = vec![(from, scale.value_at(y, from, wraps))];
     points.extend(
         scale
             .x
@@ -367,7 +385,14 @@ fn over(scale: &Scale, y: &[f64], statistic: Statistic, window: &Window) -> Resu
     if scale.x[0] > scale.x[scale.x.len() - 1] {
         points[1..].reverse();
     }
-    points.push((to, scale.value_at(y, to, false)));
+    points.push((to, scale.value_at(y, to, wraps)));
+
+    if wraps && points.windows(2).any(|p| (p[1].1 - p[0].1).abs() > PI) {
+        return Err(format!(
+            "the phase wraps at pi between {from:e} and {to:e}, so its extremes there \
+             mean nothing: use a window without the wrap"
+        ));
+    }
 
     let min = points.iter().fold(f64::INFINITY, |m, p| m.min(p.1));
     let max = points.iter().fold(f64::NEG_INFINITY, |m, p| m.max(p.1));
@@ -579,6 +604,59 @@ mod tests {
         assert!(on(&s, ".meas ac x when vp(a)=0").is_err());
         let near = on(&s, ".meas ac x find vp(a) at=2.25").unwrap();
         assert!((near - (-175f64).to_radians()).abs() < 1e-12, "{near}");
+    }
+
+    fn phases(at: &[(f64, f64)]) -> AnalysisResult {
+        AnalysisResult::Ac(AcSweep {
+            freq: at.iter().map(|p| p.0).collect(),
+            voltages: BTreeMap::from([(
+                "a".into(),
+                at.iter().map(|p| Complex64::from_polar(1.0, p.1)).collect(),
+            )]),
+            currents: BTreeMap::new(),
+        })
+    }
+
+    #[test]
+    fn a_phase_crossing_on_a_point_counts_once() {
+        for level in [0.0, 1.0, -PI, PI] {
+            for i in 1..=300 {
+                let t = (0.005 * f64::from(i)).atan();
+                let s = phases(&[(1.0, level + t), (2.0, level), (3.0, level - t)]);
+                close(
+                    on(&s, &format!(".meas ac x when vp(a)={level} fall=last")),
+                    2.0,
+                );
+                let twice = on(&s, &format!(".meas ac x when vp(a)={level} cross=2"));
+                assert!(twice.is_err(), "level {level}, t {t}: {twice:?}");
+            }
+        }
+        // Levels a turn apart are one level.
+        let s = phases(&[(1.0, -2.0), (2.0, -2.5)]);
+        close(
+            on(&s, &format!(".meas ac x when vp(a)={}", 2.0 * PI - 2.25)),
+            1.5,
+        );
+    }
+
+    #[test]
+    fn extremes_of_a_phase_near_its_wrap() {
+        // Falls by 0.2 a point, through -pi halfway between 2 and 3.
+        let s = phases(&[
+            (1.0, 0.3 - PI),
+            (2.0, 0.1 - PI),
+            (3.0, PI - 0.1),
+            (4.0, PI - 0.3),
+        ]);
+        // A window ending inside the wrapping interval, on either side of it.
+        close(on(&s, ".meas ac x min vp(a) from=1 to=2.25"), 0.05 - PI);
+        close(on(&s, ".meas ac x max vp(a) from=2.75 to=4"), PI - 0.05);
+        close(on(&s, ".meas ac x pp vp(a) from=2.75 to=3.5"), 0.15);
+        for what in ["min", "max", "pp"] {
+            let e = on(&s, &format!(".meas ac x {what} vp(a)")).unwrap_err();
+            assert!(e.contains("wraps"), "{e}");
+            assert!(on(&s, &format!(".meas ac x {what} vp(a) from=2.25 to=2.75")).is_err());
+        }
     }
 
     #[test]
