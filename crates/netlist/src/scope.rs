@@ -25,9 +25,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-/// How deeply parameters may depend on each other and `.func` calls nest,
-/// together, before they are refused (rather than exhausting the stack).
-const MAX_DEPTH: usize = 500;
+/// How deeply expressions may nest through the parameters and `.func`s they
+/// use, before they are refused (rather than exhausting the stack). A
+/// parameter `{p+1}` of another counts as two.
+const MAX_DEPTH: usize = 1000;
 
 /// An expression and the line it is on.
 #[derive(Debug)]
@@ -250,9 +251,9 @@ fn is_name(s: &str) -> bool {
 /// the next `name=`. `PARAMS:` before the first name is dropped.
 ///
 /// ngspice ends a value that isn't in braces or quotes at its first space,
-/// except (with `spaced_end`) the last one, so any other space in one is an
-/// error.
-fn assignments(text: &str, spaced_end: bool) -> Result<(&str, Assignments), String> {
+/// unless it is the only one of a `.param` (`spaced`), and one that is where
+/// they close. So anything after that is an error.
+fn assignments(text: &str, spaced: bool) -> Result<(&str, Assignments), String> {
     // Where each assignment's name starts, and where its `=` is.
     let mut found: Vec<(usize, usize)> = Vec::new();
     let mut depth = 0usize;
@@ -295,9 +296,16 @@ fn assignments(text: &str, spaced_end: bool) -> Result<(&str, Assignments), Stri
             .get(eq + 1..end)
             .unwrap_or_default()
             .trim_matches(|c: char| c.is_whitespace() || c == ',');
-        let last = k + 1 == found.len();
         let expr = Expr::parse_parameter(value).map_err(|m| format!("{name}: {m}"))?;
-        if has_bare_space(value) && !(last && spaced_end) {
+        let grouped = value.contains(['{', '\'']);
+        let spaced = spaced && found.len() == 1;
+        if grouped && !is_one_group(value) {
+            return Err(format!(
+                "{name}: ngspice ends the value where its braces or quotes close. Put all of \
+                 {value:?} in one pair of braces"
+            ));
+        }
+        if !grouped && !spaced && value.contains(char::is_whitespace) {
             return Err(format!(
                 "{name}: ngspice ends the value at its first space. Put {value:?} in braces"
             ));
@@ -316,19 +324,21 @@ fn assignments(text: &str, spaced_end: bool) -> Result<(&str, Assignments), Stri
     Ok((head.trim(), out))
 }
 
-/// Whether `s` has a space outside braces and quotes.
-fn has_bare_space(s: &str) -> bool {
+/// Whether `s` is all inside one pair of braces or quotes.
+fn is_one_group(s: &str) -> bool {
+    if let Some(rest) = s.strip_prefix('\'') {
+        return rest.find('\'') == Some(rest.len().wrapping_sub(1));
+    }
     let mut depth = 0usize;
-    let mut quoted = false;
-    s.chars().any(|c| {
+    let close = s.char_indices().find(|(_, c)| {
         match c {
-            '\'' => quoted = !quoted,
             '{' => depth += 1,
             '}' => depth = depth.saturating_sub(1),
             _ => {}
         }
-        c.is_whitespace() && depth == 0 && !quoted
-    })
+        depth == 0
+    });
+    s.starts_with('{') && close.is_some_and(|(i, _)| i + 1 == s.len())
 }
 
 /// `name(arg, ...) {body}`, with an optional `=` before the body.
@@ -448,7 +458,8 @@ pub(crate) struct Scope<'a> {
     ports: HashMap<&'a str, String>,
     /// The parameters worked out so far; `None` for one being worked out.
     values: RefCell<HashMap<String, Option<f64>>>,
-    /// How many parameters and calls are being worked out, in every scope.
+    /// How many expressions are being worked out, each part of the one
+    /// before or of what it uses, in every scope.
     depth: Rc<Cell<usize>>,
 }
 
@@ -597,7 +608,7 @@ impl<'a> Scope<'a> {
         let depth = self.depth.get();
         if depth == MAX_DEPTH {
             return Err(format!(
-                "parameters and functions depend on each other more than {MAX_DEPTH} deep, \
+                "parameters and functions use each other more than {MAX_DEPTH} levels deep, \
                  or a function calls itself"
             ));
         }
@@ -615,12 +626,12 @@ impl<'a> Scope<'a> {
             None => {}
         }
         self.values.borrow_mut().insert(name.to_owned(), None);
-        let v = self
-            .deeper(|| self.eval(&self.body.params[name].expr))
-            .map_err(|m| match m.starts_with("parameter ") {
+        let v = self.eval(&self.body.params[name].expr).map_err(|m| {
+            match m.starts_with("parameter ") {
                 true => m, // It says which one of those this depends on.
                 false => format!("parameter {name}: {m}"),
-            })?;
+            }
+        })?;
         self.values.borrow_mut().insert(name.to_owned(), Some(v));
         Ok(v)
     }
@@ -722,6 +733,13 @@ enum View<'v> {
 }
 
 impl View<'_> {
+    /// Where the expression is written.
+    fn scope(&self) -> &Scope<'_> {
+        match self {
+            View::Scope(s) | View::Call { scope: s, .. } => s,
+        }
+    }
+
     /// What the argument called `n` is.
     fn argument(&self, n: &str) -> Option<&Expr> {
         match self {
@@ -760,10 +778,7 @@ impl View<'_> {
     }
 
     fn function(&self, name: &str) -> Option<(&Function, &Scope<'_>)> {
-        match self {
-            View::Scope(s) => s.function(name),
-            View::Call { scope, .. } => scope.function(name),
-        }
+        self.scope().function(name)
     }
 }
 
@@ -777,7 +792,32 @@ enum Kind<'k> {
     Parameter(Option<&'k RefCell<BTreeSet<String>>>),
 }
 
+/// See [`Scope::reduce`].
 fn reduce(e: &Expr, view: &View, kind: &Kind) -> Result<Expr, String> {
+    view.scope().deeper(|| reduce_parts(e, view, kind))
+}
+
+/// `a op b`, worked out if it is constant.
+fn operation(op: BinOp, a: Expr, b: Expr, kind: &Kind) -> Result<Expr, String> {
+    let known = matches!((&a, &b), (Expr::Num(_), Expr::Num(_)));
+    if let (Kind::Parameter(_), BinOp::Pow, Expr::Num(x), Expr::Num(y)) = (kind, op, &a, &b) {
+        // ngspice's `^` takes the base's magnitude in parameter
+        // expressions: (-2)^3 is 8 there.
+        if *x < 0.0 && x.powf(*y) != x.abs().powf(*y) {
+            return Err(format!(
+                "({x})^{y} is ambiguous: ngspice drops the base's sign. Use pow() or abs()"
+            ));
+        }
+    }
+    let e = Expr::Binary(op, Box::new(a), Box::new(b));
+    if known {
+        e.eval(&|_| None).map(Expr::Num)
+    } else {
+        Ok(e)
+    }
+}
+
+fn reduce_parts(e: &Expr, view: &View, kind: &Kind) -> Result<Expr, String> {
     let sub = |e: &Expr| reduce(e, view, kind).map(Box::new);
     let constant = |e: &Expr| matches!(e, Expr::Num(_));
     let (e, known) = match e {
@@ -810,22 +850,20 @@ fn reduce(e: &Expr, view: &View, kind: &Kind) -> Result<Expr, String> {
             let known = constant(&a);
             (Expr::Not(a), known)
         }
-        Expr::Binary(op, a, b) => {
-            let (a, b) = (sub(a)?, sub(b)?);
-            if let (Kind::Parameter(_), BinOp::Pow, Expr::Num(x), Expr::Num(y)) =
-                (kind, op, &*a, &*b)
-            {
-                // ngspice's `^` takes the base's magnitude in parameter
-                // expressions: (-2)^3 is 8 there.
-                if *x < 0.0 && x.powf(*y) != x.abs().powf(*y) {
-                    return Err(format!(
-                        "({x})^{y} is ambiguous: ngspice drops the base's sign. \
-                         Use pow() or abs()"
-                    ));
-                }
+        Expr::Binary(..) => {
+            // A long sum nests on the left, one level for each term, so go
+            // down that side without recursion.
+            let mut rest = Vec::new();
+            let mut first = e;
+            while let Expr::Binary(op, a, b) = first {
+                rest.push((*op, b));
+                first = a;
             }
-            let known = constant(&a) && constant(&b);
-            (Expr::Binary(*op, a, b), known)
+            let mut a = reduce(first, view, kind)?;
+            for (op, b) in rest.into_iter().rev() {
+                a = operation(op, a, reduce(b, view, kind)?, kind)?;
+            }
+            return Ok(a);
         }
         Expr::Cond(c, a, b) => {
             let c = sub(c)?;
@@ -861,7 +899,7 @@ fn reduce(e: &Expr, view: &View, kind: &Kind) -> Result<Expr, String> {
                     scope,
                     site: view,
                 };
-                return scope.deeper(|| reduce(&f.body, &call, kind));
+                return reduce(&f.body, &call, kind);
             }
             let known = args.iter().all(constant);
             if let (Kind::Parameter(_), "pwr", [Expr::Num(x), _]) = (kind, name.as_str(), &args[..])

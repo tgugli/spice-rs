@@ -135,7 +135,7 @@ fn parameters_can_come_in_any_order_and_form() {
         ("R1 a 0 {j}\n.param j={k*2}\n.param k=3", 6.0),
         (".param k=2 j={k*3 + 1} m = 4\nR1 a 0 {j}", 7.0),
         (".param k=2 j='k*3 + 1' m = 4\nR1 a 0 {j}", 7.0),
-        (".param k=2 j = k*3 + 1\nR1 a 0 {j}", 7.0),
+        (".param k=2\n.param j = k*3 + 1\nR1 a 0 {j}", 7.0),
         (".param k=2, j='k*3'\nR1 a 0 'j'", 6.0),
         (".param K=2\n+ J={k == 2 ? 5 : 6}\nR1 a 0 {j}", 5.0),
         // The last value given is the one used everywhere.
@@ -186,8 +186,21 @@ fn parameter_errors() {
     let spaced = "ends the value at its first space";
     refused(".param k=2 *3 j=4", 2, spaced);
     refused(".param k = 2 > 1 ? 5 : 6 j=3", 2, spaced);
+    refused(".param j=1 k=2 + 3", 2, spaced);
+    refused(".param j=1\n+ k=2 + 3", 2, spaced);
     refused(".subckt s p b = 3 * 2 a = 2\n.ends", 2, spaced);
     refused(".subckt s p b=1\n.ends\nX1 o s b = 3 * 2", 4, spaced);
+    // And these where the braces or quotes close, giving 2, or refuses them.
+    for value in ["{2}+3", "'2'+3", "2+{3}", "{2}+{3}", "'2'+'3'"] {
+        let closed = "where its braces or quotes close";
+        refused(&format!(".param b={value}"), 2, closed);
+        refused(
+            &format!(".subckt s p b=1\n.ends\nX1 o s b={value}"),
+            4,
+            closed,
+        );
+    }
+    assert_eq!(get(".param b=(2)+3 c={2*{1}+3}\nR1 a 0 {b+c}", "r1"), 10.0);
     // A bare name is a value only after `name=`. ngspice reads this one as
     // a model name.
     refused(".param k=2\nR1 x 0 k", 3, "invalid number");
@@ -251,8 +264,23 @@ fn long_chains_are_refused() {
     };
     assert_eq!(get(&chain(400), "r1"), 401.0);
     let e = read(&chain(9999)).unwrap_err();
-    assert!(e.message.contains("more than 500 deep"), "{e}");
+    assert!(e.message.contains("more than 1000 levels deep"), "{e}");
     assert!(e.message.len() < 200, "{e}");
+    // So is nesting inside each value, on either side of an operator.
+    let nested = "(1+".repeat(40) + "Q" + &")".repeat(40);
+    let long = "Q".to_owned() + &"+1".repeat(500);
+    for (value, links) in [(&nested, 300), (&long, 900)] {
+        // (They are worked out in alphabetical order, so the deepest first.)
+        let mut deck = format!(".param p{links:03}=1\n");
+        for k in 0..links {
+            let q = format!("p{:03}", k + 1);
+            deck += &format!(".param p{k:03}={{{}}}\n", value.replace('Q', &q));
+        }
+        let e = read(&deck).unwrap_err();
+        assert!(e.message.contains("levels deep"), "{e}");
+    }
+    let sum = "1+".repeat(20000) + "1";
+    assert_eq!(get(&format!("R1 a 0 {{{sum}}}"), "r1"), 20001.0);
 }
 
 // ------------------------------------------------------------- subcircuits
