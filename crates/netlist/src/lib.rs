@@ -63,9 +63,10 @@ pub struct Netlist {
     pub initial_voltages: Vec<NodeVoltage>,
     /// `.nodeset` node voltages, in netlist order, likewise.
     pub nodesets: Vec<NodeVoltage>,
-    /// Every `.options` (or `.option`) entry by lowercase name; the last one
-    /// given wins. Which ones are supported is up to the analyses, which
-    /// refuse the rest.
+    /// Every `.options` (or `.option`, `.opt`) entry by lowercase name. The
+    /// last card to give a name wins; a name repeated on one card is an
+    /// error, because there ngspice takes the first. Which ones are supported
+    /// is up to the analyses, which refuse the rest.
     pub options: BTreeMap<String, OptionValue>,
 }
 
@@ -1131,10 +1132,13 @@ fn parse_card(card: &str, c: &mut Cursor) -> Result<Parsed, ParseError> {
         }
         "ic" => Ok(Parsed::InitialVoltages(parse_node_voltages(card, c)?)),
         "nodeset" => Ok(Parsed::Nodesets(parse_node_voltages(card, c)?)),
-        "options" | "option" => {
-            let mut options = Vec::new();
+        "options" | "option" | "opt" => {
+            let mut options: Vec<(String, OptionValue)> = Vec::new();
             while !c.at_end() {
                 let name = c.word("option name")?.to_owned();
+                if options.iter().any(|(o, _)| *o == name) {
+                    return err(line, format!("option {name} given twice"));
+                }
                 let value = if c.peek() == Some(&Tok::Eq) {
                     c.pos += 1;
                     match c.peek_word() {
@@ -1783,6 +1787,14 @@ mod tests {
                 ("method".into(), OptionValue::Word("gear".into())),
             ])
         );
+        // The last card wins, as in ngspice.
+        let n = one(".options gmin=2n\n.opt gmin=1n").unwrap();
+        assert_eq!(n.options["gmin"], OptionValue::Number(1e-9));
+        // On one card ngspice takes the first, so a repeat is refused.
+        for card in ["gmin=1n gmin=5n", "gmin=1n\n+ GMIN=5n"] {
+            let e = one(&format!(".options {card}")).unwrap_err();
+            assert_eq!(e.message, "option gmin given twice", "{card}");
+        }
     }
 
     fn sweep(start: f64, stop: f64, incr: f64) -> Result<Vec<f64>, String> {
