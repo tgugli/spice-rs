@@ -401,8 +401,9 @@ impl Mos2 {
     }
 }
 
-/// Below this `gamma / eta`, √V, two pairs of the quartic's roots nearly
-/// cancel, which Ferrari's method can't resolve.
+/// With `gamma / eta`, √V, closer to 0 than this, two pairs of the quartic's
+/// roots nearly cancel, which Ferrari's method can't resolve. (The
+/// short-channel effect can make it negative.)
 const SMALL_GAMMA: f64 = 1e-3;
 
 /// [`baum`] by Newton's method, from the exact answer without any body
@@ -412,7 +413,7 @@ fn baum_newton(gammad: f64, v1: f64, v2: f64, xv: f64, sarg3: f64) -> Option<f64
     let v = v1 - v2;
     let vdsat = 2.0 * v * xv / (v + xv + v.hypot(xv));
     let mut x = (v2 + vdsat).sqrt();
-    if gammad > 0.0 {
+    if gammad != 0.0 {
         let (b1, c1) = (-2.0 * (v1 + xv), -2.0 * gammad * xv);
         let d1 = 2.0 * v1 * (v2 + xv) - v2 * v2 - 4.0 / 3.0 * gammad * sarg3;
         let a1 = gammad / 0.75;
@@ -434,7 +435,7 @@ fn baum_newton(gammad: f64, v1: f64, v2: f64, xv: f64, sarg3: f64) -> Option<f64
 /// the smallest positive root of Baum's quartic, found with Ferrari's
 /// method as ngspice does. `None` if there is none.
 fn baum(gammad: f64, v1: f64, v2: f64, xv: f64, sarg3: f64) -> Option<f64> {
-    if gammad < SMALL_GAMMA {
+    if gammad.abs() < SMALL_GAMMA {
         return baum_newton(gammad, v1, v2, xv, sarg3);
     }
     let a1 = gammad / 0.75;
@@ -521,16 +522,18 @@ mod tests {
                     let x = baum(gammad, v + phib, phib, xv, sarg3).unwrap();
                     x * x - phib
                 };
-                for gammad in [0.0, 1e-9, 1e-7] {
+                for gammad in [0.0, 1e-9, 1e-7, -1e-9, -1e-7] {
                     let got = vdsat(gammad);
                     assert!(
-                        (got - want).abs() < 1e-9 + 5.0 * gammad,
+                        (got - want).abs() < 1e-9 + 5.0 * gammad.abs(),
                         "{v} {phib} {xv} {gammad}: {got}, not {want}"
                     );
                 }
                 // No step where the methods change.
-                let (a, b) = (vdsat(0.999_999 * SMALL_GAMMA), vdsat(SMALL_GAMMA));
-                assert!((a - b).abs() < 1e-7, "{v} {phib} {xv}: {a} {b}");
+                for gammad in [SMALL_GAMMA, -SMALL_GAMMA] {
+                    let (a, b) = (vdsat(0.999_999 * gammad), vdsat(gammad));
+                    assert!((a - b).abs() < 1e-7, "{v} {phib} {xv}: {a} {b}");
+                }
             }
         }
     }

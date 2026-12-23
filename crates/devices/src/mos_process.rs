@@ -229,6 +229,29 @@ mod tests {
         matches_ngspice(include_str!("../testdata/mos2.txt"));
     }
 
+    /// With a short channel and a high `vds`, the short-channel effect makes
+    /// the body factor negative, which `VMAX` has to work with too.
+    #[test]
+    fn level_2_with_vmax_and_a_negative_body_factor_matches_ngspice() {
+        let card = "PMOS(LEVEL=2 TOX=100n NSUB=1e15 VTO=-0.4 PHI=0.8 XJ=0.4u LD=0.15u \
+                    VMAX=3e4 NFS=3e11 UO=300)";
+        let (_, eval) = channel(card, 27.0);
+        for (vgs, vds, want) in [
+            (-0.25, 1.0, 3.77964544104e-09),
+            (-0.25, 3.0, 1.82174729188e-08),
+            (-0.25, 5.0, 5.02069104734e-08),
+            (0.25, 1.0, 6.78658039814e-06),
+            (0.25, 3.0, 1.50139657276e-05),
+            (0.25, 5.0, 2.32345219137e-05),
+            (0.75, 5.0, 8.61013675298e-05),
+            (1.75, 5.0, 2.44849296128e-04),
+        ] {
+            let i = eval([vgs, vds, 0.0]).i;
+            let error = (i - want).abs();
+            assert!(error < 1e-8 * want, "{vgs} {vds}: {i:e}, not {want:e}");
+        }
+    }
+
     #[test]
     fn level_3_matches_ngspice() {
         matches_ngspice(include_str!("../testdata/mos3.txt"));
