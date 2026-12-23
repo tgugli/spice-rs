@@ -60,12 +60,12 @@ impl Linearized<'_> {
     /// the effect of any number of sources.
     pub fn adjoint_system(&self, omega: f64) -> System {
         let mut sys = System::new(2 * self.c.u.len());
+        let mut ends = Vec::with_capacity(self.c.devices.len());
         for (i, d) in self.c.devices.iter().enumerate() {
-            let mut one = System::new(sys.n());
-            d.load_ac(&mut one, &self.ac(i, omega));
-            sys.add_transposed(&one);
+            d.load_ac(&mut sys, &self.ac(i, omega));
+            ends.push(sys.term_count());
         }
-        sys
+        sys.transposed(&ends)
     }
 
     /// Solve `sys`; `context` says where, as "in the AC analysis at 1e3 Hz".

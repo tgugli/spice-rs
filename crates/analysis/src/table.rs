@@ -168,7 +168,7 @@ fn pz_table(r: &PolesZeros) -> Table {
         ..Table::default()
     };
     for (what, roots) in [("pole", &r.poles), ("zero", &r.zeros)] {
-        for (k, z) in roots.iter().enumerate() {
+        for (k, z) in roots.iter().flatten().enumerate() {
             t.push(format!("{what}({}).re", k + 1), vec![z.re]);
             t.push(format!("{what}({}).im", k + 1), vec![z.im]);
         }

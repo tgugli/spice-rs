@@ -1,25 +1,28 @@
 //! Poles and zeros (`.pz in+ in- out+ out- vol|cur pol|zer|pz`) of the
 //! circuit linearized at the DC operating point, in rad/s.
 //!
-//! With `Y(s) = G + s C` the small-signal matrix without the input's
-//! source, `b` the input port and `c` the output port (+1 and -1 at their
-//! nodes), the transfer functions are ratios of determinants of bordered
-//! matrices:
-//!
-//! - `v(out) / i(in)` (`cur`): `-det [Y b; c' 0] / det Y`;
-//! - `v(out) / v(in)` (`vol`): `det [Y b; c' 0] / det [Y b; b' 0]`.
-//!
-//! The zeros are the roots of the numerator and the poles those of the
+//! With `Y(s) = G + s C` the small-signal matrix with the input at zero, `b`
+//! the equations a unit of input drives and `c` the output port (+1 and -1
+//! at its nodes), the transfer function is `-det [Y b; c' 0] / det Y`. The
+//! zeros are the roots of the numerator and the poles those of the
 //! denominator ([`spice_mna::pencil`]). As in ngspice, a mode of the circuit
 //! that the input can't move or the output can't see is both a pole and a
 //! zero.
 //!
-//! The input's own source must not be part of `Y`. A voltage source
-//! connected straight across the input port is taken out for `vol`, and
-//! for `cur` if it has an `AC` value (without one it would short the
-//! input, an error). ngspice takes out every voltage source with an `AC`
-//! value, wherever it is; one that isn't across the input is refused here,
-//! as opening it would change the circuit.
+//! What the input is:
+//!
+//! - `vol`: a voltage source across the input port. If the netlist has one
+//!   there it is the input, whether or not it has an `AC` value; otherwise
+//!   one is added.
+//! - `cur`: a current into the port. A voltage source across it with an
+//!   `AC` value becomes that current source; one without would short the
+//!   input, an error.
+//!
+//! Either way the source's branch stays in the circuit, so a controlled
+//! source that senses its current still does. ngspice instead takes out
+//! every voltage source with an `AC` value, wherever it is, and its current
+//! then reads zero. One that isn't across the input is refused here, as
+//! opening it would change the circuit.
 //!
 //! `G` and `C` are read from the devices' AC stamps, so any device works
 //! whose stamps are a constant plus something proportional to frequency;
@@ -45,6 +48,8 @@ pub(crate) fn run(
     let port = |nodes: &[String; 2]| [l.c.u.node(&nodes[0]), l.c.u.node(&nodes[1])];
     let (input, output) = (port(&card.input), port(&card.output));
 
+    // The branch of the netlist's own source across the input.
+    let mut source: Option<usize> = None;
     // Y, with room for the border.
     let mut g = Matrix::zeros(n + 1);
     let mut c = Matrix::zeros(n + 1);
@@ -52,17 +57,35 @@ pub(crate) fn run(
         if e.letter() == 'v' {
             let across = card.input.iter().all(|k| e.card.nodes.contains(k));
             let has_ac = e.card.source.as_ref().is_some_and(|s| s.ac.is_some());
-            if across && (has_ac || !card.current_input) {
-                // Open: its current is zero.
-                let k = l.branch(&e.name);
-                g.add(k, k, 1.0);
-                continue;
-            }
-            if across {
+            if across && source.is_some() {
                 return Err(error(format!(
-                    "{} shorts the input: give it an AC value to have it left out",
+                    "{} is a second voltage source across the input",
                     e.name
                 )));
+            }
+            if across && card.current_input && !has_ac {
+                return Err(error(format!(
+                    "{} shorts the input: give it an AC value to make it the input",
+                    e.name
+                )));
+            }
+            if across {
+                // Its current in its nodes, and then either its voltage or
+                // its current is zero.
+                let k = l.branch(&e.name);
+                source = Some(k);
+                for (node, v) in e.card.nodes.iter().zip([1.0, -1.0]) {
+                    if let Some(i) = l.c.u.node(node) {
+                        g.add(i, k, v);
+                        if !card.current_input {
+                            g.add(k, i, v);
+                        }
+                    }
+                }
+                if card.current_input {
+                    g.add(k, k, 1.0);
+                }
+                continue;
             }
             if has_ac {
                 return Err(error(format!(
@@ -107,41 +130,46 @@ pub(crate) fn run(
             Err(e) => Err(error(e.to_string())),
         }
     };
+    // Add `[b; r' 0]` to Y, where b is the input and r is +1 and -1 at
+    // `row`.
     let bordered = |row: [Node; 2]| {
         let mut m = g.clone();
-        for (k, v) in input.into_iter().zip([1.0, -1.0]) {
-            if let Some(k) = k {
-                m.add(k, n, v);
-            }
-        }
-        for (k, v) in row.into_iter().zip([1.0, -1.0]) {
-            if let Some(k) = k {
-                m.add(n, k, v);
+        let drive = match source {
+            Some(k) => [Some(k), None],
+            None => input,
+        };
+        for (to_row, port) in [(false, drive), (true, row)] {
+            for (k, v) in port.into_iter().zip([1.0, -1.0]) {
+                if let Some(k) = k {
+                    let (r, c) = if to_row { (n, k) } else { (k, n) };
+                    m.add(r, c, v);
+                }
             }
         }
         m
     };
     let mut result = PolesZeros::default();
     if card.poles {
-        let m = if card.current_input {
+        let m = if source.is_none() && !card.current_input {
+            // The border is a voltage source across the input.
+            bordered(input)
+        } else {
             let mut m = g.clone();
             m.add(n, n, 1.0);
             m
-        } else {
-            bordered(input)
         };
-        result.poles = roots(
+        result.poles = Some(roots(
             &m,
             "the circuit's matrix is singular at every frequency (check for a floating \
              node or a loop of voltage sources)",
-        )?;
+        )?);
     }
     if card.zeros {
-        result.zeros = roots(
+        result.zeros = Some(roots(
             &bordered(output),
             "the input has no effect on the output, or the circuit's matrix is singular, \
              so there are no zeros to find",
-        )?;
+        )?);
     }
     Ok(result)
 }

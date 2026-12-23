@@ -18,7 +18,8 @@
 //! - `.tf`: `transfer_function,output_impedance,input_impedance`, then one row.
 //! - `.sens`: the elements' names, then one row of sensitivities.
 //! - `.pz`: `pole(k).re,pole(k).im` for each pole, then `zero(k).re`,
-//!   `zero(k).im` for each zero, then one row, in rad/s.
+//!   `zero(k).im` for each zero, then one row, in rad/s. If there are none
+//!   at all, `poles` and `zeros` (those asked for), then a row of zeros.
 //! - `.meas`: every measurement's name, then one row of values.
 //! - `.four`: `frequency`, then `<signal>.mag` and `<signal>.phase` (in
 //!   degrees, of a sine, as ngspice prints it) for each signal, then one row
@@ -35,8 +36,8 @@
 //! truncated), an empty sweep, a non-finite value, or time going backwards.
 
 use spice_analysis::{
-    AcSweep, AnalysisResult, Complex64, DcSweep, FourierSeries, Measurements, OpPoint, Table,
-    Waveform,
+    AcSweep, AnalysisResult, Complex64, DcSweep, FourierSeries, Measurements, OpPoint, PolesZeros,
+    Table, Waveform,
 };
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -302,6 +303,21 @@ fn table_csv<W: Write>(t: &Table, out: &mut Csv<W>) -> Result<(), String> {
     Ok(())
 }
 
+/// The poles and zeros, or, when there are none of either, how many there
+/// are of each that was asked for (0), as a row with no columns can't be
+/// told from no result.
+fn pz_csv<W: Write>(p: &PolesZeros, out: &mut Csv<W>) -> Result<(), String> {
+    let t = AnalysisResult::Pz(p.clone()).table();
+    if !t.columns.is_empty() {
+        return table_csv(&t, out);
+    }
+    let asked = [("poles", &p.poles), ("zeros", &p.zeros)]
+        .into_iter()
+        .filter(|(_, roots)| roots.is_some());
+    let (columns, data) = asked.map(|(name, _)| (name.to_owned(), vec![0.0])).unzip();
+    table_csv(&Table { columns, data, ..t }, out)
+}
+
 /// The CSV for `results`: one block per analysis, separated by blank lines.
 fn results_csv<W: Write>(results: &[AnalysisResult], out: &mut Csv<W>) -> Result<(), String> {
     for (k, r) in results.iter().enumerate() {
@@ -315,10 +331,10 @@ fn results_csv<W: Write>(results: &[AnalysisResult], out: &mut Csv<W>) -> Result
             AnalysisResult::Ac(s) => ac_csv(s, out),
             AnalysisResult::Meas(m) => meas_csv(m, out),
             AnalysisResult::Four(f) => four_csv(f, out),
-            AnalysisResult::Tf(_)
-            | AnalysisResult::Sens(_)
-            | AnalysisResult::Noise(_)
-            | AnalysisResult::Pz(_) => table_csv(&r.table(), out),
+            AnalysisResult::Tf(_) | AnalysisResult::Sens(_) | AnalysisResult::Noise(_) => {
+                table_csv(&r.table(), out)
+            }
+            AnalysisResult::Pz(p) => pz_csv(p, out),
         }?;
     }
     Ok(())
@@ -662,8 +678,12 @@ mod tests {
         let noise = run(".noise v(b) V1 dec 1 1 10").unwrap();
         assert!(noise.starts_with("frequency,onoise_spectrum,inoise_spectrum\n1.0"));
         assert_eq!(noise.lines().count(), 3);
-        // Nothing to write is an error, not an empty block.
-        let e = run(".pz a 0 b 0 vol pz").unwrap_err();
-        assert!(e.contains(".pz has nothing to report"), "{e}");
+        // No roots is an answer too, and other results are still written.
+        assert_eq!(
+            run(".pz a 0 b 0 vol pz").unwrap(),
+            "poles,zeros\n0.000000000000000e+00,0.000000000000000e+00\n"
+        );
+        let two = run(".op\n.pz a 0 b 0 vol zer").unwrap();
+        assert!(two.ends_with("\n\nzeros\n0.000000000000000e+00\n"), "{two}");
     }
 }

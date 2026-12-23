@@ -325,22 +325,34 @@ impl System {
         self.rhs_terms.clear();
     }
 
-    /// Add the transpose of `other`'s matrix; its right-hand side is
-    /// ignored. The terms that land in one equation become one group, so
-    /// `other` should hold a single device's stamps (see
-    /// [`System::add_group`]).
+    /// How many matrix terms have been stamped so far, for
+    /// [`System::transposed`].
+    pub fn term_count(&self) -> usize {
+        self.terms.len()
+    }
+
+    /// The transposed matrix, with a zero right-hand side. `ends` is
+    /// [`System::term_count`] after each device was stamped: a device's
+    /// terms that land in one equation of the transpose become one group
+    /// there (see [`System::add_group`]).
     ///
     /// # Panics
     ///
-    /// If the sizes differ.
-    pub fn add_transposed(&mut self, other: &System) {
-        assert_eq!(self.n, other.n, "systems of different sizes");
-        let mut terms: Vec<&Term> = other.terms.iter().collect();
-        terms.sort_by_key(|t| t.col);
-        for group in terms.chunk_by(|a, b| a.col == b.col) {
-            let row: Vec<_> = group.iter().map(|t| (Some(t.row), t.val)).collect();
-            self.add_group(Some(group[0].col), &row);
+    /// If `ends` isn't increasing or doesn't cover every term.
+    pub fn transposed(&self, ends: &[usize]) -> System {
+        assert_eq!(ends.last().copied().unwrap_or(0), self.terms.len());
+        let mut out = System::new(self.n);
+        let mut start = 0;
+        for &end in ends {
+            let mut terms: Vec<&Term> = self.terms[start..end].iter().collect();
+            terms.sort_by_key(|t| t.col);
+            for group in terms.chunk_by(|a, b| a.col == b.col) {
+                let row: Vec<_> = group.iter().map(|t| (Some(t.row), t.val)).collect();
+                out.add_group(Some(group[0].col), &row);
+            }
+            start = end;
         }
+        out
     }
 
     /// A conductance `g` between nodes `a` and `b`.

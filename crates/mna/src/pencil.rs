@@ -18,6 +18,11 @@
 //! A simple root is accurate to about rounding times its own sensitivity. A
 //! root repeated `m` times is only as accurate as the `m`-th root of that,
 //! which is inherent: that much rounding in the matrices moves it so far.
+//!
+//! Everything is dense, and refining each of `d` roots takes a few
+//! factorizations of the `n` by `n` matrices, so the time grows as `d n^3`:
+//! fine for the hundreds of nodes a pole-zero analysis is readable for, not
+//! for thousands.
 
 use crate::{pow2_recip, Matrix};
 use faer::c64;
@@ -56,6 +61,8 @@ impl std::error::Error for PencilError {}
 
 /// Every finite `s` with `det(G + s C) = 0`, as (real, imaginary), repeated
 /// roots repeated, by increasing magnitude. Roots at zero are exactly zero.
+/// Complex ones come in exactly conjugate pairs, next to each other, the one
+/// with the positive imaginary part first.
 ///
 /// # Panics
 ///
@@ -74,7 +81,7 @@ pub fn roots(g: &Matrix, c: &Matrix) -> Result<Vec<(f64, f64)>, PencilError> {
     s.sort_by(|a, b| abs(*a).total_cmp(&abs(*b)));
     s[..zeros].fill(c64::new(0.0, 0.0));
     refine(&g, &c, &mut s, zeros)?;
-    s.sort_by(|a, b| abs(*a).total_cmp(&abs(*b)).then(b.im.total_cmp(&a.im)));
+    let s = pair(&s)?;
     debug_assert_eq!(s.len(), degree);
     Ok(s.iter().map(|z| (z.re * sigma, z.im * sigma)).collect())
 }
@@ -124,14 +131,23 @@ struct Tracked {
 }
 
 impl Tracked {
+    /// `self / p`, with the rounding error both bring to it.
+    fn over(self, p: Tracked) -> Tracked {
+        let v = self.v / p.v;
+        Tracked {
+            v,
+            size: (self.size + v.abs() * p.size) / p.v.abs(),
+        }
+    }
+
     fn is_zero(self) -> bool {
         self.v.abs() <= ZERO * self.size
     }
 
     /// `self -= f * x`.
-    fn sub(&mut self, f: f64, x: Tracked) {
-        self.v -= f * x.v;
-        self.size += f.abs() * x.size;
+    fn sub(&mut self, f: Tracked, x: Tracked) {
+        self.v -= f.v * x.v;
+        self.size += f.v.abs() * x.size + f.size * x.v.abs();
     }
 }
 
@@ -175,7 +191,7 @@ impl Pencil {
     }
 
     /// `row to -= f * row from`.
-    fn sub_row(&mut self, to: usize, f: f64, from: usize) {
+    fn sub_row(&mut self, to: usize, f: Tracked, from: usize) {
         let source = std::mem::take(&mut self.rows[from]);
         for (e, x) in self.rows[to].iter_mut().zip(&source) {
             e[G].sub(f, x[G]);
@@ -185,7 +201,7 @@ impl Pencil {
     }
 
     /// `column to -= f * column from`.
-    fn sub_col(&mut self, to: usize, f: f64, from: usize) {
+    fn sub_col(&mut self, to: usize, f: Tracked, from: usize) {
         for row in &mut self.rows {
             let x = row[from];
             row[to][G].sub(f, x[G]);
@@ -203,18 +219,18 @@ impl Pencil {
     /// Clear the rest of the row and column of the pivot at `(k, k)` of part
     /// `part`, in that part.
     fn clear_cross(&mut self, part: usize, k: usize) {
-        let p = self.rows[k][k][part].v;
+        let p = self.rows[k][k][part];
         for i in (0..self.n()).filter(|&i| i != k) {
-            let v = self.rows[i][k][part].v;
-            if v != 0.0 {
-                self.sub_row(i, v / p, k);
+            let v = self.rows[i][k][part];
+            if v.v != 0.0 {
+                self.sub_row(i, v.over(p), k);
                 self.rows[i][k][part] = Tracked::default();
             }
         }
         for j in (0..self.n()).filter(|&j| j != k) {
-            let v = self.rows[k][j][part].v;
-            if v != 0.0 {
-                self.sub_col(j, v / p, k);
+            let v = self.rows[k][j][part];
+            if v.v != 0.0 {
+                self.sub_col(j, v.over(p), k);
                 self.rows[k][j][part] = Tracked::default();
             }
         }
@@ -273,11 +289,11 @@ fn reduce(mut p: Pencil) -> Result<Vec<Vec<f64>>, PencilError> {
                 .filter(|&j| !p.rows[row][j][G].is_zero())
                 .max_by(|&a, &b| size(a).total_cmp(&size(b)))
                 .ok_or(PencilError::Singular)?;
-            let pivot = p.rows[row][col][G].v;
+            let pivot = p.rows[row][col][G];
             for j in (0..states).filter(|&j| j != col) {
                 let v = p.rows[row][j][G];
                 if !v.is_zero() {
-                    p.sub_col(j, v.v / pivot, col);
+                    p.sub_col(j, v.over(pivot), col);
                 }
             }
             p.remove(row, col);
@@ -410,6 +426,40 @@ fn refine(g: &Matrix, c: &Matrix, s: &mut [c64], fixed: usize) -> Result<(), Pen
     Ok(())
 }
 
+/// The roots of a real polynomial, `s` up to rounding, in the order [`roots`]
+/// promises: rounding is taken out of what makes a pair or a real root.
+fn pair(s: &[c64]) -> Result<Vec<c64>, PencilError> {
+    let mut below: Vec<c64> = s.iter().copied().filter(|z| z.im < 0.0).collect();
+    // Each root or pair, by its member that isn't below the real axis.
+    let mut units = Vec::new();
+    let mut alone = Vec::new();
+    for &z in s.iter().filter(|z| z.im >= 0.0) {
+        let gap = |w: &c64| abs(z - w.conj());
+        let nearest = (0..below.len()).min_by(|&a, &b| gap(&below[a]).total_cmp(&gap(&below[b])));
+        match nearest {
+            _ if z.im == 0.0 => units.push(z),
+            Some(k) if gap(&below[k]) <= MAX_CORRECTION * abs(z) => {
+                let w = below.swap_remove(k);
+                units.push(c64::new(0.5 * (z.re + w.re), 0.5 * (z.im - w.im)));
+            }
+            _ => alone.push(z),
+        }
+    }
+    // A repeated real root scatters around the axis: one left without a
+    // partner is real.
+    for z in alone.into_iter().chain(below) {
+        if z.im.abs() > MAX_CORRECTION * abs(z) {
+            return Err(PencilError::NoConvergence);
+        }
+        units.push(c64::new(z.re, 0.0));
+    }
+    units.sort_by(|a, b| abs(*a).total_cmp(&abs(*b)).then(a.re.total_cmp(&b.re)));
+    Ok(units
+        .into_iter()
+        .flat_map(|z| std::iter::once(z).chain((z.im != 0.0).then(|| z.conj())))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,6 +547,56 @@ mod tests {
         let r = roots(&c, &g).unwrap();
         assert_eq!(r[0], (0.0, 0.0));
         assert!(r[1].0 < -0.1);
+    }
+
+    #[test]
+    fn rounding_in_an_elimination_factor_makes_no_spurious_root() {
+        // Capacitors of 71.5n and 26.9p meeting at a node: the second is
+        // near the rounding of the first's row when that is eliminated.
+        // Unknowns v1..v4 and the current of a source at node 1.
+        let (g1, g2, g3) = (1.0 / 23.2, 1.0 / 18.8, 1.0 / 14e3);
+        let (c1, c2) = (71.5e-9, 26.9e-12);
+        let g = matrix(&[
+            &[g1 + g2, -g1, -g2, 0.0, 1.0],
+            &[-g1, g1 + g3, 0.0, -g3, 0.0],
+            &[-g2, 0.0, g2, 0.0, 0.0],
+            &[0.0, -g3, 0.0, g3, 0.0],
+            &[1.0, 0.0, 0.0, 0.0, 0.0],
+        ]);
+        let mut c = Matrix::zeros(5);
+        for (a, b, v) in [(3, 1, c1), (2, 3, c2)] {
+            for (i, j, v) in [(a, a, v), (b, b, v), (a, b, -v), (b, a, -v)] {
+                c.add(i, j, v);
+            }
+        }
+        let r = roots(&g, &c).unwrap();
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert!(r.iter().all(|z| z.0 < 0.0 && z.0 > -1e10), "{r:?}");
+    }
+
+    #[test]
+    fn pairs_stay_together_with_the_positive_one_first() {
+        // Pairs of the same magnitude to rounding, out of order.
+        let z = c64::new;
+        let up = 1.0 + f64::EPSILON;
+        let s = pair(&[
+            z(-3.0, -4.0),
+            z(-4.0, -3.0),
+            z(-3.0, 4.0 * up),
+            z(-4.0, 3.0),
+            z(-1.0, 0.0),
+        ])
+        .unwrap();
+        let signs: Vec<f64> = s
+            .iter()
+            .map(|z| z.im.signum() * z.im.abs().min(1.0))
+            .collect();
+        assert_eq!(signs, [0.0, 1.0, -1.0, 1.0, -1.0]);
+        assert!(s[1] == s[2].conj() && s[3] == s[4].conj(), "{s:?}");
+        // Three copies of a real root, scattered.
+        let s = pair(&[z(-1.0, 1e-5), z(-1.0, -1e-5), z(-1.0, 1e-6)]).unwrap();
+        assert_eq!(s.iter().filter(|z| z.im == 0.0).count(), 1, "{s:?}");
+        assert!(pair(&[z(-1.0, 1.0)]).is_err());
     }
 
     #[test]

@@ -177,11 +177,11 @@ pub struct NoiseSpectrum {
 
 /// Poles and zeros (`.pz`), in rad/s, each by increasing magnitude, a
 /// complex pair with its positive imaginary part first. The one not asked
-/// for is empty.
+/// for is `None`; one that is empty was asked for, and there are none.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PolesZeros {
-    pub poles: Vec<Complex64>,
-    pub zeros: Vec<Complex64>,
+    pub poles: Option<Vec<Complex64>>,
+    pub zeros: Option<Vec<Complex64>>,
 }
 
 /// Why an analysis could not produce an answer.
