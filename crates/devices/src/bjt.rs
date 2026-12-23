@@ -1,10 +1,11 @@
-//! `Qxxx c b e [s] model` with `.model name NPN(...)` or `PNP(...)`: a
+//! `Qxxx c b e [s] model [ic=vbe[,vce]]` with `.model name NPN(...)` or `PNP(...)`: a
 //! bipolar junction transistor, ngspice's Gummel-Poon model without charge
 //! storage.
 //!
 //! Supported input: collector, base and emitter nodes, an optional substrate
-//! node, and a model name; no area, parameters or flags (`off`). The model
-//! takes, with ngspice-42's defaults:
+//! node, a model name and `ic=`, the voltages a transient run with `uic`
+//! starts from (unused otherwise, as in SPICE); no area, other parameters
+//! or flags (`off`). The model takes, with ngspice-42's defaults:
 //!
 //! | parameter | meaning | default | allowed |
 //! |---|---|---|---|
@@ -61,7 +62,7 @@
 //! - Transient: as at DC, at each time point, starting from the last
 //!   accepted point. No charge storage yet.
 
-use crate::device::{pnjlim, reject_extras, voltage};
+use crate::device::{at_terminal, pnjlim, reject_extras, voltage};
 use crate::{
     ac, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear,
     Reactive, Step, Tran, Unknowns, GMIN,
@@ -348,6 +349,8 @@ pub struct BjtDevice {
     ei: Node,
     model: BjtModel,
     vcrit: f64,
+    /// `ic=`: vbe, vce, V, as many as are given.
+    ic: Vec<f64>,
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
@@ -379,6 +382,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         ei: em,
         vcrit: model.vcrit(),
         model,
+        ic: e.card.ic.clone(),
     }))
 }
 
@@ -517,6 +521,12 @@ impl Device for BjtDevice {
     fn reactive(&self) -> Option<&dyn Reactive> {
         None
     }
+
+    fn uic_unknowns(&self, x: &mut [f64]) {
+        at_terminal(x, self.ci, self.c);
+        at_terminal(x, self.bi, self.b);
+        at_terminal(x, self.ei, self.e);
+    }
 }
 
 impl Nonlinear for BjtDevice {
@@ -533,6 +543,21 @@ impl Nonlinear for BjtDevice {
         let (vbe, vbc) = self.junctions(x);
         eval[0] = vbe;
         eval[1] = vbc;
+    }
+
+    fn uic_start(&self, x: &[f64], hist: &[History], eval: &mut [f64]) {
+        self.eval_from(x, hist, eval);
+        // ic= gives vbe and vce as they are in the circuit; what it leaves
+        // out comes from the initial solution.
+        let t = self.sign();
+        let mut vce = eval[0] - eval[1];
+        if let Some(vbe) = self.ic.first() {
+            eval[0] = t * vbe;
+        }
+        if let Some(v) = self.ic.get(1) {
+            vce = t * v;
+        }
+        eval[1] = eval[0] - vce;
     }
 
     fn limit(&self, x: &[f64], eval: &mut [f64]) -> bool {
@@ -762,7 +787,7 @@ mod tests {
         for body in [
             "Q1 c b 0 qm 2\n.model qm NPN",
             "Q1 c b 0 qm off\n.model qm NPN",
-            "Q1 c b 0 qm ic=0.6\n.model qm NPN",
+            "Q1 c b 0 qm vbe=0.6\n.model qm NPN",
             "Q1 c b 0 dm\n.model dm D",
         ] {
             let n = parse(body);
@@ -896,5 +921,34 @@ mod tests {
         let mut eval = [0.7, -1.0];
         assert!(!nl.limit(&[1.5, 0.7], &mut eval));
         assert_eq!(eval, [0.7, -0.8]);
+    }
+
+    #[test]
+    fn uic_starts_from_ic_then_from_the_initial_solution() {
+        // Terminals at vc = 3, vb = 1, ve = 0.5, internal nodes at their terminals.
+        let start = |line: &str| {
+            let b = crate::testing::bench(line);
+            let mut x = vec![0.0; b.n];
+            x[..3].copy_from_slice(&[3.0, 1.0, 0.5]);
+            b.devices[0].uic_unknowns(&mut x);
+            let nl = b.devices[0].nonlinear().unwrap();
+            let mut eval = vec![0.0; nl.eval_points()];
+            nl.uic_start(&x, &[], &mut eval);
+            eval
+        };
+        let close = |a: Vec<f64>, b: &[f64]| {
+            assert_eq!(a.len(), b.len());
+            assert!(
+                a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-12),
+                "{a:?} {b:?}"
+            );
+        };
+        close(
+            start("Q1 c b e qm\n.model qm NPN(RC=1 RB=1 RE=1)"),
+            &[0.5, -2.0],
+        );
+        close(start("Q1 c b e qm ic=0.7\n.model qm NPN"), &[0.7, -1.8]);
+        close(start("Q1 c b e qm ic=0.7,5\n.model qm NPN"), &[0.7, -4.3]);
+        close(start("Q1 c b e qm ic=-0.7,-5\n.model qm PNP"), &[0.7, -4.3]);
     }
 }

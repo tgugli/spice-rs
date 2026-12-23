@@ -10,7 +10,7 @@
 
 /// The layout of one element letter's line:
 ///
-/// `name nodes... refs... [model] values... [optional values...] [key=value | flag]...`
+/// `name nodes... refs... [model] values... [optional values...] [key=value | ic=list | flag]...`
 ///
 /// or, for an independent source, `name nodes... <source specification>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,8 +31,11 @@ pub struct Layout {
     /// given only if the ones before it are.
     pub optional_values: &'static [&'static str],
     /// Whether the rest of the line is a source specification (`DC`, `AC`,
-    /// `PULSE(...)`, `SIN(...)`) instead of values, parameters and flags.
+    /// `PULSE(...)` and so on) instead of values, parameters and flags.
     pub source: bool,
+    /// The most values an `ic=` (initial condition) list may have; 0 where
+    /// it means nothing.
+    pub initial: usize,
 }
 
 const fn simple(nodes: &'static [&'static str], value: &'static [&'static str]) -> Layout {
@@ -44,6 +47,7 @@ const fn simple(nodes: &'static [&'static str], value: &'static [&'static str]) 
         values: value,
         optional_values: &[],
         source: false,
+        initial: 0,
     }
 }
 
@@ -60,6 +64,7 @@ const fn with_model(
         values: &[],
         optional_values,
         source: false,
+        initial: 0,
     }
 }
 
@@ -71,13 +76,24 @@ const FOUR: &[&str] = &["node", "node", "controlling node", "controlling node"];
 pub fn layout(letter: char) -> Option<Layout> {
     Some(match letter {
         'r' => simple(TWO, &["resistance"]),
-        'c' => simple(TWO, &["capacitance"]),
-        'l' => simple(TWO, &["inductance"]),
+        // ... [ic=volts]; [ic=amps].
+        'c' => Layout {
+            initial: 1,
+            ..simple(TWO, &["capacitance"])
+        },
+        'l' => Layout {
+            initial: 1,
+            ..simple(TWO, &["inductance"])
+        },
         'v' | 'i' => Layout {
             source: true,
             ..simple(TWO, &[])
         },
-        'd' => with_model(&["anode", "cathode"], &[], &["area"]),
+        // Dxxx a c model [area] [ic=vd].
+        'd' => Layout {
+            initial: 1,
+            ..with_model(&["anode", "cathode"], &[], &["area"])
+        },
         // Exxx n+ n- nc+ nc- gain; Gxxx n+ n- nc+ nc- gm.
         'e' => simple(FOUR, &["gain"]),
         'g' => simple(FOUR, &["transconductance"]),
@@ -100,11 +116,19 @@ pub fn layout(letter: char) -> Option<Layout> {
         // Sxxx n+ n- nc+ nc- model [on|off]; Wxxx n+ n- vname model [on|off].
         's' => with_model(FOUR, &[], &[]),
         'w' => with_model(TWO, &["controlling source"], &[]),
-        // Jxxx d g s model [area]; Mxxx d g s b model [L= W= ...];
-        // Qxxx c b e [s] model [area].
-        'j' => with_model(&["drain", "gate", "source"], &[], &["area"]),
-        'm' => with_model(&["drain", "gate", "source", "bulk"], &[], &[]),
+        // Jxxx d g s model [area] [ic=vds,vgs];
+        // Mxxx d g s b model [L= W= ...] [ic=vds,vgs,vbs];
+        // Qxxx c b e [s] model [area] [ic=vbe,vce].
+        'j' => Layout {
+            initial: 2,
+            ..with_model(&["drain", "gate", "source"], &[], &["area"])
+        },
+        'm' => Layout {
+            initial: 3,
+            ..with_model(&["drain", "gate", "source", "bulk"], &[], &[])
+        },
         'q' => Layout {
+            initial: 2,
             optional_node: Some("substrate"),
             ..with_model(&["collector", "base", "emitter"], &[], &["area"])
         },

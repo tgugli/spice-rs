@@ -1,9 +1,10 @@
 //! A netlist compiled to unknown indices and devices.
 
+use crate::initial::Hold;
 use crate::SimError;
 use spice_devices::{registry, Bind, Build, Dc, DcMode, Device, Lin, Nonlinear, Quantity};
 use spice_mna::SolveError;
-use spice_netlist::{Netlist, GROUND};
+use spice_netlist::{Netlist, NodeVoltage, GROUND};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -80,6 +81,9 @@ pub(crate) struct Circuit {
     pub states: Vec<Quantity>,
     /// Every state variable's device, and its index among that device's.
     pub state_owner: Vec<(usize, usize)>,
+    /// The netlist's `.ic` and `.nodeset` voltages (see [`crate::initial`]).
+    pub ics: Vec<Hold>,
+    pub nodesets: Vec<Hold>,
 }
 
 impl Circuit {
@@ -157,6 +161,19 @@ impl Circuit {
             });
             eval_len += points;
         }
+        let holds = |voltages: &[NodeVoltage]| {
+            voltages
+                .iter()
+                .filter_map(|v| {
+                    Some(Hold {
+                        node: u.node(&v.node)?,
+                        volts: v.volts,
+                        line: v.line,
+                    })
+                })
+                .collect()
+        };
+        let (ics, nodesets) = (holds(&netlist.initial_voltages), holds(&netlist.nodesets));
         Ok(Circuit {
             u,
             devices,
@@ -165,6 +182,8 @@ impl Circuit {
             eval_len,
             states,
             state_owner,
+            ics,
+            nodesets,
         })
     }
 

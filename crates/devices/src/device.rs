@@ -235,6 +235,21 @@ pub struct Tran {
     pub tstop: f64,
 }
 
+/// What the transient analysis must know about one of a device's
+/// breakpoints beyond its time (see [`Device::corners`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Corner {
+    /// The breakpoint's time.
+    pub t: f64,
+    /// Whether the input's value jumps there. At `t` itself it has the
+    /// value from before the jump.
+    pub jump: bool,
+    /// The longest step to take from there, s: how fast the input curves
+    /// away from the breakpoint, which no earlier point shows. Infinite
+    /// where it is straight.
+    pub first_step: f64,
+}
+
 /// One transient step, from the last accepted time point to `t`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Step {
@@ -304,6 +319,12 @@ pub trait Device {
     /// the run must step to exactly.
     fn breakpoints(&self, tran: &Tran) -> Result<Vec<f64>, DeviceError>;
 
+    /// The breakpoints at which the device's input jumps or starts to curve,
+    /// not only bends.
+    fn corners(&self, _tran: &Tran) -> Result<Vec<Corner>, DeviceError> {
+        Ok(Vec::new())
+    }
+
     /// The device's linear stamps for `step`, from its state history at the
     /// last accepted time point (empty unless [`Device::reactive`] is
     /// `Some`).
@@ -316,6 +337,17 @@ pub trait Device {
 
     /// The device's transient state; `None` for a memoryless device.
     fn reactive(&self) -> Option<&dyn Reactive>;
+
+    /// Complete `x`, the initial solution of a transient run with `uic`:
+    /// it comes with the `.ic` voltages at their nodes and zero everywhere
+    /// else, and the device sets the unknowns it added. An inductor sets
+    /// its current to its `ic=`; a device with internal nodes puts each at
+    /// its terminal's voltage (no current flows yet).
+    ///
+    /// The solution is only where [`Reactive::uic_init`] and
+    /// [`Nonlinear::uic_start`] read the initial state from: it needn't
+    /// satisfy the circuit's equations.
+    fn uic_unknowns(&self, _x: &mut [f64]) {}
 }
 
 /// The nonlinear part of a device.
@@ -337,6 +369,14 @@ pub trait Nonlinear {
     /// through the iteration in an evaluation point that
     /// [`Nonlinear::limit`] leaves alone.)
     fn eval_from(&self, x: &[f64], hist: &[History], eval: &mut [f64]);
+
+    /// Evaluation points to start a transient run with `uic` from: the
+    /// device's `ic=` where it has one, otherwise what the initial solution
+    /// `x` says (see [`Device::uic_unknowns`]). `hist` is the state history
+    /// from [`Reactive::uic_init`].
+    fn uic_start(&self, x: &[f64], hist: &[History], eval: &mut [f64]) {
+        self.eval_from(x, hist, eval);
+    }
 
     /// Set the next evaluation points from the new iterate `x`, starting
     /// from the previous ones in `eval` and limiting the step as the device
@@ -366,7 +406,8 @@ pub trait Nonlinear {
     /// Record what the converged evaluation points `eval` say in the
     /// device's transient state history `hist` (empty unless
     /// [`Device::reactive`] is `Some`): at the transient run's operating
-    /// point, after [`Reactive::tran_init`], and once each step is
+    /// point, after [`Reactive::tran_init`] (with `uic`, at the points of
+    /// [`Nonlinear::uic_start`], after [`Reactive::uic_init`]), and once each step is
     /// accepted, after [`Reactive::tran_accept`]. For state the solution
     /// alone doesn't determine, such as a switch's with hysteresis.
     fn accept(&self, _eval: &[f64], _hist: &mut [History]) {}
@@ -391,6 +432,13 @@ pub trait Reactive {
                 dy: 0.0,
             };
         }
+    }
+
+    /// The state history a transient run with `uic` starts from: each state
+    /// at the device's `ic=` if it has one, otherwise at its value in the
+    /// initial solution `x` (see [`Device::uic_unknowns`]).
+    fn uic_init(&self, x: &[f64], hist: &mut [History]) {
+        self.tran_init(x, hist);
     }
 
     /// Update the state history once `step` is accepted with solution `x`.
@@ -455,4 +503,12 @@ pub fn pnjlim(vnew: f64, vold: f64, vt: f64, vcrit: f64) -> (f64, bool) {
 pub fn voltage(x: &[f64], a: Node, b: Node) -> f64 {
     let v = |n: Node| n.map_or(0.0, |i| x[i]);
     v(a) - v(b)
+}
+
+/// Give internal node `internal` the voltage of its terminal `terminal`, in
+/// [`Device::uic_unknowns`]. The two may be the same node.
+pub(crate) fn at_terminal(x: &mut [f64], internal: Node, terminal: Node) {
+    if let Some(i) = internal {
+        x[i] = terminal.map_or(0.0, |t| x[t]);
+    }
 }

@@ -35,3 +35,19 @@ bsource
 eg_value
 eg_table
 poly
+
+# Phase 3.
+ac_lin
+ac_oct
+dc_nested
+dc_res
+device_ic
+dot_ic
+ic_element
+nodeset
+src_exp
+src_pwl
+src_pwl_repeat
+src_sffm
+tran_tstart
+uic

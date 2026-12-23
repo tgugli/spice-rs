@@ -13,10 +13,13 @@
 //!   [`behavioral`] instead;
 //! - each `.model name TYPE(k=v ...)` becomes a generic [`Model`] (type,
 //!   parameters, line), for the types [`MODEL_TYPES`] lists;
-//! - the analysis cards are `.op`, `.dc srcname start stop incr` (one swept
-//!   independent `V` or `I` source; see [`DcSweep`]), `.tran tstep tstop
-//!   [tstart [tmax]]` and `.ac dec n fstart fstop`, and `.end` ends the
-//!   netlist.
+//! - the analysis cards are `.op`, `.dc name start stop incr [name2 start2
+//!   stop2 incr2]` (sweeping independent `V` and `I` sources and resistors;
+//!   see [`DcSweep`]), `.tran tstep tstop [tstart [tmax]] [uic]` and `.ac
+//!   dec|oct|lin n fstart fstop` (see [`FreqSweep`]), and `.end` ends the
+//!   netlist;
+//! - `.ic v(node)=volts ...` and `.nodeset v(node)=volts ...` become
+//!   [`NodeVoltage`]s; what they do is up to the analyses.
 //!
 //! Which letters, parameters and values each device accepts, and what they
 //! mean, is up to the device's own module in `spice-devices`: it rejects
@@ -35,6 +38,7 @@ pub mod layout;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 /// The name ground is stored under (`0` and `gnd` in the input).
 pub const GROUND: &str = "0";
@@ -53,6 +57,11 @@ pub struct Netlist {
     pub models: BTreeMap<String, Model>,
     /// Analysis cards in netlist order.
     pub analyses: Vec<Analysis>,
+    /// `.ic` node voltages, in netlist order. Nodes are unique, and each
+    /// is a node of some element.
+    pub initial_voltages: Vec<NodeVoltage>,
+    /// `.nodeset` node voltages, in netlist order, likewise.
+    pub nodesets: Vec<NodeVoltage>,
 }
 
 impl Netlist {
@@ -82,6 +91,16 @@ impl Element {
     }
 }
 
+/// One `v(node)=volts` of an `.ic` or `.nodeset` card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeVoltage {
+    /// Lowercase node name; never ground.
+    pub node: String,
+    pub volts: f64,
+    /// The 1-based line of the card.
+    pub line: usize,
+}
+
 /// An element line, split as its letter's [`layout::Layout`] says, with
 /// every number in SI units. Node names are lowercase; ground is
 /// [`GROUND`].
@@ -102,6 +121,11 @@ pub struct Card {
     pub params: Vec<(String, f64)>,
     /// Bare words after the values, lowercase, such as `off`.
     pub flags: Vec<String>,
+    /// The values of `ic=a[,b[,c]]` (initial conditions), in netlist order,
+    /// at most [`layout::Layout::initial`] of them; empty when not given.
+    /// Kept apart from `params` because it's the one parameter that is a
+    /// list.
+    pub ic: Vec<f64>,
     /// The value specification of an independent source (`V`, `I`).
     pub source: Option<SourceSpec>,
     /// The output expression of a behavioral source (`B`, or a controlled
@@ -142,7 +166,7 @@ pub struct AcSpec {
 
 /// A time-dependent source function. Optional parameters are `None` when
 /// omitted; their SPICE defaults depend on the `.tran` card.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TranFunction {
     /// `PULSE(v1 v2 [td [tr [tf [pw [per]]]]])`.
     Pulse {
@@ -163,6 +187,33 @@ pub enum TranFunction {
         theta: Option<f64>,
         phase_degrees: Option<f64>,
     },
+    /// `EXP(v1 v2 [td1 [tau1 [td2 [tau2]]]])`.
+    Exp {
+        v1: f64,
+        v2: f64,
+        td1: Option<f64>,
+        tau1: Option<f64>,
+        td2: Option<f64>,
+        tau2: Option<f64>,
+    },
+    /// `SFFM(vo va [fc [mdi [fs]]])`.
+    Sffm {
+        vo: f64,
+        va: f64,
+        fc: Option<f64>,
+        mdi: Option<f64>,
+        fs: Option<f64>,
+    },
+    /// `PWL(t1 v1 t2 v2 ...) [r=time] [td=delay]`.
+    Pwl {
+        /// `(time, value)`, at least one, times strictly increasing.
+        /// Shared, so that a copy of the function is cheap.
+        points: Arc<[(f64, f64)]>,
+        /// The index of the point the waveform repeats from after its last
+        /// one (`r=`), which is not the last; `None` if it doesn't repeat.
+        repeat_from: Option<usize>,
+        td: Option<f64>,
+    },
 }
 
 /// An analysis card.
@@ -170,36 +221,111 @@ pub enum TranFunction {
 pub enum Analysis {
     /// `.op`
     Op,
-    /// `.dc srcname start stop incr`
+    /// `.dc name start stop incr [name2 start2 stop2 incr2]`
     Dc(DcSweep),
-    /// `.tran tstep tstop [tstart [tmax]]`; `0 <= tstart < tstop`.
+    /// `.tran tstep tstop [tstart [tmax]] [uic]`; `0 <= tstart < tstop`.
     Tran {
         tstep: f64,
         tstop: f64,
+        /// When the output starts (the run itself starts at 0).
         tstart: f64,
         tmax: Option<f64>,
+        /// Start from the initial conditions, with no operating point.
+        uic: bool,
     },
-    /// `.ac dec points fstart fstop`; `0 < fstart <= fstop`.
-    AcDec {
-        points_per_decade: u32,
-        fstart: f64,
-        fstop: f64,
-    },
+    /// `.ac dec|oct|lin points fstart fstop`
+    Ac(FreqSweep),
 }
 
-/// `.dc srcname start stop incr`: a DC transfer curve, sweeping the DC
-/// value of one independent voltage or current source.
+/// How the frequencies of a [`FreqSweep`] are spaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spacing {
+    /// `dec`: logarithmic, a number of points per decade.
+    Decade,
+    /// `oct`: logarithmic, a number of points per octave.
+    Octave,
+    /// `lin`: evenly spaced, a number of points in all.
+    Linear,
+}
+
+/// `dec|oct|lin points fstart fstop`: the frequencies of a small-signal
+/// analysis. `points >= 1` and `fstart <= fstop`; `fstart` is positive, or
+/// may be 0 in a linear sweep.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FreqSweep {
+    pub spacing: Spacing,
+    /// Points per decade or octave, or in all for a linear sweep.
+    pub points: u32,
+    /// In Hz.
+    pub fstart: f64,
+    pub fstop: f64,
+}
+
+/// ngspice's relative tolerance on the last point of a logarithmic sweep: a
+/// point is included while `f <= fstop + delta * fstop * reltol`, where
+/// `delta` is the ratio between points. The golden data was generated with
+/// `reltol = 1e-6`, so that is the value matched here.
+const FREQ_SWEEP_RELTOL: f64 = 1e-6;
+
+impl FreqSweep {
+    /// The frequencies, in Hz, stepped as ngspice steps them (its
+    /// `acan.c`): `fstart`, then the previous one times (`dec`, `oct`) or
+    /// plus (`lin`) a fixed amount.
+    ///
+    /// A linear sweep always has the `points` points asked for, ending at
+    /// `fstop`. (ngspice gives only `fstart` when `points` is 2, which
+    /// looks like a slip in its test for a one-point sweep.)
+    pub fn frequencies(&self) -> Vec<f64> {
+        let FreqSweep {
+            spacing,
+            points,
+            fstart,
+            fstop,
+        } = *self;
+        let n = f64::from(points);
+        let ratio = match spacing {
+            // As ngspice-47: a sweep of a decade or more is
+            // stretched slightly, where it must be, to end at fstop.
+            Spacing::Decade if fstop / fstart >= 10.0 => {
+                let steps = ((fstop / fstart).log10() * n).floor();
+                ((fstop / fstart).ln() / steps).exp()
+            }
+            Spacing::Decade => (10f64.ln() / n).exp(),
+            Spacing::Octave => (2f64.ln() / n).exp(),
+            Spacing::Linear => {
+                if points == 1 || fstop == fstart {
+                    return vec![fstart];
+                }
+                let delta = (fstop - fstart) / (n - 1.0);
+                return std::iter::successors(Some(fstart), |f| Some(f + delta))
+                    .take(points as usize)
+                    .collect();
+            }
+        };
+        let limit = fstop + ratio * fstop * FREQ_SWEEP_RELTOL;
+        std::iter::successors(Some(fstart), |f| Some(f * ratio))
+            .take_while(|f| *f <= limit)
+            .collect()
+    }
+}
+
+/// `.dc name start stop incr [name2 start2 stop2 incr2]`: a DC transfer
+/// curve, sweeping the DC value of an independent voltage or current source
+/// or the value of a resistor, and optionally a second one around it.
 ///
-/// After [`parse`], `source` names a `V` or `I` element of the netlist and
-/// [`DcSweep::points`] succeeds.
+/// After [`parse`], `source` names a `V`, `I` or `R` element of the
+/// netlist and [`DcSweep::points`] succeeds, for the outer sweep too.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DcSweep {
-    /// Lowercase element name of the swept source.
+    /// Lowercase name of the swept element.
     pub source: String,
     pub start: f64,
     pub stop: f64,
     /// Nonzero, with the sign that goes from `start` towards `stop`.
     pub incr: f64,
+    /// The second sweep: this one is run in full at each of its values. It
+    /// has no `outer` of its own.
+    pub outer: Option<Box<DcSweep>>,
     /// The 1-based line of the `.dc` card.
     pub line: usize,
 }
@@ -209,11 +335,11 @@ pub struct DcSweep {
 /// `dctrcurv.c`.
 pub const DC_SWEEP_END_SLACK: f64 = 1e3 * f64::EPSILON;
 
-/// The most points a `.dc` sweep may have.
+/// The most points a `.dc` sweep may have (in all, if it is nested).
 pub const MAX_DC_SWEEP_POINTS: usize = 1_000_000;
 
 impl DcSweep {
-    /// The swept values, exactly as ngspice 42 computes them: `start`, then
+    /// The swept values (of this sweep alone, not `outer`), exactly as ngspice computes them: `start`, then
     /// `incr` added once per point (so `.dc v1 0 1 0.1` has
     /// `0.30000000000000004` and ends at `0.9999999999999999`), for as long
     /// as the value is within [`DC_SWEEP_END_SLACK`] of `stop` or short of
@@ -481,6 +607,39 @@ impl<'a> Cursor<'a> {
             message: format!("{what}: {}", e.message),
         })
     }
+    /// One to `max` numbers in a row, as in `ic=0.5,1.5,0`: a number
+    /// followed by `=` starts the next parameter instead.
+    fn value_list(&mut self, what: &str, max: usize) -> Result<Vec<f64>, ParseError> {
+        let mut out = vec![self.value(what)?];
+        while self.peek_word().is_some_and(is_number)
+            && self.toks.get(self.pos + 1) != Some(&Tok::Eq)
+        {
+            out.push(self.value(what)?);
+        }
+        if out.len() > max {
+            return err(
+                self.line,
+                format!(
+                    "{what} takes at most {max} values here, found {}",
+                    out.len()
+                ),
+            );
+        }
+        Ok(out)
+    }
+    /// `( ... )` around numbers, for source function `fname`.
+    fn arguments(&mut self, fname: &str) -> Result<Vec<f64>, ParseError> {
+        self.expect(Tok::Open)?;
+        let mut p = Vec::new();
+        while self.peek() != Some(&Tok::Close) {
+            if self.at_end() {
+                return err(self.line, format!("{fname}( is missing its \")\""));
+            }
+            p.push(self.value(&format!("{fname} parameter"))?);
+        }
+        self.expect(Tok::Close)?;
+        Ok(p)
+    }
     fn expect(&mut self, t: Tok) -> Result<(), ParseError> {
         if self.peek() == Some(&t) {
             self.pos += 1;
@@ -532,6 +691,8 @@ enum Parsed {
     Element(Box<Element>),
     Model(String, Model),
     Analysis(Analysis),
+    InitialVoltages(Vec<NodeVoltage>),
+    Nodesets(Vec<NodeVoltage>),
     End,
 }
 
@@ -623,7 +784,13 @@ fn parse_element(
                 ),
             );
         };
-        if c.toks.get(c.pos + 1) == Some(&Tok::Eq) {
+        if c.toks.get(c.pos + 1) == Some(&Tok::Eq) && w == "ic" && layout.initial > 0 {
+            c.pos += 2;
+            if !card.ic.is_empty() {
+                return err(c.line, "parameter ic given twice");
+            }
+            card.ic = c.value_list("ic", layout.initial)?;
+        } else if c.toks.get(c.pos + 1) == Some(&Tok::Eq) {
             c.pos += 2;
             let v = c.value(w)?;
             if !seen.insert(w.as_str()) {
@@ -677,50 +844,12 @@ fn parse_source_spec(c: &mut Cursor) -> Result<SourceSpec, ParseError> {
                     phase_degrees,
                 });
             }
-            "pulse" | "sin" => {
+            "pulse" | "sin" | "exp" | "sffm" | "pwl" => {
                 c.pos += 1;
                 if spec.tran.is_some() {
                     return err(line, "more than one time-dependent function");
                 }
-                let is_pulse = w == "pulse";
-                let fname = if is_pulse { "PULSE" } else { "SIN" };
-                c.expect(Tok::Open)?;
-                let mut p = Vec::new();
-                while c.peek() != Some(&Tok::Close) {
-                    if c.at_end() {
-                        return err(line, format!("{fname}( is missing its \")\""));
-                    }
-                    p.push(c.value(&format!("{fname} parameter"))?);
-                }
-                c.expect(Tok::Close)?;
-                let max = if is_pulse { 7 } else { 6 };
-                if p.len() < 2 || p.len() > max {
-                    return err(
-                        line,
-                        format!("{fname} takes 2 to {max} parameters, found {}", p.len()),
-                    );
-                }
-                let opt = |k: usize| p.get(k).copied();
-                spec.tran = Some(if is_pulse {
-                    TranFunction::Pulse {
-                        v1: p[0],
-                        v2: p[1],
-                        td: opt(2),
-                        tr: opt(3),
-                        tf: opt(4),
-                        pw: opt(5),
-                        per: opt(6),
-                    }
-                } else {
-                    TranFunction::Sin {
-                        vo: p[0],
-                        va: p[1],
-                        freq: opt(2),
-                        td: opt(3),
-                        theta: opt(4),
-                        phase_degrees: opt(5),
-                    }
-                });
+                spec.tran = Some(parse_tran_function(w, c)?);
             }
             // A bare number first is the DC value: `V1 a 0 5`.
             _ if first && is_number(w) => {
@@ -731,6 +860,189 @@ fn parse_source_spec(c: &mut Cursor) -> Result<SourceSpec, ParseError> {
         first = false;
     }
     Ok(spec)
+}
+
+/// The arguments of time function `name` (lowercase), after its name.
+fn parse_tran_function(name: &str, c: &mut Cursor) -> Result<TranFunction, ParseError> {
+    let fname = name.to_ascii_uppercase();
+    let p = c.arguments(&fname)?;
+    if name == "pwl" {
+        return parse_pwl(&p, c);
+    }
+    let max = match name {
+        "pulse" => 7,
+        "sffm" => 5,
+        _ => 6,
+    };
+    if p.len() < 2 || p.len() > max {
+        return err(
+            c.line,
+            format!("{fname} takes 2 to {max} parameters, found {}", p.len()),
+        );
+    }
+    let opt = |k: usize| p.get(k).copied();
+    Ok(match name {
+        "pulse" => TranFunction::Pulse {
+            v1: p[0],
+            v2: p[1],
+            td: opt(2),
+            tr: opt(3),
+            tf: opt(4),
+            pw: opt(5),
+            per: opt(6),
+        },
+        "sin" => TranFunction::Sin {
+            vo: p[0],
+            va: p[1],
+            freq: opt(2),
+            td: opt(3),
+            theta: opt(4),
+            phase_degrees: opt(5),
+        },
+        "exp" => TranFunction::Exp {
+            v1: p[0],
+            v2: p[1],
+            td1: opt(2),
+            tau1: opt(3),
+            td2: opt(4),
+            tau2: opt(5),
+        },
+        "sffm" => TranFunction::Sffm {
+            vo: p[0],
+            va: p[1],
+            fc: opt(2),
+            mdi: opt(3),
+            fs: opt(4),
+        },
+        _ => unreachable!("not a time function: {name}"),
+    })
+}
+
+/// A PWL from its numbers `p`, and its `r=` and `td=` from the tokens after
+/// them. As in ngspice, `r` must be the time of one of the points before
+/// the last, and a negative one means no repetition.
+fn parse_pwl(p: &[f64], c: &mut Cursor) -> Result<TranFunction, ParseError> {
+    let line = c.line;
+    if p.is_empty() || !p.len().is_multiple_of(2) {
+        return err(
+            line,
+            format!(
+                "PWL takes pairs of time and value, found {} numbers",
+                p.len()
+            ),
+        );
+    }
+    let points: Arc<[(f64, f64)]> = p.as_chunks().0.iter().map(|&[t, v]| (t, v)).collect();
+    if let Some(q) = points.windows(2).find(|q| q[1].0 <= q[0].0) {
+        return err(
+            line,
+            format!(
+                "PWL times must increase, but {:e} is followed by {:e}",
+                q[0].0, q[1].0
+            ),
+        );
+    }
+    let (mut r, mut td) = (None, None);
+    while let (Some(key @ ("r" | "td")), Some(Tok::Eq)) = (c.peek_word(), c.toks.get(c.pos + 1)) {
+        c.pos += 2;
+        let v = c.value(key)?;
+        let slot = if key == "r" { &mut r } else { &mut td };
+        if slot.replace(v).is_some() {
+            return err(line, format!("PWL parameter {key} given twice"));
+        }
+    }
+    let repeat_from = match r {
+        Some(r) if r >= 0.0 => {
+            let before_last = &points[..points.len() - 1];
+            let Some(k) = before_last.iter().position(|q| q.0 == r) else {
+                return err(
+                    line,
+                    format!("PWL r={r:e} must be the time of one of its points before the last"),
+                );
+            };
+            Some(k)
+        }
+        _ => None,
+    };
+    Ok(TranFunction::Pwl {
+        points,
+        repeat_from,
+        td,
+    })
+}
+
+/// `name start stop incr` of a `.dc` card.
+fn parse_dc_sweep(c: &mut Cursor) -> Result<DcSweep, ParseError> {
+    let sweep = DcSweep {
+        source: c.word("swept element name")?.to_owned(),
+        start: c.value("start")?,
+        stop: c.value("stop")?,
+        incr: c.value("incr")?,
+        outer: None,
+        line: c.line,
+    };
+    sweep.points().or_else(|m| err(c.line, m))?;
+    Ok(sweep)
+}
+
+/// The `dec|oct|lin points fstart fstop` of `.card`.
+fn parse_freq_sweep(card: &str, c: &mut Cursor) -> Result<FreqSweep, ParseError> {
+    let line = c.line;
+    let (spacing, what) = match c.word("sweep type")? {
+        "dec" => (Spacing::Decade, "points per decade"),
+        "oct" => (Spacing::Octave, "points per octave"),
+        "lin" => (Spacing::Linear, "number of points"),
+        kind => {
+            return err(
+                line,
+                format!(".{card} sweep type {kind:?} is not supported (dec, oct, lin)"),
+            )
+        }
+    };
+    let n = c.value(what)?;
+    let fstart = c.value("fstart")?;
+    let fstop = c.value("fstop")?;
+    if !(n >= 1.0 && n.fract() == 0.0 && n <= f64::from(u32::MAX)) {
+        return err(
+            line,
+            format!(".{card} {what} must be a positive integer, got {n}"),
+        );
+    }
+    if spacing == Spacing::Linear {
+        if !(fstart >= 0.0 && fstop >= fstart) {
+            return err(line, format!(".{card} lin needs 0 <= fstart <= fstop"));
+        }
+    } else if !(fstart > 0.0 && fstop >= fstart) {
+        return err(line, format!(".{card} needs 0 < fstart <= fstop"));
+    }
+    Ok(FreqSweep {
+        spacing,
+        points: n as u32,
+        fstart,
+        fstop,
+    })
+}
+
+/// The `v(node)=volts ...` of an `.ic` or `.nodeset` card.
+fn parse_node_voltages(card: &str, c: &mut Cursor) -> Result<Vec<NodeVoltage>, ParseError> {
+    let line = c.line;
+    let mut out = Vec::new();
+    while out.is_empty() || !c.at_end() {
+        let v = c.word("v(node)=value")?;
+        if v != "v" {
+            return err(line, format!(".{card} takes v(node)=value, found {v:?}"));
+        }
+        c.expect(Tok::Open)?;
+        let node = c.node("node")?;
+        c.expect(Tok::Close)?;
+        c.expect(Tok::Eq)?;
+        let volts = c.value(&format!("v({node})"))?;
+        if node == GROUND {
+            return err(line, format!(".{card} can't set the voltage of ground"));
+        }
+        out.push(NodeVoltage { node, volts, line });
+    }
+    Ok(out)
 }
 
 fn parse_card(card: &str, c: &mut Cursor) -> Result<Parsed, ParseError> {
@@ -747,12 +1059,17 @@ fn parse_card(card: &str, c: &mut Cursor) -> Result<Parsed, ParseError> {
         "tran" => {
             let tstep = c.value("tstep")?;
             let tstop = c.value("tstop")?;
-            let tstart = if c.at_end() { 0.0 } else { c.value("tstart")? };
-            let tmax = if c.at_end() {
-                None
-            } else {
+            let more = |c: &Cursor| !c.at_end() && c.peek_word() != Some("uic");
+            let tstart = if more(c) { c.value("tstart")? } else { 0.0 };
+            let tmax = if more(c) {
                 Some(c.value("tmax")?)
+            } else {
+                None
             };
+            let uic = c.peek_word() == Some("uic");
+            if uic {
+                c.pos += 1;
+            }
             c.finish(".tran")?;
             if !(tstep > 0.0 && tstop > 0.0) {
                 return err(line, ".tran needs tstep > 0 and tstop > 0");
@@ -768,60 +1085,35 @@ fn parse_card(card: &str, c: &mut Cursor) -> Result<Parsed, ParseError> {
                 tstop,
                 tstart,
                 tmax,
+                uic,
             }))
         }
         "dc" => {
-            let source = c.word("swept source name")?.to_owned();
-            let start = c.value("start")?;
-            let stop = c.value("stop")?;
-            let incr = c.value("incr")?;
+            let mut sweep = parse_dc_sweep(c)?;
             if !c.at_end() {
-                return err(
-                    line,
-                    format!(
-                        "unexpected {} after .dc srcname start stop incr: a second \
-                         (nested) sweep is not supported",
-                        describe(c.peek())
-                    ),
-                );
+                let outer = parse_dc_sweep(c)?;
+                c.finish(".dc with two sweeps")?;
+                if outer.source == sweep.source {
+                    return err(line, format!(".dc sweeps {} twice", outer.source));
+                }
+                let count = |s: &DcSweep| s.points().map_or(0, |p| p.len());
+                if count(&sweep).saturating_mul(count(&outer)) > MAX_DC_SWEEP_POINTS {
+                    return err(
+                        line,
+                        format!(".dc has more than {MAX_DC_SWEEP_POINTS} points in all"),
+                    );
+                }
+                sweep.outer = Some(Box::new(outer));
             }
-            let sweep = DcSweep {
-                source,
-                start,
-                stop,
-                incr,
-                line,
-            };
-            sweep.points().or_else(|m| err(line, m))?;
             Ok(Parsed::Analysis(Analysis::Dc(sweep)))
         }
         "ac" => {
-            let kind = c.word("sweep type")?;
-            if kind != "dec" {
-                return err(
-                    line,
-                    format!(".ac sweep type {kind:?} is not supported (use dec)"),
-                );
-            }
-            let n = c.value("points per decade")?;
-            let fstart = c.value("fstart")?;
-            let fstop = c.value("fstop")?;
+            let sweep = parse_freq_sweep(card, c)?;
             c.finish(".ac")?;
-            if !(n >= 1.0 && n.fract() == 0.0 && n <= f64::from(u32::MAX)) {
-                return err(
-                    line,
-                    format!(".ac points per decade must be a positive integer, got {n}"),
-                );
-            }
-            if !(fstart > 0.0 && fstop >= fstart) {
-                return err(line, ".ac needs 0 < fstart <= fstop");
-            }
-            Ok(Parsed::Analysis(Analysis::AcDec {
-                points_per_decade: n as u32,
-                fstart,
-                fstop,
-            }))
+            Ok(Parsed::Analysis(Analysis::Ac(sweep)))
         }
+        "ic" => Ok(Parsed::InitialVoltages(parse_node_voltages(card, c)?)),
+        "nodeset" => Ok(Parsed::Nodesets(parse_node_voltages(card, c)?)),
         "model" => {
             let name = c.word("model name")?.to_owned();
             let kind = c.word("model type")?.to_owned();
@@ -935,6 +1227,8 @@ pub fn parse(src: &str) -> Result<Netlist, ParseError> {
 
     let mut elements: Vec<Element> = Vec::new();
     let mut analyses = Vec::new();
+    let mut initial_voltages = Vec::new();
+    let mut nodesets = Vec::new();
     let mut names = HashSet::new();
     for st in &stmts {
         match parse_statement(st, &models)? {
@@ -946,6 +1240,8 @@ pub fn parse(src: &str) -> Result<Netlist, ParseError> {
             }
             Parsed::Model(..) => {}
             Parsed::Analysis(a) => analyses.push(a),
+            Parsed::InitialVoltages(v) => initial_voltages.extend(v),
+            Parsed::Nodesets(v) => nodesets.extend(v),
             Parsed::End => break,
         }
     }
@@ -975,16 +1271,17 @@ pub fn parse(src: &str) -> Result<Netlist, ParseError> {
         }
     }
     for a in &analyses {
-        if let Analysis::Dc(sweep) = a {
+        let Analysis::Dc(inner) = a else { continue };
+        for sweep in std::iter::once(inner).chain(inner.outer.as_deref()) {
             let name = &sweep.source;
             match elements.iter().find(|e| &e.name == name) {
                 None => return err(sweep.line, format!(".dc: no element named {name}")),
-                Some(e) if !matches!(e.letter(), 'v' | 'i') => {
+                Some(e) if !matches!(e.letter(), 'v' | 'i' | 'r') => {
                     return err(
                         sweep.line,
                         format!(
-                            ".dc: {name} is not an independent voltage or current source; \
-                             only V and I sources can be swept"
+                            ".dc: {name} is not an independent source or a resistor; \
+                             only V, I and R elements can be swept"
                         ),
                     )
                 }
@@ -992,12 +1289,43 @@ pub fn parse(src: &str) -> Result<Netlist, ParseError> {
             }
         }
     }
+    for (card, voltages) in [(".ic", &initial_voltages), (".nodeset", &nodesets)] {
+        check_node_voltages(card, voltages, &elements)?;
+    }
     Ok(Netlist {
         title,
         elements,
         models,
         analyses,
+        initial_voltages,
+        nodesets,
     })
+}
+
+/// Every node of an `.ic` or `.nodeset` card must be in the circuit, once.
+fn check_node_voltages(
+    card: &str,
+    voltages: &[NodeVoltage],
+    elements: &[Element],
+) -> Result<(), ParseError> {
+    if voltages.is_empty() {
+        return Ok(());
+    }
+    let nodes: HashSet<&str> = elements
+        .iter()
+        .flat_map(|e| e.card.nodes.iter().map(String::as_str))
+        .collect();
+    let mut seen = HashSet::new();
+    for v in voltages {
+        let node = v.node.as_str();
+        if !nodes.contains(node) {
+            return err(v.line, format!("{card}: no node named {node}"));
+        }
+        if !seen.insert(node) {
+            return err(v.line, format!("{card}: v({node}) is given twice"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1115,13 +1443,15 @@ mod tests {
                     tstep: 2e-6,
                     tstop: 5e-3,
                     tstart: 0.0,
-                    tmax: None
+                    tmax: None,
+                    uic: false
                 },
-                Analysis::AcDec {
-                    points_per_decade: 20,
+                Analysis::Ac(FreqSweep {
+                    spacing: Spacing::Decade,
+                    points: 20,
                     fstart: 10.0,
                     fstop: 1e6
-                }
+                })
             ]
         );
     }
@@ -1198,7 +1528,7 @@ mod tests {
             "V1 a 0 1 2",                 // stray number
             "V1 a 0 PULSE(0)",            // too few params
             "V1 a 0 PULSE(0 1",           // unclosed
-            "V1 a 0 EXP(0 1 1n)",         // unsupported function
+            "V1 a 0 AM(0 1 1k)",          // unsupported function
             "D1 a 0 nomodel",             // missing model
             "D1 a 0 dm 2 3\n.model dm D", // two areas
             ".model dm D(IS=1 IS=2)",     // parameter twice
@@ -1208,7 +1538,7 @@ mod tests {
             ".options reltol=1e-6",
             ".tran 0 1m",
             ".tran 1u 1m 2m",
-            ".ac lin 10 1 1k",
+            ".ac log 10 1 1k",
             ".ac dec 2.5 1 1k",
             ".op extra",
             "+ 5",
@@ -1218,12 +1548,194 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nested_dc_sweep_card() {
+        let n = one("V1 a 0 1\nR1 a 0 1k\n.dc R1 1k 2k 500 v1 0 1 0.5").unwrap();
+        let [Analysis::Dc(s)] = &n.analyses[..] else {
+            panic!("{:?}", n.analyses)
+        };
+        assert_eq!((s.source.as_str(), s.points().unwrap().len()), ("r1", 3));
+        let outer = s.outer.as_ref().unwrap();
+        assert_eq!((outer.source.as_str(), outer.incr), ("v1", 0.5));
+    }
+
+    #[test]
+    fn tran_card_takes_uic_in_any_length() {
+        for (card, want) in [
+            (".tran 1u 1m", (0.0, None, false)),
+            (".tran 1u 1m UIC", (0.0, None, true)),
+            (".tran 1u 1m 0.5m uic", (0.5e-3, None, true)),
+            (".tran 1u 1m 0.5m 2u uic", (0.5e-3, Some(2e-6), true)),
+            (".tran 1u 1m 0.5m 2u", (0.5e-3, Some(2e-6), false)),
+        ] {
+            let n = one(card).unwrap();
+            match n.analyses[..] {
+                [Analysis::Tran {
+                    tstart, tmax, uic, ..
+                }] => assert_eq!((tstart, tmax, uic), want, "{card}"),
+                ref other => panic!("{card}: {other:?}"),
+            }
+        }
+        assert!(one(".tran 1u 1m uic 0.5m").is_err());
+    }
+
+    #[test]
+    fn ic_and_nodeset_cards() {
+        let n = one("R1 a b 1k\nR2 b 0 1k\n.ic V(A)=2.5 v(b) = -1m\n.nodeset v(b)=3").unwrap();
+        let nv = |node: &str, volts, line| NodeVoltage {
+            node: node.into(),
+            volts,
+            line,
+        };
+        assert_eq!(n.initial_voltages, [nv("a", 2.5, 4), nv("b", -1e-3, 4)]);
+        assert_eq!(n.nodesets, [nv("b", 3.0, 5)]);
+        for card in [
+            ".ic",
+            ".ic v(a)",
+            ".ic v(a)=",
+            ".ic a=1",
+            ".ic i(a)=1",
+            ".ic v(a,b)=1",
+            ".ic v(0)=1",
+            ".ic v(x)=1",
+            ".ic v(a)=1 v(a)=2",
+            ".nodeset all=1",
+            ".nodeset v(gnd)=1",
+        ] {
+            let e = one(&format!("R1 a b 1k\nR2 b 0 1k\n{card}")).unwrap_err();
+            assert_eq!(e.line, 4, "{card}: {e}");
+        }
+    }
+
+    #[test]
+    fn element_initial_conditions_are_a_list() {
+        assert_eq!(card("C1 a 0 1u IC=5").ic, [5.0]);
+        let c = card("M1 d g s b nm ic=0.5,1.5, 0 L=1u\n.model nm NMOS");
+        assert_eq!(c.ic, [0.5, 1.5, 0.0]);
+        assert_eq!(c.params, [("l".to_owned(), 1e-6)]);
+        for body in [
+            "C1 a 0 1u ic=",
+            "C1 a 0 1u ic=1,2",
+            "L1 a 0 1u ic=1 ic=2",
+            "Q1 c b 0 qn ic=1,2,3\n.model qn NPN",
+        ] {
+            assert!(one(body).is_err(), "accepted: {body}");
+        }
+        // Where it has no meaning it stays a parameter, which the device
+        // refuses.
+        assert_eq!(card("R1 a 0 1k ic=1").params.len(), 1);
+    }
+
+    #[test]
+    fn source_functions() {
+        let f = |src: &str| {
+            one(&format!("V1 a 0 {src}")).map(|n| n.elements[0].card.source.clone().unwrap())
+        };
+        match f("DC 1 PWL(0 0, 1u 2, 3u -1) R=1u TD=2u AC 1").unwrap() {
+            SourceSpec {
+                dc: Some(1.0),
+                ac: Some(_),
+                tran:
+                    Some(TranFunction::Pwl {
+                        points,
+                        repeat_from,
+                        td,
+                    }),
+            } => {
+                assert_eq!(&points[..], [(0.0, 0.0), (1e-6, 2.0), (3e-6, -1.0)]);
+                assert_eq!((repeat_from, td), (Some(1), Some(2e-6)));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            f("PWL(0 0 1u 2) r=-1").unwrap().tran,
+            Some(TranFunction::Pwl {
+                repeat_from: None,
+                td: None,
+                ..
+            })
+        ));
+        assert_eq!(
+            f("EXP(0 1 1n)").unwrap().tran,
+            Some(TranFunction::Exp {
+                v1: 0.0,
+                v2: 1.0,
+                td1: Some(1e-9),
+                tau1: None,
+                td2: None,
+                tau2: None
+            })
+        );
+        for src in [
+            "PWL()",
+            "PWL(0 1 2)",
+            "PWL(0 0 1u 1 1u 2)",   // times must increase
+            "PWL(0 0 1u 1) r=0.5u", // not a time point
+            "PWL(0 0 1u 1) r=1u",   // the last point
+            "PWL(0 0 1u 1) r=0 r=0",
+            "PWL(0 0 1u 1) m=2",
+            "PULSE(0 1) td=1u",
+            "EXP(0)",
+            "EXP(0 1 1 1 1 1 1)",
+            "SFFM(0 1 1k 2 100 0)", // only the standard five
+        ] {
+            assert!(f(src).is_err(), "accepted: {src}");
+        }
+    }
+
+    #[test]
+    fn frequency_sweeps() {
+        let f = |spacing, points, fstart, fstop| {
+            FreqSweep {
+                spacing,
+                points,
+                fstart,
+                fstop,
+            }
+            .frequencies()
+        };
+        let p = f(Spacing::Decade, 10, 1.0, 1e3);
+        assert_eq!((p.len(), p[0]), (31, 1.0));
+        assert!((p[30] - 1e3).abs() <= 1e-12 * 1e3, "{}", p[30]);
+        // A stop frequency off the grid: the 26 whole steps that fit are
+        // stretched to end there (ngspice-47's second point is
+        // 1.270008239698278).
+        let p = f(Spacing::Decade, 10, 1.0, 500.0);
+        assert_eq!(p.len(), 27);
+        assert!((p[1] - 1.270008239698278).abs() < 1e-14, "{}", p[1]);
+        assert!((p[26] - 500.0).abs() < 1e-10, "{}", p[26]);
+        // Within a decade, or by octaves, the sweep ends below it instead.
+        let p = f(Spacing::Decade, 10, 100.0, 500.0);
+        assert_eq!(p.len(), 7); // 10^(26/10) = 398 Hz is the last
+        assert!((p[6] - 398.107).abs() < 1e-3, "{}", p[6]);
+        assert_eq!(f(Spacing::Decade, 20, 50.0, 50.0), [50.0]);
+        let p = f(Spacing::Octave, 2, 100.0, 800.0);
+        assert_eq!(p.len(), 7);
+        assert!((p[2] - 200.0).abs() < 1e-10, "{p:?}");
+        assert_eq!(
+            f(Spacing::Linear, 5, 0.0, 1e3),
+            [0.0, 250.0, 500.0, 750.0, 1e3]
+        );
+        assert_eq!(f(Spacing::Linear, 2, 1.0, 3.0), [1.0, 3.0]);
+        assert_eq!(f(Spacing::Linear, 1, 1.0, 3.0), [1.0]);
+        assert_eq!(f(Spacing::Linear, 100, 4e3, 6e3).len(), 100);
+        for card in [
+            ".ac lin 10 -1 1k",
+            ".ac oct 10 0 1k",
+            ".ac lin 0 1 1k",
+            ".ac lin 10 2k 1k",
+        ] {
+            assert!(one(card).is_err(), "accepted: {card}");
+        }
+    }
+
     fn sweep(start: f64, stop: f64, incr: f64) -> Result<Vec<f64>, String> {
         DcSweep {
             source: "v1".into(),
             start,
             stop,
             incr,
+            outer: None,
             line: 1,
         }
         .points()
@@ -1239,6 +1751,7 @@ mod tests {
                 start: -1.0,
                 stop: 1.0,
                 incr: 0.5,
+                outer: None,
                 line: 2,
             })]
         );
@@ -1255,16 +1768,20 @@ mod tests {
 
     #[test]
     fn dc_sweep_errors_are_line_numbered() {
-        let base = "V1 a 0 1\nR1 a 0 1k\nI1 0 a 1m";
+        let base = "V1 a 0 1\nC1 a 0 1n\nI1 0 a 1m";
         for card in [
             ".dc v9 0 1 0.1",            // no such element
-            ".dc r1 0 1 0.1",            // not a source
+            ".dc c1 0 1 0.1",            // not a source or resistor
             ".dc temp 0 100 10",         // temperature sweeps aren't supported
             ".dc v1 0 1 0",              // zero incr
             ".dc v1 0 1 -0.1",           // can't reach stop
             ".dc v1 1 0 0.1",            // nor in reverse
             ".dc v1 0 1",                // missing incr
-            ".dc v1 0 1 0.1 i1 0 1m 1u", // nested sweep
+            ".dc v1 0 1 0.1 i1 0 1m",    // incomplete nested sweep
+            ".dc v1 0 1 0.1 i9 0 1m 1u", // no such outer element
+            ".dc v1 0 1 0.1 v1 0 1 0.1", // the same element twice
+            ".dc v1 0 1 0.1 i1 0 1 0.1 v1",
+            ".dc v1 0 1 1m i1 0 1 0.1m", // too many points in all
             ".dc v1 0 1 0.1 extra",
             ".dc v1 0 1 0.1.2", // bad value
             ".dc v1 0 1meg 1u", // too many points

@@ -1,12 +1,15 @@
-//! The DC sweep (`.dc srcname start stop incr`): a DC operating point at
-//! each value of one independent voltage or current source, as ngspice's
-//! `dctrcurv.c` computes it.
+//! The DC sweep (`.dc name start stop incr [name2 start2 stop2 incr2]`): a
+//! DC operating point at each value of one independent source or resistor,
+//! for each value of an optional second one, as ngspice's `dctrcurv.c`
+//! computes it.
 //!
 //! - The sweep values are [`spice_netlist::DcSweep::points`]: exactly
 //!   ngspice's, accumulated one `incr` at a time.
 //! - At each value the swept source's DC value is replaced by the sweep
 //!   value (also when the source has no DC value of its own, only a
-//!   transient function), and every other source takes its `.op` value.
+//!   transient function), and every other source takes its `.op` value. A
+//!   swept resistor's resistance is replaced; a sweep that takes it to
+//!   exactly zero is refused, as a zero resistance is anywhere.
 //! - The first point is solved from scratch, as `.op` is. Each later point
 //!   starts its Newton iteration from the previous point's solution and
 //!   evaluation points (ngspice's continuation). If that fails, the point
@@ -14,85 +17,145 @@
 //!   full operating point; if that fails too, the sweep fails with an error
 //!   that names the sweep value. Each point must pass the same convergence
 //!   test as `.op`, so where it starts from changes only how many
-//!   iterations it takes, not the answer.
+//!   iterations it takes, not the answer (unless the circuit has several).
+//! - A nested sweep runs the first (inner) one in full at each value of the
+//!   second, starting from scratch each time, as ngspice does.
 
 use crate::circuit::Circuit;
-use crate::{dc_newton, dc_start, op_point, DcSweep, Options, SimError};
+use crate::{dc_newton, initial, op_point, DcSweep, Options, SimError};
 use spice_devices::DcMode;
 use spice_netlist::Netlist;
+
+/// What a sweep changes: an element, by its index in the netlist.
+#[derive(Debug, Clone, Copy)]
+enum Target {
+    /// The DC value of an independent source.
+    Source(usize),
+    /// The resistance of a resistor.
+    Resistor(usize),
+}
+
+impl Target {
+    fn find(netlist: &Netlist, sweep: &spice_netlist::DcSweep) -> Result<Target, SimError> {
+        let error = |message: String| {
+            Err(SimError::Netlist {
+                line: sweep.line,
+                message,
+            })
+        };
+        let name = &sweep.source;
+        let Some(index) = netlist.elements.iter().position(|e| &e.name == name) else {
+            return error(format!(".dc: no element named {name}"));
+        };
+        match netlist.elements[index].letter() {
+            'v' | 'i' => Ok(Target::Source(index)),
+            'r' => Ok(Target::Resistor(index)),
+            _ => error(format!(
+                ".dc: {name} is not an independent source or a resistor"
+            )),
+        }
+    }
+
+    fn set(self, netlist: &mut Netlist, value: f64) {
+        match self {
+            Target::Source(i) => {
+                netlist.elements[i]
+                    .card
+                    .source
+                    .get_or_insert_with(Default::default)
+                    .dc = Some(value)
+            }
+            Target::Resistor(i) => netlist.elements[i].card.values[0] = value,
+        }
+    }
+}
 
 pub(crate) fn run(
     netlist: &Netlist,
     sweep: &spice_netlist::DcSweep,
     options: &Options,
 ) -> Result<DcSweep, SimError> {
-    let netlist_error = |message: String| SimError::Netlist {
-        line: sweep.line,
-        message,
+    let points = |s: &spice_netlist::DcSweep| {
+        s.points().map_err(|message| SimError::Netlist {
+            line: s.line,
+            message,
+        })
     };
-    let values = sweep.points().map_err(netlist_error)?;
-    let name = &sweep.source;
-    let index = netlist
-        .elements
-        .iter()
-        .position(|e| &e.name == name)
-        .ok_or_else(|| netlist_error(format!(".dc: no element named {name}")))?;
-    if !matches!(netlist.elements[index].letter(), 'v' | 'i') {
-        return Err(netlist_error(format!(
-            ".dc: {name} is not an independent voltage or current source"
-        )));
-    }
+    let values = points(sweep)?;
+    let target = Target::find(netlist, sweep)?;
+    // The outer sweep's points, or one pass without one.
+    let passes: Vec<Option<(Target, &str, f64)>> = match sweep.outer.as_deref() {
+        None => vec![None],
+        Some(outer) => {
+            let target = Target::find(netlist, outer)?;
+            points(outer)?
+                .into_iter()
+                .map(|v| Some((target, outer.source.as_str(), v)))
+                .collect()
+        }
+    };
 
-    // The netlist with the swept source at each value in turn. Compiling it
-    // afresh at each point keeps the devices' own reading of their source
-    // specification the only place a source value is decided; the unknowns
+    // The netlist with the swept elements at each value in turn. Compiling
+    // it afresh at each point keeps the devices' own reading of their
+    // values the only place they are decided; the unknowns
     // are laid out the same way every time, so the previous point's
     // solution is a valid starting guess.
     let mut at_value = netlist.clone();
+    let name = &sweep.source;
+    let total = values.len() * passes.len();
     let mut result = DcSweep {
         source: name.clone(),
-        values: Vec::with_capacity(values.len()),
+        values: Vec::with_capacity(total),
         ..DcSweep::default()
     };
-    let mut x: Vec<f64> = Vec::new();
-    let mut eval: Vec<f64> = Vec::new();
-    for (k, &value) in values.iter().enumerate() {
-        at_value.elements[index]
-            .card
-            .source
-            .get_or_insert_with(Default::default)
-            .dc = Some(value);
-        let c = Circuit::compile(&at_value)?;
-        let n = c.u.len();
-        if n > 0 {
-            let lin = c.dc_stamps(DcMode::Op)?;
-            let context = format!("in the DC sweep at {name} = {value:e}");
-            let analysis = format!("dc sweep at {name} = {value:e}");
-            let solve = |x: &mut Vec<f64>, eval: &mut Vec<f64>| {
-                dc_newton(&c, &lin, x, eval, options, &context, &analysis)
-            };
-            // A failed continuation, of any kind, is retried from scratch,
-            // whose own failure is the one reported.
-            let continued = k > 0 && x.len() == n && eval.len() == c.eval_len;
-            if !(continued && solve(&mut x, &mut eval).is_ok()) {
-                x = vec![0.0; n];
-                eval = dc_start(&c);
-                solve(&mut x, &mut eval)?;
-            }
+    for pass in passes {
+        let mut outer_at = String::new();
+        if let Some((target, name, value)) = pass {
+            target.set(&mut at_value, value);
+            outer_at = format!(", {name} = {value:e}");
         }
-        let op = op_point(&c, &x);
-        for (signals, point) in [
-            (&mut result.voltages, op.voltages),
-            (&mut result.currents, op.currents),
-        ] {
-            for (signal, v) in point {
-                signals
-                    .entry(signal)
-                    .or_insert_with(|| Vec::with_capacity(values.len()))
-                    .push(v);
+        // The previous point's solution and evaluation points.
+        let mut previous: Option<(Vec<f64>, Vec<f64>)> = None;
+        for &value in &values {
+            target.set(&mut at_value, value);
+            let c = Circuit::compile(&at_value)?;
+            let mut x = Vec::new();
+            if c.u.len() > 0 {
+                let lin = c.dc_stamps(DcMode::Op)?;
+                let context = format!("in the DC sweep at {name} = {value:e}{outer_at}");
+                let analysis = format!("dc sweep at {name} = {value:e}{outer_at}");
+                // A failed continuation, of any kind, is retried from
+                // scratch, whose own failure is the one reported.
+                let continued = previous
+                    .filter(|(x, eval)| x.len() == c.u.len() && eval.len() == c.eval_len)
+                    .and_then(|(mut x, mut eval)| {
+                        dc_newton(&c, &lin, &mut x, &mut eval, options, &context, &analysis)
+                            .ok()
+                            .map(|()| (x, eval))
+                    });
+                let solution = match continued {
+                    Some(s) => s,
+                    None => initial::dc_from_scratch(&c, &lin, options, &context, &analysis)?,
+                };
+                x.clone_from(&solution.0);
+                previous = Some(solution);
+            } else {
+                previous = None;
             }
+            let op = op_point(&c, &x);
+            for (signals, point) in [
+                (&mut result.voltages, op.voltages),
+                (&mut result.currents, op.currents),
+            ] {
+                for (signal, v) in point {
+                    signals
+                        .entry(signal)
+                        .or_insert_with(|| Vec::with_capacity(total))
+                        .push(v);
+                }
+            }
+            result.values.push(value);
         }
-        result.values.push(value);
     }
     Ok(result)
 }

@@ -1,4 +1,4 @@
-//! `Ixxx n+ n- [DC] i [AC mag [phase]] [PULSE(...) | SIN(...)]`: an
+//! `Ixxx n+ n- [DC] i [AC mag [phase]] [time function]`: an
 //! independent current source.
 //!
 //! Supported input: as for [`crate::vsource`]. It drives its value from
@@ -9,7 +9,8 @@
 
 use crate::waveform::{dc_mode_value, phasor, Wave};
 use crate::{
-    ac, Ac, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step, Tran,
+    ac, Ac, Build, Corner, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step,
+    Tran,
 };
 use spice_mna::System;
 use spice_netlist::{Element, SourceSpec};
@@ -64,6 +65,10 @@ impl Device for CurrentSource {
 
     fn breakpoints(&self, tran: &Tran) -> Result<Vec<f64>, DeviceError> {
         Ok(Wave::new(&self.name, &self.spec, tran.tstep, tran.tstop)?.breakpoints(tran.tstop))
+    }
+
+    fn corners(&self, tran: &Tran) -> Result<Vec<Corner>, DeviceError> {
+        Ok(Wave::new(&self.name, &self.spec, tran.tstep, tran.tstop)?.corners(tran.tstop))
     }
 
     fn tran_linear(

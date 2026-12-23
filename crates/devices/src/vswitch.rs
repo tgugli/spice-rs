@@ -425,6 +425,11 @@ impl Nonlinear for SwitchDevice {
         eval[1] = state1.to_f64();
     }
 
+    fn uic_start(&self, _x: &[f64], _hist: &[History], eval: &mut [f64]) {
+        // As at an operating point: from the `on` flag.
+        self.dc_start(eval);
+    }
+
     fn limit(&self, x: &[f64], eval: &mut [f64]) -> bool {
         let (state0, state1) = (State::from_f64(eval[0]), State::from_f64(eval[1]));
         let next = self.sw.float(self.ctrl(x), state0, state1);

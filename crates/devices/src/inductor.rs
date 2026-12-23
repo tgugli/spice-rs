@@ -1,8 +1,9 @@
-//! `Lxxx n1 n2 value`: a linear inductor.
+//! `Lxxx n1 n2 value [ic=amps]`: a linear inductor.
 //!
-//! Supported input: two nodes and an inductance. No model, parameters,
-//! flags or initial condition. Its current is a branch unknown, reported
-//! as `i(lxxx)`.
+//! Supported input: two nodes, an inductance and an initial current. No
+//! model, other parameters or flags. As in SPICE, `ic=` is used only by a
+//! transient run with `uic`; without it the run starts from the operating
+//! point. Its current is a branch unknown, reported as `i(lxxx)`.
 //!
 //! - DC: a short circuit (a 0 V source).
 //! - AC: `v(a) - v(b) - jωL i = 0` in its branch.
@@ -24,6 +25,8 @@ pub struct Inductor {
     /// The branch current unknown, set in `bind`.
     k: usize,
     henries: f64,
+    /// `ic=`, A.
+    ic: Option<f64>,
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
@@ -34,6 +37,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         b: b.node(&e.card.nodes[1]),
         k: usize::MAX,
         henries: e.card.values[0],
+        ic: e.card.ic.first().copied(),
     }))
 }
 
@@ -117,6 +121,11 @@ impl Device for Inductor {
 
     fn reactive(&self) -> Option<&dyn Reactive> {
         Some(self)
+    }
+
+    fn uic_unknowns(&self, x: &mut [f64]) {
+        // A coupling (K) reads its inductors' currents from here too.
+        x[self.k] = self.ic.unwrap_or(0.0);
     }
 }
 

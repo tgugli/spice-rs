@@ -1,4 +1,4 @@
-//! Small-signal AC analysis (`.ac dec`).
+//! Small-signal AC analysis (`.ac`).
 //!
 //! Every device stamps its small-signal model, linearized at the DC
 //! operating point ([`spice_devices::Device::load_ac`]). Each frequency's
@@ -12,27 +12,6 @@ use crate::{AcSweep, SimError};
 use num_complex::Complex64;
 use spice_devices::Ac;
 use spice_mna::System;
-
-/// ngspice's relative tolerance on the last point of a sweep: a point is
-/// included while `f <= fstop + delta * fstop * RELTOL`, where `delta` is the
-/// ratio between points. The golden data was generated with
-/// `reltol = 1e-6`, so that is the value matched here.
-const SWEEP_RELTOL: f64 = 1e-6;
-
-/// The frequencies of `.ac dec points fstart fstop`, computed as ngspice
-/// does: `fstart`, then repeated multiplication by `10^(1/points)` while the
-/// result stays within the stop frequency (see [`SWEEP_RELTOL`]).
-pub(crate) fn decade_points(points: u32, fstart: f64, fstop: f64) -> Vec<f64> {
-    let delta = (10f64.ln() / f64::from(points)).exp();
-    let limit = fstop + delta * fstop * SWEEP_RELTOL;
-    let mut out = Vec::new();
-    let mut f = fstart;
-    while f <= limit {
-        out.push(f);
-        f *= delta;
-    }
-    out
-}
 
 /// The AC sweep of `c` linearized at operating point `x_op`, where the
 /// nonlinear devices' evaluation points are `eval_op`.

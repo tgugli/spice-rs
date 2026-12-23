@@ -1,9 +1,11 @@
-//! `Mxxx d g s b model [L=..] [W=..]` with `.model name NMOS(...)` or
-//! `PMOS(...)`: a MOSFET, ngspice's level 1 (Shichman-Hodges) model.
+//! `Mxxx d g s b model [L=..] [W=..] [ic=vds[,vgs[,vbs]]]` with `.model name
+//! NMOS(...)` or `PMOS(...)`: a MOSFET, ngspice's level 1 (Shichman-Hodges) model.
 //!
 //! Supported input: four nodes (drain, gate, source, bulk), a model name,
-//! and the instance parameters `L` and `W` (channel length and width, m,
-//! positive, each 100 µm by default as in ngspice). Any other instance
+//! the instance parameters `L` and `W` (channel length and width, m,
+//! positive, each 100 µm by default as in ngspice), and `ic=`, the voltages
+//! a transient run with `uic` starts from (unused otherwise, as in SPICE).
+//! Any other instance
 //! parameter, value or flag is refused.
 //!
 //! The model takes `LEVEL` (only 1), `VTO` (zero-bias threshold voltage, V,
@@ -47,7 +49,7 @@
 //!   and `RD`, `RS`. No capacitances.
 //! - Transient: as at DC, at each time point. No charge storage.
 
-use crate::device::{pnjlim, voltage};
+use crate::device::{at_terminal, pnjlim, voltage};
 use crate::{
     ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step,
     Tran, Unknowns, GMIN,
@@ -430,6 +432,8 @@ pub struct MosDevice {
     model: Mos1,
     rd: f64,
     rs: f64,
+    /// `ic=`: vds, vgs, vbs, V, as many as are given.
+    ic: Vec<f64>,
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
@@ -496,6 +500,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         model: Mos1::new(&p, l, w),
         rd: p.rd,
         rs: p.rs,
+        ic: card.ic.clone(),
     }))
 }
 
@@ -637,6 +642,11 @@ impl Device for MosDevice {
     fn reactive(&self) -> Option<&dyn Reactive> {
         None
     }
+
+    fn uic_unknowns(&self, x: &mut [f64]) {
+        at_terminal(x, self.dp, self.d);
+        at_terminal(x, self.sp, self.s);
+    }
 }
 
 impl Nonlinear for MosDevice {
@@ -650,6 +660,15 @@ impl Nonlinear for MosDevice {
 
     fn eval_from(&self, x: &[f64], _hist: &[History], eval: &mut [f64]) {
         eval.copy_from_slice(&self.bias(x));
+    }
+
+    fn uic_start(&self, x: &[f64], hist: &[History], eval: &mut [f64]) {
+        self.eval_from(x, hist, eval);
+        // ic= gives vds, vgs and vbs as they are in the circuit; what it
+        // leaves out comes from the initial solution.
+        for (v, k) in self.ic.iter().zip([1, 0, 2]) {
+            eval[k] = self.sign() * v;
+        }
     }
 
     fn limit(&self, x: &[f64], eval: &mut [f64]) -> bool {
@@ -1085,5 +1104,43 @@ mod tests {
                 other => panic!("{body}: {other}"),
             }
         }
+    }
+
+    #[test]
+    fn uic_starts_from_ic_then_from_the_initial_solution() {
+        // Terminals at vd = 3, vg = 2, vs = 0.5, bulk grounded, internal nodes at their terminals.
+        let start = |line: &str| {
+            let b = crate::testing::bench(line);
+            let mut x = vec![0.0; b.n];
+            x[..3].copy_from_slice(&[3.0, 2.0, 0.5]);
+            b.devices[0].uic_unknowns(&mut x);
+            let nl = b.devices[0].nonlinear().unwrap();
+            let mut eval = vec![0.0; nl.eval_points()];
+            nl.uic_start(&x, &[], &mut eval);
+            eval
+        };
+        let close = |a: Vec<f64>, b: &[f64]| {
+            assert_eq!(a.len(), b.len());
+            assert!(
+                a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-12),
+                "{a:?} {b:?}"
+            );
+        };
+        close(
+            start("M1 d g s 0 nm\n.model nm NMOS(RD=1 RS=1)"),
+            &[1.5, 2.5, -0.5],
+        );
+        close(
+            start("M1 d g s 0 nm ic=5\n.model nm NMOS"),
+            &[1.5, 5.0, -0.5],
+        );
+        close(
+            start("M1 d g s 0 nm ic=5,1,-2\n.model nm NMOS"),
+            &[1.0, 5.0, -2.0],
+        );
+        close(
+            start("M1 d g s 0 nm ic=-5,-1,2\n.model nm PMOS"),
+            &[1.0, 5.0, -2.0],
+        );
     }
 }
