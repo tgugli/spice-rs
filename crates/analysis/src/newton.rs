@@ -35,7 +35,7 @@
 use crate::circuit::{solve_error, Circuit};
 use crate::SimError;
 use spice_devices::{History, Lin, Step};
-use spice_mna::System;
+use spice_mna::{LinearSolver, System};
 
 /// Relative convergence tolerance on updates and on equation residuals.
 /// Far tighter than ngspice's default 1e-3 (and the golden data's 1e-6), so
@@ -179,6 +179,8 @@ pub(crate) struct Params<'a> {
     /// In a transient step, what the devices' charge currents need; `None`
     /// at DC, where charges carry no current.
     pub charges: Charges<'a>,
+    /// The linear solver.
+    pub solver: LinearSolver,
 }
 
 /// Solve the circuit with linear part `lin` and every nonlinear device.
@@ -202,6 +204,7 @@ pub(crate) fn solve(
         damping,
         tol: limits,
         charges,
+        solver,
     } = *p;
     let n = c.u.len();
     // The linear part is the same in every iteration: stamp it once, and
@@ -225,9 +228,9 @@ pub(crate) fn solve(
             }
         }
         let x = if verified {
-            spice_mna::solve(&sys).map(|s| s.x)
+            spice_mna::solve_with_solver(&sys, solver).map(|s| s.x)
         } else {
-            spice_mna::solve_unverified(&sys)
+            spice_mna::solve_unverified_with_solver(&sys, solver)
         };
         x.map_err(|e| NewtonError::Solve(solve_error(e, &c.u, context, dc_hint)))
     };

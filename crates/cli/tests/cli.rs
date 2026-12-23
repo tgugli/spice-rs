@@ -20,8 +20,12 @@ fn repo(rel: &str) -> PathBuf {
 }
 
 fn spice_rs(arg: &str) -> std::process::Output {
+    spice_rs_with(&[arg])
+}
+
+fn spice_rs_with(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_spice-rs"))
-        .arg(arg)
+        .args(args)
         .output()
         .expect("running spice-rs")
 }
@@ -44,15 +48,29 @@ fn csv(text: &str) -> (Vec<String>, Vec<f64>) {
     (header, values)
 }
 
+/// The arguments that turn the block solver on.
+const BLOCK: &[&str] = &["--solver", "block"];
+
+/// Run `tests/netlists/<name>.cir` with `options`.
+fn run_netlist(name: &str, options: &[&str]) -> std::process::Output {
+    let path = repo(&format!("tests/netlists/{name}.cir"));
+    spice_rs_with(&[options, &[path.to_str().unwrap()]].concat())
+}
+
 #[test]
 fn dc_netlists_print_the_golden_values() {
+    check_dc_netlists(&[]);
+}
+
+#[test]
+fn dc_netlists_print_the_golden_values_with_the_block_solver() {
+    check_dc_netlists(BLOCK);
+}
+
+fn check_dc_netlists(options: &[&str]) {
     assert!(!OP.is_empty());
     for name in OP {
-        let out = spice_rs(
-            repo(&format!("tests/netlists/{name}.cir"))
-                .to_str()
-                .unwrap(),
-        );
+        let out = run_netlist(name, options);
         assert!(
             out.status.success(),
             "{name}: {}",
@@ -124,9 +142,15 @@ fn errors_go_to_stderr_with_nothing_on_stdout() {
         assert!(out.stdout.is_empty(), "{}", path.display());
         assert!(!out.stderr.is_empty(), "{}", path.display());
     }
-    let out = Command::new(env!("CARGO_BIN_EXE_spice-rs"))
-        .output()
-        .unwrap();
+    // The block solver reports the same errors.
+    for circuit in [&singular, &singular_tran] {
+        let path = circuit.0.to_str().unwrap();
+        let (default, block) = (spice_rs(path), spice_rs_with(&[BLOCK, &[path]].concat()));
+        assert!(!block.status.success());
+        assert_eq!(default.stderr, block.stderr);
+        assert!(block.stdout.is_empty());
+    }
+    let out = spice_rs_with(&[]);
     assert_eq!(out.status.code(), Some(2), "no arguments is a usage error");
 }
 
@@ -276,11 +300,21 @@ fn compare_with_golden(name: &str, text: &str) -> Result<(), String> {
 }
 
 fn check_cli_against_golden(name: &str) {
-    let out = spice_rs(
-        repo(&format!("tests/netlists/{name}.cir"))
-            .to_str()
-            .unwrap(),
-    );
+    check_against_golden(name, &[]);
+}
+
+/// Every sweep, transient and AC netlist matches ngspice with the block
+/// solver too.
+#[test]
+fn block_solver_matches_the_golden_data() {
+    assert!(!DC_TRAN_AND_AC.is_empty());
+    for name in DC_TRAN_AND_AC {
+        check_against_golden(name, BLOCK);
+    }
+}
+
+fn check_against_golden(name: &str, options: &[&str]) {
+    let out = run_netlist(name, options);
     assert!(
         out.status.success(),
         "{name}: spice-rs failed: {}",

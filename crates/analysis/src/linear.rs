@@ -5,7 +5,7 @@ use crate::circuit::{solve_error, Circuit};
 use crate::{dc_solution, Options, SimError};
 use num_complex::Complex64;
 use spice_devices::{Ac, DcMode, Node};
-use spice_mna::{SolveError, System};
+use spice_mna::{LinearSolver, SolveError, System};
 use spice_netlist::{Netlist, Output};
 
 /// A circuit and its operating point.
@@ -15,6 +15,8 @@ pub(crate) struct Linearized<'a> {
     pub x_op: &'a [f64],
     /// The nonlinear devices' evaluation points there.
     pub eval_op: &'a [f64],
+    /// The linear solver.
+    pub solver: LinearSolver,
 }
 
 impl Linearized<'_> {
@@ -29,6 +31,7 @@ impl Linearized<'_> {
             c,
             x_op: &x,
             eval_op: &eval,
+            solver: options.solver,
         })
     }
 
@@ -71,7 +74,8 @@ impl Linearized<'_> {
     /// Solve `sys`; `context` says where, as "in the AC analysis at 1e3 Hz".
     pub fn solve(&self, sys: &System, context: &str) -> Result<Vec<f64>, SimError> {
         let n = self.c.u.len();
-        spice_mna::solve(sys).map(|s| s.x).map_err(|e| {
+        let x = spice_mna::solve_with_solver(sys, self.solver).map(|s| s.x);
+        x.map_err(|e| {
             // Unknown k + n is the imaginary part of unknown k.
             let e = match e {
                 SolveError::Singular { index } => SolveError::Singular { index: index % n },

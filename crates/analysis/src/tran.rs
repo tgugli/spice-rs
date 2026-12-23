@@ -458,6 +458,7 @@ pub(crate) fn run(
             tol: options.newton_tolerances(),
             damping: false,
             charges: Some((&step_info, &hist)),
+            solver: options.solver,
         };
         match newton::solve(c, &lin, &mut x_new, &mut eval, &params) {
             Ok(_) => {}

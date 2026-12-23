@@ -74,6 +74,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 pub use num_complex::Complex64;
+pub use spice_mna::LinearSolver;
 
 /// The result of one analysis card, or of the cards that measure one.
 #[derive(Debug, Clone, PartialEq)]
@@ -238,8 +239,9 @@ impl fmt::Display for SimError {
 
 impl std::error::Error for SimError {}
 
-/// Limits for the iterative parts of the analyses. The defaults are what
-/// [`run`] uses; tests lower them to exercise the failure paths.
+/// Limits for the iterative parts of the analyses, and the linear solver.
+/// The defaults are what [`run`] uses; tests lower them to exercise the
+/// failure paths.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Options {
@@ -278,6 +280,9 @@ pub struct Options {
     /// near it; 0 judges every voltage against its own size. The netlist's
     /// `.options vrefmin` replaces it, in either direction.
     pub vrefmin: f64,
+    /// The linear solver. The default suits most circuits; the block solver
+    /// is faster on large meshes and supply grids.
+    pub solver: LinearSolver,
 }
 
 /// A transient integration method, as `.options method=` names it.
@@ -312,6 +317,7 @@ impl Default for Options {
             method: Integration::Trapezoidal,
             max_order: 2,
             vrefmin: 0.5,
+            solver: LinearSolver::Sparse,
         }
     }
 }
@@ -435,6 +441,7 @@ pub(crate) fn dc_newton(
         tol: options.newton_tolerances(),
         damping: true,
         charges: None,
+        solver: options.solver,
     };
     match newton::solve(c, lin, x, eval, &params) {
         Ok(iterations) => Ok(iterations),
