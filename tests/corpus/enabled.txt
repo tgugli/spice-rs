@@ -6,10 +6,6 @@
 # turns its corpus tests on. This file is not owner-only, but CI refuses a PR
 # that removes a line from it without the approved-reference-change label:
 # turning tests off hides regressions.
-#
-# vswitch (phase 0) is built but not listed: the ngspice reference of its one
-# test, p0_vswitch_chopper, closes the switch before the control reaches its
-# threshold, by an amount that depends on ngspice's time step.
 ac
 bjt
 cap
@@ -31,6 +27,7 @@ tran
 vccs
 vcvs
 vsrc
+vswitch
 bsource
 eg_value
 eg_table

@@ -1,8 +1,12 @@
-Voltage-controlled switch charging and releasing an RC node, driven by a slow pulse
+Voltage-controlled switch charging and releasing an RC node, driven by a steep pulse
 * features: res cap vsrc src_pulse vswitch tran
 * golden: v(sw) v(out)
+* xyce: skip, its switch changes resistance smoothly instead of at a threshold
+* The control's edges are 1 ns: ngspice closes a switch for the whole time
+* step that contains the threshold crossing, so on a slow edge its switching
+* instant depends on its step size.
 V1 in 0 DC 5
-Vc ctl 0 PULSE(0 2 10u 5u 5u 20u 60u)
+Vc ctl 0 PULSE(0 2 10u 1n 1n 20u 60u)
 S1 in sw ctl 0 smod
 C1 sw 0 10n
 R2 sw 0 10k
