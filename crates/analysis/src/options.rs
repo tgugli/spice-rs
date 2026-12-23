@@ -1,0 +1,200 @@
+//! `.options`: what each entry of [`spice_netlist::Netlist::options`] does.
+//!
+//! Every option is in one of three groups, and nothing is dropped silently:
+//! - **Honored**: `gmin` (the conductance across every junction, through
+//!   [`spice_devices::Build::gmin`]), `reltol`, `vntol` and `abstol`
+//!   (tolerances), `itl1` and `itl4` (iteration caps). The tolerances and
+//!   caps only ever ask for more than the built-in values, which are
+//!   already tighter and larger than ngspice's defaults in most cases: a
+//!   netlist's `reltol=1e-3` doesn't make an answer worse.
+//! - **Harmless** ([`HARMLESS`]): options that control ngspice's own solver,
+//!   error estimates or printing. They can't change a correct answer, so
+//!   they are accepted and do nothing.
+//! - **Refused**: everything else, by name. An option that changes the
+//!   circuit or its models and isn't supported must not be ignored.
+
+use crate::{Options, SimError};
+use spice_netlist::OptionValue;
+use std::collections::BTreeMap;
+
+/// Options accepted without effect: error estimates and iteration limits
+/// this simulator controls itself, the linear solver's pivoting, and what
+/// is printed or saved.
+const HARMLESS: &[&str] = &[
+    "chgtol",
+    "trtol",
+    "itl2",
+    "itl3",
+    "itl5",
+    "itl6",
+    "minbreak",
+    "bypass",
+    "noopiter",
+    "pivrel",
+    "pivtol",
+    "klu",
+    "sparse",
+    "acct",
+    "noacct",
+    "list",
+    "nolist",
+    "mod",
+    "nomod",
+    "node",
+    "page",
+    "nopage",
+    "opts",
+    "noinit",
+    "numdgt",
+    "limpts",
+    "limtim",
+    "cptime",
+    "ingold",
+    "post",
+    "probe",
+    "brief",
+    "width",
+    "warn",
+    "savecurrents",
+    "keepopinfo",
+];
+
+/// `base` with the netlist's options applied, or the first one (by name)
+/// that isn't supported or has an invalid value.
+pub(crate) fn apply(
+    options: &BTreeMap<String, OptionValue>,
+    base: &Options,
+) -> Result<Options, SimError> {
+    let mut out = base.clone();
+    for (name, value) in options {
+        let positive = || match value {
+            OptionValue::Number(v) if *v > 0.0 && v.is_finite() => Ok(*v),
+            _ => Err(SimError::Unsupported(format!(
+                ".options {name} must be a positive number"
+            ))),
+        };
+        match name.as_str() {
+            // Read by the devices; only checked here.
+            "gmin" => {
+                positive()?;
+            }
+            "reltol" => out.reltol = out.reltol.min(positive()?),
+            "vntol" => out.vntol = out.vntol.min(positive()?),
+            "abstol" => out.abstol = out.abstol.min(positive()?),
+            // (A float to integer cast saturates.)
+            "itl1" => out.dc_max_iterations = out.dc_max_iterations.max(positive()? as usize),
+            "itl4" => out.tran_max_iterations = out.tran_max_iterations.max(positive()? as usize),
+            h if HARMLESS.contains(&h) => {}
+            _ => {
+                return Err(SimError::Unsupported(format!(
+                    ".options {name} is not supported, and ignoring it could change the answer"
+                )))
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{run, AnalysisResult};
+
+    fn applied(card: &str) -> Result<Options, SimError> {
+        let n = spice_netlist::parse(&format!("t\n.options {card}\n.end\n")).unwrap();
+        apply(&n.options, &Options::default())
+    }
+
+    #[test]
+    fn tolerances_only_tighten_and_caps_only_grow() {
+        let builtin = Options::default();
+        let loose = applied("reltol=1e-3 abstol=1n vntol=1m itl1=10 itl4=5").unwrap();
+        assert_eq!(loose.newton_tolerances(), builtin.newton_tolerances());
+        assert_eq!(loose.dc_max_iterations, builtin.dc_max_iterations);
+        assert_eq!(loose.tran_max_iterations, builtin.tran_max_iterations);
+        let tight = applied("reltol=1e-11 abstol=1e-18 vntol=1e-14 itl1=500 itl4=60").unwrap();
+        let t = tight.newton_tolerances();
+        assert_eq!((t.reltol, t.vntol, t.abstol), (1e-11, 1e-14, 1e-18));
+        assert_eq!(
+            (tight.dc_max_iterations, tight.tran_max_iterations),
+            (500, 60)
+        );
+    }
+
+    #[test]
+    fn unsupported_options_are_refused_by_name() {
+        for card in [
+            "temp=50",
+            "tnom=50",
+            "method=gear",
+            "gminsteps=0",
+            "scale=1u",
+            "rshunt=1e12",
+            "xyzzy",
+        ] {
+            let name = card.split('=').next().unwrap();
+            let e = applied(card).unwrap_err().to_string();
+            assert!(e.contains(&format!(".options {name} ")), "{card}: {e}");
+        }
+        for card in ["gmin=0", "gmin=-1n", "gmin", "gmin=big", "reltol=0"] {
+            assert!(applied(card).is_err(), "{card}");
+        }
+        assert!(applied("noacct trtol=7 pivtol=1e-13").is_ok());
+    }
+
+    #[test]
+    fn a_tighter_reltol_makes_a_transient_more_accurate() {
+        // An RC charging from 0 to 1 V; the exact answer is 1 - exp(-t / RC).
+        let error = |card: &str| {
+            let n = spice_netlist::parse(&format!(
+                "t\n{card}\nV1 in 0 PULSE(0 1 0 1n 1n 1 2)\nR1 in out 1k\nC1 out 0 1u\n\
+                 .tran 100u 5m\n.end\n"
+            ))
+            .unwrap();
+            match &run(&n).unwrap()[..] {
+                [AnalysisResult::Tran(w)] => {
+                    let exact = |t: f64| 1.0 - (-(t - 0.5e-9) / 1e-3).exp();
+                    let e = w
+                        .time
+                        .iter()
+                        .zip(&w.voltages["out"])
+                        .skip_while(|(t, _)| **t < 1e-6);
+                    e.map(|(t, v)| (v - exact(*t)).abs()).fold(0.0, f64::max)
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let (default, loose, tight) = (
+            error(""),
+            error(".options reltol=0.01"),
+            error(".options reltol=1e-7"),
+        );
+        assert_eq!(default, loose);
+        assert!(tight < default / 4.0, "{tight:e} vs {default:e}");
+    }
+
+    #[test]
+    fn gmin_reaches_every_junction_and_the_switches_default_roff() {
+        // 1 V in reverse across a junction whose own current is negligible:
+        // the current is gmin, times the junctions in parallel.
+        for (body, junctions) in [
+            ("D1 0 a dm\n.model dm D(IS=1e-30)", 1.0),
+            // The base-collector junction; the substrate one sees 1 V too.
+            ("Q1 a 0 0 qm\n.model qm NPN(IS=1e-30)", 2.0),
+            ("J1 a 0 a jm\n.model jm NJF(IS=1e-30 VTO=-0.1)", 2.0),
+            ("M1 a 0 0 0 mm\n.model mm NMOS(IS=1e-30 VTO=1)", 1.0),
+            ("S1 a 0 0 0 sm\n.model sm SW(VT=1)", 1.0),
+        ] {
+            for (card, gmin) in [("", 1e-12), (".options gmin=1n", 1e-9)] {
+                let src = format!("t\n{card}\nV1 a 0 1\n{body}\n.op\n.end\n");
+                match &run(&spice_netlist::parse(&src).unwrap()).unwrap()[..] {
+                    [AnalysisResult::Op(op)] => {
+                        let (i, want) = (-op.currents["v1"], junctions * gmin);
+                        assert!((i - want).abs() <= 1e-6 * want, "{body} {card}: {i:e}");
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+    }
+}

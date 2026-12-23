@@ -16,6 +16,9 @@
 //! wrong, and so is any analysis or device that isn't implemented yet: a
 //! netlist is never simulated with part of it ignored.
 //!
+//! A netlist's `.options` are honored, known to be harmless, or refused: see
+//! the `options` module.
+//!
 //! The analyses know no device by name: each element is a
 //! [`spice_devices::Device`], and what each device supports in each
 //! analysis is documented in its module in `spice-devices`. Implemented so
@@ -37,6 +40,7 @@ mod ac;
 mod circuit;
 mod initial;
 mod newton;
+mod options;
 mod sweep;
 mod table;
 mod tran;
@@ -178,6 +182,27 @@ pub struct Options {
     /// the step is cut (ngspice's `itl4` is 10; the convergence test here is
     /// much tighter).
     pub tran_max_iterations: usize,
+    /// The relative tolerance the netlist asks for (`.options reltol`).
+    /// Like the two below, it only ever tightens a built-in tolerance:
+    /// Newton-Raphson's (1e-9) and the transient's local truncation error's
+    /// (1e-6). The default asks for nothing.
+    pub reltol: f64,
+    /// The absolute voltage tolerance asked for (`.options vntol`), V.
+    pub vntol: f64,
+    /// The absolute current tolerance asked for (`.options abstol`), A.
+    pub abstol: f64,
+}
+
+impl Options {
+    /// Newton-Raphson's tolerances: the built-in ones, or tighter if asked.
+    fn newton_tolerances(&self) -> newton::Tolerances {
+        let t = newton::Tolerances::default();
+        newton::Tolerances {
+            reltol: t.reltol.min(self.reltol),
+            vntol: t.vntol.min(self.vntol),
+            abstol: t.abstol.min(self.abstol),
+        }
+    }
 }
 
 impl Default for Options {
@@ -185,6 +210,9 @@ impl Default for Options {
         Options {
             dc_max_iterations: 100,
             tran_max_iterations: 20,
+            reltol: f64::INFINITY,
+            vntol: f64::INFINITY,
+            abstol: f64::INFINITY,
         }
     }
 }
@@ -195,8 +223,10 @@ pub fn run(netlist: &Netlist) -> Result<Vec<AnalysisResult>, SimError> {
     run_with(netlist, &Options::default())
 }
 
-/// [`run`] with explicit [`Options`].
+/// [`run`] with explicit [`Options`], which the netlist's own `.options` can
+/// tighten or extend but not loosen.
 pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResult>, SimError> {
+    let options = &options::apply(&netlist.options, options)?;
     let circuit = Circuit::compile(netlist)?;
     netlist
         .analyses
@@ -273,6 +303,7 @@ pub(crate) fn dc_newton(
         max_iterations: options.dc_max_iterations,
         context,
         dc_hint: true,
+        tol: options.newton_tolerances(),
         damping: true,
     };
     match newton::solve(c, lin, x, eval, &params) {
@@ -521,6 +552,7 @@ mod tests {
         let d = spice_devices::Diode {
             is: 2.52e-9,
             n: 1.752,
+            gmin: spice_devices::GMIN,
         };
         assert!((d.eval(vj).0 - i).abs() <= 1e-9 * i, "{r:?}");
     }
@@ -719,7 +751,13 @@ mod tests {
                     .ac dec 1 1 10\n.end\n")
         .unwrap();
         let vd = shockley(2.0, 1e3, 1e-14, 1.0);
-        let gd = spice_devices::Diode { is: 1e-14, n: 1.0 }.eval(vd).1;
+        let gd = spice_devices::Diode {
+            is: 1e-14,
+            n: 1.0,
+            gmin: spice_devices::GMIN,
+        }
+        .eval(vd)
+        .1;
         let want = 1.0 / (1.0 + 1e3 * gd);
         for v in &s.voltages["a"] {
             assert!((v - want).norm() <= 1e-9 * want, "{v} vs {want}");

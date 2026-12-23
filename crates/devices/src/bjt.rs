@@ -117,6 +117,9 @@ pub struct BjtModel {
     pub rb: f64,
     pub rc: f64,
     pub re: f64,
+    /// The conductance across each junction, S: [`GMIN`] unless `.options
+    /// gmin` changes it.
+    pub gmin: f64,
 }
 
 /// The inverse of a value where 0 means infinite.
@@ -205,6 +208,7 @@ impl BjtModel {
             rb,
             rc,
             re,
+            gmin: GMIN,
         })
     }
 
@@ -228,15 +232,15 @@ impl BjtModel {
         } else {
             junction(self.ise, self.ne * vt, vbe)
         };
-        cben += GMIN * vbe;
-        gben += GMIN;
+        cben += self.gmin * vbe;
+        gben += self.gmin;
         let (mut cbcn, mut gbcn) = if self.isc == 0.0 {
             (0.0, 0.0)
         } else {
             junction(self.isc, self.nc * vt, vbc)
         };
-        cbcn += GMIN * vbc;
-        gbcn += GMIN;
+        cbcn += self.gmin * vbc;
+        gbcn += self.gmin;
 
         let q1 = 1.0 / (1.0 - self.inv_vaf * vbc - self.inv_var * vbe);
         let (qb, dqbdve, dqbdvc) = if self.inv_ikf == 0.0 && self.inv_ikr == 0.0 {
@@ -368,7 +372,10 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
             ),
         ));
     }
-    let model = BjtModel::from_model(m)?;
+    let model = BjtModel {
+        gmin: b.gmin(),
+        ..BjtModel::from_model(m)?
+    };
     let nodes = &e.card.nodes;
     let (c, base, em) = (b.node(&nodes[0]), b.node(&nodes[1]), b.node(&nodes[2]));
     Ok(Box::new(BjtDevice {
@@ -432,7 +439,7 @@ impl BjtDevice {
         out.push(Lin::G {
             a: self.s,
             b: self.substrate_contact(),
-            g: GMIN,
+            g: self.model.gmin,
         });
     }
 
@@ -491,7 +498,7 @@ impl Device for BjtDevice {
         // without it a substrate node connected to nothing else has an empty
         // row, and ngspice-42 stops with a singular matrix. 1e-12 S changes
         // nothing measurable where the node is connected.
-        ac::conductance(sys, ac.n, self.s, self.substrate_contact(), GMIN);
+        ac::conductance(sys, ac.n, self.s, self.substrate_contact(), self.model.gmin);
         let (vbe, vbc) = self.junctions(ac.x_op);
         let jac = self.model.eval(vbe, vbc).jacobian();
         let nodes = self.internal();

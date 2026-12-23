@@ -308,7 +308,11 @@ pub(crate) fn build_switch(
             ),
         ));
     }
-    let p = SwitchModel::from_model(m, flavor)?;
+    let mut p = SwitchModel::from_model(m, flavor)?;
+    if !m.params.iter().any(|(k, _)| k == "roff") {
+        // ngspice's default follows `.options gmin`.
+        p.roff = 1.0 / b.gmin();
+    }
     Ok(Box::new(SwitchDevice {
         name: e.name.clone(),
         line: e.line,

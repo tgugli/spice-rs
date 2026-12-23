@@ -185,6 +185,9 @@ pub struct Mos1 {
     pub is: f64,
     /// Thermal voltage, V.
     pub vt: f64,
+    /// The conductance across each bulk junction, S: [`GMIN`] unless
+    /// `.options gmin` changes it.
+    pub gmin: f64,
 }
 
 /// The channel and junctions evaluated at one bias point, in the NMOS frame
@@ -223,6 +226,7 @@ impl Mos1 {
             lambda: m.lambda,
             is: m.is,
             vt: crate::thermal_voltage(),
+            gmin: GMIN,
         }
     }
 
@@ -236,10 +240,13 @@ impl Mos1 {
     /// positive), as ngspice evaluates them.
     pub fn junction(&self, v: f64) -> (f64, f64) {
         if v <= -3.0 * self.vt {
-            (GMIN * v - self.is, GMIN)
+            (self.gmin * v - self.is, self.gmin)
         } else {
             let e = (v / self.vt).min(MAX_EXP_ARG).exp();
-            (self.is * (e - 1.0) + GMIN * v, self.is * e / self.vt + GMIN)
+            (
+                self.is * (e - 1.0) + self.gmin * v,
+                self.is * e / self.vt + self.gmin,
+            )
         }
     }
 
@@ -497,7 +504,10 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         b: node(3),
         dp: d,
         sp: s,
-        model: Mos1::new(&p, l, w),
+        model: Mos1 {
+            gmin: b.gmin(),
+            ..Mos1::new(&p, l, w)
+        },
         rd: p.rd,
         rs: p.rs,
         ic: card.ic.clone(),
