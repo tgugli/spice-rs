@@ -450,6 +450,23 @@ impl Expr {
         });
     }
 
+    /// The nodes of its `v(...)`s, ground included.
+    pub fn nodes(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut todo = vec![self];
+        while let Some(e) = todo.pop() {
+            match e {
+                Expr::Num(_) | Expr::Name(_) | Expr::Current(_) => {}
+                Expr::Voltage(a, b) => out.extend(std::iter::once(a).chain(b).map(String::as_str)),
+                Expr::Neg(a) | Expr::Not(a) | Expr::Table(a, _) => todo.push(a),
+                Expr::Binary(_, a, b) => todo.extend([&**a, &**b]),
+                Expr::Cond(c, a, b) => todo.extend([&**c, &**a, &**b]),
+                Expr::Call(_, args) => todo.extend(args),
+            }
+        }
+        out
+    }
+
     fn visit_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
         f(self);
         match self {

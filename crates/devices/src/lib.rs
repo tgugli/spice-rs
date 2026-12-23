@@ -9,7 +9,8 @@
 //!   [`vccs`] (G), [`cccs`] (F), [`ccvs`] (H), [`mutual`] (K), [`vswitch`]
 //!   (S, `.model SW`), [`cswitch`] (W, `.model CSW`), [`jfet`] (J,
 //!   `.model NJF/PJF`), [`mosfet`] (M, `.model NMOS/PMOS`), [`bjt`] (Q,
-//!   `.model NPN/PNP`).
+//!   `.model NPN/PNP`), [`behavioral`] (B, and the expression forms of E, F,
+//!   G and H).
 //!
 //! Node arguments are unknown indices, with `None` for ground; branch
 //! arguments are the index of a branch-current unknown.
@@ -32,6 +33,7 @@ pub mod resistor;
 pub mod vsource;
 mod waveform;
 
+pub mod behavioral;
 pub mod bjt;
 pub mod cccs;
 pub mod ccvs;

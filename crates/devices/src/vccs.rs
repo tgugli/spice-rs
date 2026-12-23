@@ -2,8 +2,8 @@
 //!
 //! Supported input: four nodes and a transconductance in siemens (any real
 //! number, including zero and negative values). No parameters or flags;
-//! ngspice's `POLY`, `VALUE=` and `TABLE` forms and its `m` multiplier are
-//! not supported.
+//! ngspice's `m` multiplier is not supported. The `POLY`, `VALUE=` and `TABLE`
+//! forms are in [`crate::behavioral`].
 //!
 //! It drives `gm (v(nc+) - v(nc-))` from `n+`, through the source, to `n-`,
 //! as in ngspice: `G1 0 out in 0 1m` pushes 1 mA per volt of `v(in)` into
