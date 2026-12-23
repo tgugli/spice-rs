@@ -202,6 +202,27 @@ fn noise_of_a_resistor_is_at_its_own_temperature() {
 }
 
 #[test]
+fn noise_through_lines() {
+    let kt4 = 4.0 * BOLTZMANN * (273.15 + 77.0);
+    // At a low frequency the far end sees all of the resistance.
+    for (line, ohms) in [
+        ("U1 b c 0 um L=1m\n.model um URC(RPERL=1meg CPERL=1n)", 2e3),
+        ("T1 b 0 c 0 Z0=50 TD=1n", 1e3),
+        ("O1 b 0 c 0 om\n.model om LTRA(L=1u C=1n LEN=1)", 1e3),
+    ] {
+        let n = noise(&format!(
+            "V1 a 0 1\nR1 a b 1k\n{line}\n.options temp=77\n.noise v(c) V1 lin 1 1 1"
+        ));
+        close(n.output[0], (kt4 * ohms).sqrt(), 1e-9);
+    }
+    error(
+        "V1 a 0 1\nR1 a b 1k\nO1 b 0 c 0 om\n.model om LTRA(R=1 L=1u C=1n LEN=1)\n\
+         .noise v(c) V1 lin 1 1 1",
+        "noise of o1 is not supported",
+    );
+}
+
+#[test]
 fn device_noise_by_hand() {
     device_noise_at("", T_NOMINAL);
     // The parameters are the ones at 100 C, so only the noise changes.
@@ -356,6 +377,19 @@ fn pz_of_a_long_ladder() {
         .collect();
     roots(&p.poles, &want);
     roots(&p.zeros, &[]);
+}
+
+#[test]
+fn pz_refuses_a_line_however_short() {
+    for line in [
+        "T1 b 0 c 0 Z0=50 TD=1p",
+        "O1 b 0 c 0 om\n.model om LTRA(R=1 C=1p LEN=1u)",
+    ] {
+        error(
+            &format!("V1 a 0 AC 1\nR1 a b 1k\n{line}\nC1 c 0 1u\n.pz a 0 c 0 vol pz"),
+            "is a transmission line",
+        );
+    }
 }
 
 #[test]

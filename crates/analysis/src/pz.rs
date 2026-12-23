@@ -94,6 +94,14 @@ pub(crate) fn run(
                 )));
             }
         }
+        if d.delayed().is_some() {
+            // Checked by name: a short delay's stamps are proportional to
+            // frequency to within rounding at the frequencies below.
+            return Err(error(format!(
+                "{} is a transmission line, which has no finite set of poles",
+                e.name
+            )));
+        }
         let stamps = |omega: f64| {
             let mut sys = System::new(2 * n);
             d.load_ac(&mut sys, &l.ac(i, omega));
