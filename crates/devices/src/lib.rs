@@ -25,6 +25,7 @@
 //! of twice the size; see there.
 
 pub mod device;
+pub mod noise;
 pub mod registry;
 pub mod temperature;
 
@@ -58,6 +59,8 @@ pub use device::{
 };
 pub use diode::{thermal_voltage, Diode, BOLTZMANN, CHARGE, GMIN, T_NOMINAL};
 pub use temperature::{Temps, ZERO_CELSIUS};
+
+pub use noise::NoiseSource;
 
 use spice_mna::System;
 

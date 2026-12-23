@@ -31,14 +31,16 @@
 //!   linear conductance.
 //! - AC: the junction's small-signal conductance at the operating point,
 //!   and the series resistance. No junction capacitance yet.
+//! - Noise: shot noise of the junction current, `2 q |i|`, and thermal
+//!   noise of `RS`. No flicker noise (`KF`, `AF`).
 //! - Transient: as at DC, at each time point, starting from the last
 //!   accepted point. No charge storage yet.
 
 use crate::device::{at_terminal, pnjlim, voltage, Extras};
 use crate::temperature::{kelvin, Temps};
 use crate::{
-    ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step,
-    Tran, Unknowns,
+    ac, noise, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource,
+    Nonlinear, Reactive, Step, Tran, Unknowns,
 };
 use spice_mna::System;
 use spice_netlist::{Element, Model};
@@ -310,6 +312,20 @@ impl Device for DiodeDevice {
             ac::conductance(sys, ac.n, self.anode, self.junction, 1.0 / self.rs);
         }
         ac::conductance(sys, ac.n, self.junction, self.cathode, gd);
+    }
+
+    fn noise(&self, ac: &Ac) -> Option<Vec<NoiseSource>> {
+        let (i, _) = self.model.eval(self.vj(ac.x_op));
+        let mut out = vec![noise::shot(self.junction, self.cathode, i)];
+        if self.rs > 0.0 {
+            out.push(noise::thermal(
+                self.anode,
+                self.junction,
+                1.0 / self.rs,
+                self.model.vt,
+            ));
+        }
+        Some(out)
     }
 
     fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {

@@ -18,11 +18,12 @@
 //! - DC: the resistance `RPERL L` from end to end.
 //! - AC and transient: the ladder's resistors and capacitors. Each
 //!   capacitor's voltage is a state variable.
+//! - Noise: the ladder's resistors', at the circuit's temperature.
 
 use crate::device::{voltage, Extras};
 use crate::{
-    ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Quantity,
-    Reactive, Step, Tran, Unknowns,
+    ac, noise, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource,
+    Nonlinear, Quantity, Reactive, Step, Tran, Unknowns,
 };
 use spice_mna::System;
 use spice_netlist::{Element, Model};
@@ -99,6 +100,8 @@ pub struct Urc {
     farads: Vec<f64>,
     /// The inner nodes from the first end to the second, set in `bind`.
     inner: Vec<Node>,
+    /// Thermal voltage at the circuit's temperature, V.
+    vt: f64,
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
@@ -141,6 +144,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
             .map(|i| c1 * k.powi(depth(i, 2 * n - 1)))
             .collect(),
         inner: Vec::new(),
+        vt: b.thermal_voltage(),
     }))
 }
 
@@ -190,6 +194,14 @@ impl Device for Urc {
         for (p, c) in self.inner.iter().zip(&self.farads) {
             ac::susceptance(sys, a.n, *p, self.reference, a.omega * c);
         }
+    }
+
+    fn noise(&self, _: &Ac) -> Option<Vec<NoiseSource>> {
+        Some(
+            self.resistors()
+                .map(|(a, b, g)| noise::thermal(a, b, g, self.vt))
+                .collect(),
+        )
     }
 
     fn breakpoints(&self, _tran: &Tran) -> Result<Vec<f64>, DeviceError> {

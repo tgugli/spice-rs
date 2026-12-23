@@ -14,9 +14,10 @@
 //!   and `n-`.
 //! - AC: the same real transconductance in the real and imaginary halves.
 
-use crate::device::Extras;
+use crate::device::{voltage, Extras};
 use crate::{
-    ac, Ac, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step, Tran,
+    ac, Ac, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource, Nonlinear, Reactive,
+    Step, Tran,
 };
 use spice_mna::System;
 use spice_netlist::Element;
@@ -26,7 +27,10 @@ pub struct Vccs {
     n: Node,
     cp: Node,
     cn: Node,
+    /// All copies together.
     gm: f64,
+    /// The number of copies.
+    m: f64,
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
@@ -40,6 +44,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         cp: node(2),
         cn: node(3),
         gm: m * e.card.values[0],
+        m,
     }))
 }
 
@@ -77,6 +82,15 @@ impl Device for Vccs {
             sys.add_group(half(a.n, self.p), &[(cp, gm), (cn, -gm)]);
             sys.add_group(half(a.n, self.n), &[(cp, -gm), (cn, gm)]);
         }
+    }
+
+    fn noise(&self, _: &Ac) -> Option<Vec<NoiseSource>> {
+        Some(Vec::new())
+    }
+
+    fn value_derivative(&self, x: &[f64]) -> Option<Vec<(Node, f64)>> {
+        let v = self.m * voltage(x, self.cp, self.cn);
+        Some(vec![(self.p, v), (self.n, -v)])
     }
 
     fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {

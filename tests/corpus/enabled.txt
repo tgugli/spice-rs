@@ -64,6 +64,11 @@ meas_ac
 meas_dc
 meas_tran
 
+# Phase 7.
+noise
+pz
+sens
+
 # Phase 8.
 semi_rc
 tline

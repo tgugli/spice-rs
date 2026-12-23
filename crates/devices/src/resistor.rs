@@ -19,11 +19,13 @@
 //!
 //! - DC and transient: a conductance `1 / R`.
 //! - AC: the same real conductance.
+//! - Noise: thermal, `4 k T / R`.
 
-use crate::device::Extras;
+use crate::device::{voltage, Extras};
 use crate::temperature::kelvin;
 use crate::{
-    ac, Ac, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step, Tran,
+    ac, noise, Ac, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource, Nonlinear,
+    Reactive, Step, Tran,
 };
 use spice_mna::System;
 use spice_netlist::{Element, Model};
@@ -31,7 +33,12 @@ use spice_netlist::{Element, Model};
 pub struct Resistor {
     a: Node,
     b: Node,
+    /// At its temperature, all copies together.
     ohms: f64,
+    /// The value on its line, or the one its model gives it.
+    nominal: f64,
+    /// Thermal voltage at its temperature, V.
+    vt: f64,
 }
 
 /// `.model <name> R(...)`, with ngspice's defaults.
@@ -126,7 +133,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         (a, b) => a.or(b).or(model.map(|p| p.tc1)).unwrap_or(0.0),
     };
     let tc2 = x.take("tc2").or(model.map(|p| p.tc2)).unwrap_or(0.0);
-    let ohms = match (e.card.values.first(), model) {
+    let nominal = match (e.card.values.first(), model) {
         (Some(0.0), _) => return refuse("it has zero resistance".into()),
         // A given resistance is used as it is: the size doesn't matter.
         (Some(r), Some(_)) => {
@@ -162,11 +169,12 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
              factor of {factor:e})"
         ));
     }
-    let ohms = ohms * factor;
     Ok(Box::new(Resistor {
         a: b.node(&e.card.nodes[0]),
         b: b.node(&e.card.nodes[1]),
-        ohms: ohms / m,
+        ohms: nominal * factor / m,
+        nominal,
+        vt: temps.vt(),
     }))
 }
 
@@ -192,6 +200,22 @@ impl Device for Resistor {
 
     fn load_ac(&self, sys: &mut System, ac: &Ac) {
         ac::conductance(sys, ac.n, self.a, self.b, 1.0 / self.ohms);
+    }
+
+    fn noise(&self, _: &Ac) -> Option<Vec<NoiseSource>> {
+        Some(vec![noise::thermal(
+            self.a,
+            self.b,
+            1.0 / self.ohms,
+            self.vt,
+        )])
+    }
+
+    fn value_derivative(&self, x: &[f64]) -> Option<Vec<(Node, f64)>> {
+        // i = v / ohms, with ohms proportional to the nominal value R, so
+        // di/dR = -v / (ohms R).
+        let d = -voltage(x, self.a, self.b) / (self.ohms * self.nominal);
+        Some(vec![(self.a, d), (self.b, -d)])
     }
 
     fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {

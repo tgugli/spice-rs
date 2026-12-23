@@ -30,8 +30,8 @@
 
 use crate::device::reject_extras;
 use crate::{
-    Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Nonlinear, Quantity, Reactive, Step,
-    Tran,
+    Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, NoiseSource, Nonlinear, Quantity,
+    Reactive, Step, Tran,
 };
 use spice_mna::System;
 use spice_netlist::{Element, Netlist};
@@ -279,6 +279,10 @@ impl Device for Mutual {
             sys.add(Some(row), Some(other + n), wm);
             sys.add(Some(row + n), Some(other), -wm);
         }
+    }
+
+    fn noise(&self, _: &Ac) -> Option<Vec<NoiseSource>> {
+        Some(Vec::new())
     }
 
     fn breakpoints(&self, _tran: &Tran) -> Result<Vec<f64>, DeviceError> {

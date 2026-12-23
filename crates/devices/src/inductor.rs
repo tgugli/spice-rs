@@ -14,8 +14,8 @@
 
 use crate::device::{voltage, Extras};
 use crate::{
-    ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Quantity,
-    Reactive, Step, Tran, Unknowns,
+    ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource, Nonlinear,
+    Quantity, Reactive, Step, Tran, Unknowns,
 };
 use spice_mna::System;
 use spice_netlist::Element;
@@ -87,6 +87,10 @@ impl Device for Inductor {
         // Re: vr(a) - vr(b) + ωL ii = 0;  Im: vi(a) - vi(b) - ωL ir = 0.
         sys.add(Some(k), Some(k + n), wl);
         sys.add(Some(k + n), Some(k), -wl);
+    }
+
+    fn noise(&self, _: &Ac) -> Option<Vec<NoiseSource>> {
+        Some(Vec::new())
     }
 
     fn breakpoints(&self, _tran: &Tran) -> Result<Vec<f64>, DeviceError> {

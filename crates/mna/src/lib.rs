@@ -30,6 +30,8 @@
 //! The dense [`Lu`] is kept as a reference: the tests run the same checks
 //! on top of it and compare the two factorizations.
 
+pub mod pencil;
+
 use std::cell::RefCell;
 use std::fmt;
 use std::sync::OnceLock;
@@ -271,6 +273,15 @@ impl System {
         self.dense.get_or_init(|| self.assemble().to_dense())
     }
 
+    /// The assembled matrix's entries, as (row, column, value), by column
+    /// and then row. Entries that were stamped but are zero are included.
+    pub fn entries(&self) -> Vec<(usize, usize, f64)> {
+        let a = self.assemble();
+        (0..self.n)
+            .flat_map(|c| a.col(c).map(move |(r, v)| (r, c, v)).collect::<Vec<_>>())
+            .collect()
+    }
+
     /// The assembled right-hand side.
     pub fn rhs(&self) -> &[f64] {
         &self.rhs
@@ -305,6 +316,30 @@ impl System {
         if let Some(r) = r {
             self.rhs[r] += v;
             self.rhs_terms.push((r, v));
+        }
+    }
+
+    /// Make the right-hand side zero, as if nothing had been stamped there.
+    pub fn clear_rhs(&mut self) {
+        self.rhs.fill(0.0);
+        self.rhs_terms.clear();
+    }
+
+    /// Add the transpose of `other`'s matrix; its right-hand side is
+    /// ignored. The terms that land in one equation become one group, so
+    /// `other` should hold a single device's stamps (see
+    /// [`System::add_group`]).
+    ///
+    /// # Panics
+    ///
+    /// If the sizes differ.
+    pub fn add_transposed(&mut self, other: &System) {
+        assert_eq!(self.n, other.n, "systems of different sizes");
+        let mut terms: Vec<&Term> = other.terms.iter().collect();
+        terms.sort_by_key(|t| t.col);
+        for group in terms.chunk_by(|a, b| a.col == b.col) {
+            let row: Vec<_> = group.iter().map(|t| (Some(t.row), t.val)).collect();
+            self.add_group(Some(group[0].col), &row);
         }
     }
 

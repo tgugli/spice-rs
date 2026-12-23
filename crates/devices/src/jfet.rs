@@ -63,14 +63,16 @@
 //!   ([`pnjlim`](crate::device::pnjlim), [`fetlim`]); `RD` and `RS` are linear conductances.
 //! - AC: the small-signal conductances and transconductance at the
 //!   operating point. No gate capacitance yet.
+//! - Noise: channel thermal noise, `4 k T (2/3) |gm|`, and thermal noise
+//!   of `RD` and `RS`. No flicker noise (`KF`, `AF`).
 //! - Transient: as at DC, at each time point, starting from the last
 //!   accepted point. No charge storage yet.
 
 use crate::device::{at_terminal, pnjlim, voltage, Extras};
 use crate::temperature::{kelvin, Temps};
 use crate::{
-    ac, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear,
-    Reactive, Step, Tran, Unknowns, GMIN,
+    ac, noise, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node,
+    NoiseSource, Nonlinear, Reactive, Step, Tran, Unknowns, GMIN,
 };
 use spice_mna::System;
 use spice_netlist::{Element, Model};
@@ -455,6 +457,8 @@ pub struct JfetDevice {
     gdpr: f64,
     /// Conductance of `RS` (times area), S; 0 for none.
     gspr: f64,
+    /// Thermal voltage at its temperature, V.
+    vt: f64,
     /// `ic=`: vds, vgs, V, as many as are given.
     ic: Vec<f64>,
 }
@@ -498,6 +502,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         },
         gdpr: conductance(jm.rd),
         gspr: conductance(jm.rs),
+        vt: jm.vt,
         ic: e.card.ic.clone(),
     }))
 }
@@ -597,6 +602,21 @@ impl Device for JfetDevice {
         let op = self.fet.eval(vgs, vgd);
         self.stamp_matrix(sys, &op, |k| k);
         self.stamp_matrix(sys, &op, |k| ac::im(ac.n, k));
+    }
+
+    fn noise(&self, ac: &Ac) -> Option<Vec<NoiseSource>> {
+        let (vgs, vgd) = self.vgs_vgd(ac.x_op);
+        let (_, gm, _) = self.fet.channel(vgs, vgd);
+        let mut out = vec![noise::thermal(self.dp, self.sp, 2.0 / 3.0 * gm, self.vt)];
+        for (a, b, g) in [
+            (self.drain, self.dp, self.gdpr),
+            (self.source, self.sp, self.gspr),
+        ] {
+            if g > 0.0 {
+                out.push(noise::thermal(a, b, g, self.vt));
+            }
+        }
+        Some(out)
     }
 
     fn breakpoints(&self, _tran: &Tran) -> Result<Vec<f64>, DeviceError> {

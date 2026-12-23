@@ -20,8 +20,8 @@
 use crate::device::reject_extras;
 use crate::waveform::{dc_mode_value, phasor, Wave};
 use crate::{
-    ac, Ac, Bind, Build, Corner, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive,
-    Step, Tran, Unknowns,
+    ac, Ac, Bind, Build, Corner, Dc, Device, DeviceError, History, Lin, Node, NoiseSource,
+    Nonlinear, Reactive, Step, Tran, Unknowns,
 };
 use spice_mna::System;
 use spice_netlist::{Element, SourceSpec};
@@ -92,6 +92,14 @@ impl Device for VoltageSource {
         if im != 0.0 {
             sys.add_rhs(Some(k + n), im);
         }
+    }
+
+    fn noise(&self, _: &Ac) -> Option<Vec<NoiseSource>> {
+        Some(Vec::new())
+    }
+
+    fn value_derivative(&self, _: &[f64]) -> Option<Vec<(Node, f64)>> {
+        Some(vec![(Some(self.k), -1.0)])
     }
 
     fn breakpoints(&self, tran: &Tran) -> Result<Vec<f64>, DeviceError> {

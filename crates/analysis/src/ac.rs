@@ -7,22 +7,14 @@
 //! accuracy checks as a DC solve, and a refused solve at any frequency fails
 //! the whole sweep.
 
-use crate::circuit::{solve_error, Circuit};
+use crate::linear::Linearized;
 use crate::{AcSweep, SimError};
 use num_complex::Complex64;
-use spice_devices::Ac;
-use spice_mna::System;
 
-/// The AC sweep of `c` linearized at operating point `x_op`, where the
-/// nonlinear devices' evaluation points are `eval_op`.
-pub(crate) fn sweep(
-    c: &Circuit,
-    x_op: &[f64],
-    eval_op: &[f64],
-    freqs: Vec<f64>,
-) -> Result<AcSweep, SimError> {
-    let n = c.u.len();
-    if n == 0 {
+/// The AC sweep of a linearized circuit at `freqs`, in Hz.
+pub(crate) fn sweep(l: &Linearized, freqs: Vec<f64>) -> Result<AcSweep, SimError> {
+    let c = l.c;
+    if c.u.len() == 0 {
         // Nothing but ground: nothing to report, as for an operating point.
         return Ok(AcSweep {
             freq: freqs,
@@ -31,40 +23,11 @@ pub(crate) fn sweep(
     }
     let mut solutions = Vec::with_capacity(freqs.len());
     for &f in &freqs {
-        let omega = 2.0 * std::f64::consts::PI * f;
-        let mut sys = System::new(2 * n);
-        for (d, slot) in c.devices.iter().zip(&c.slots) {
-            let ac = Ac {
-                n,
-                omega,
-                x_op,
-                eval_op: &eval_op[slot.eval.clone()],
-            };
-            d.load_ac(&mut sys, &ac);
-        }
-        let x = spice_mna::solve(&sys)
-            .map_err(|e| {
-                // Unknown k + n is the imaginary part of unknown k.
-                let e = match e {
-                    spice_mna::SolveError::Singular { index } => {
-                        spice_mna::SolveError::Singular { index: index % n }
-                    }
-                    spice_mna::SolveError::NonFinite { row } => {
-                        spice_mna::SolveError::NonFinite { row: row % n }
-                    }
-                    other => other,
-                };
-                solve_error(e, &c.u, &format!("in the AC analysis at {f:e} Hz"), false)
-            })?
-            .x;
-        solutions.push(x);
+        let sys = l.system(2.0 * std::f64::consts::PI * f);
+        solutions.push(l.solve(&sys, &format!("in the AC analysis at {f:e} Hz"))?);
     }
-    let at = |k: usize| -> Vec<Complex64> {
-        solutions
-            .iter()
-            .map(|x| Complex64::new(x[k], x[k + n]))
-            .collect()
-    };
+    let at =
+        |k: usize| -> Vec<Complex64> { solutions.iter().map(|x| l.value(x, Some(k))).collect() };
     Ok(AcSweep {
         voltages: c
             .u

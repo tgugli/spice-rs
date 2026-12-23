@@ -40,8 +40,8 @@ use crate::device::Extras;
 use crate::line::Ports;
 use crate::tline::needs_past;
 use crate::{
-    Ac, Bind, Build, Dc, Delayed, Device, DeviceError, History, Lin, Nonlinear, Past, Reactive,
-    Step, Tran, Unknowns,
+    Ac, Bind, Build, Dc, Delayed, Device, DeviceError, History, Lin, NoiseSource, Nonlinear, Past,
+    Reactive, Step, Tran, Unknowns,
 };
 use num_complex::Complex64;
 use spice_mna::System;
@@ -182,6 +182,12 @@ impl Device for Ltra {
             Complex64::new(g, ac.omega * c),
         );
         self.ports.ac(sys, ac.n, z, y, self.line.scale());
+    }
+
+    /// A lossless line makes no noise. A lossy one's, spread along its
+    /// length, is not supported.
+    fn noise(&self, _: &Ac) -> Option<Vec<NoiseSource>> {
+        (self.line.r == 0.0 && self.line.g == 0.0).then(Vec::new)
     }
 
     fn breakpoints(&self, _tran: &Tran) -> Result<Vec<f64>, DeviceError> {
