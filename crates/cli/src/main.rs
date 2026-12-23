@@ -357,8 +357,10 @@ fn write_results(results: &[AnalysisResult], out: impl Write) -> Result<(), Stri
 }
 
 fn run(path: &str, options: &Options) -> Result<(), String> {
-    let src = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let netlist = spice_netlist::parse(&src).map_err(|e| format!("{path}:{e}"))?;
+    let netlist = spice_netlist::parse_file(path.as_ref()).map_err(|e| match e.line {
+        0 => e.message,
+        _ => format!("{path}:{e}"),
+    })?;
     if netlist.analyses.is_empty() {
         eprintln!("spice-rs: {path}: no analysis cards (.op, .dc, .tran, .ac); nothing to do");
     }

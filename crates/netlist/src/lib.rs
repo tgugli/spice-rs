@@ -1,9 +1,16 @@
 //! Netlist parser: SPICE netlist text to a circuit description, values in SI units.
 //!
-//! The first line of a netlist is its title. Lines starting with `*` are
-//! comments, and a line starting with `+` continues the previous line.
+//! The first line of a netlist is its title. Comments, continuation lines and
+//! the files `.include` and `.lib` read are described in the `source`
+//! module; `.param`, `.func`, `.subckt` and `.global`, and where each name is
+//! visible, in the `scope` module; and the expressions they take in
+//! [`expr`]. An expression in `{}` or `''` can stand for any number.
 //! Element and node names are case-insensitive and are stored in lowercase.
 //! Node `0` (alias `gnd`) is ground, and is stored as [`GROUND`].
+//!
+//! The result is flat: each `X` instance is replaced by its subcircuit's
+//! elements, named as ngspice names them. Element `r1` in instance `x1` is
+//! `r.x1.r1`, and node `mid` is `x1.mid`.
 //!
 //! The parser knows the syntax of a netlist, not what its devices mean:
 //! - each element line becomes a generic [`Card`] (nodes, referenced element
@@ -41,13 +48,19 @@ pub mod behavioral;
 pub mod expr;
 pub mod layout;
 pub mod measure;
+mod scope;
 pub mod smallsignal;
+mod source;
 
 pub use smallsignal::{Noise, Output, PoleZero, Sensitivity, TransferFunction};
 
+use scope::{Item, Line, Scope};
+use source::Loader;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+
+pub use source::Included;
 
 use measure::{Fourier, Measure};
 
@@ -87,6 +100,9 @@ pub struct Netlist {
     /// is `.temp`'s if there is one (as in ngspice, wherever it stands). Which
     /// ones are supported is up to the analyses, which refuse the rest.
     pub options: BTreeMap<String, OptionValue>,
+    /// The files `.include` and `.lib` read. Lines are numbered through all
+    /// of them: see [`Netlist::place`].
+    pub included: Vec<Included>,
 }
 
 /// The value of one `.options` entry.
@@ -101,6 +117,13 @@ pub enum OptionValue {
 }
 
 impl Netlist {
+    /// `line` and `message` for a reader: a `line` of an included file
+    /// becomes the line of the netlist that includes it, and the message
+    /// says which line of which file it is.
+    pub fn place(&self, line: usize, message: String) -> (usize, String) {
+        source::place(&self.included, line, message)
+    }
+
     /// The element named `name` (lowercase), if any.
     pub fn element(&self, name: &str) -> Option<&Element> {
         self.elements.iter().find(|e| e.name == name)
@@ -112,7 +135,7 @@ impl Netlist {
 pub struct Element {
     /// Lowercase name, including its type letter (`r1`, `v1`).
     pub name: String,
-    /// The 1-based line the element starts on.
+    /// The line the element starts on, from 1 (see [`Netlist::place`]).
     pub line: usize,
     pub card: Card,
 }
@@ -179,7 +202,7 @@ pub struct Model {
     pub kind: String,
     /// Parameters in netlist order, keys lowercase. Keys are unique.
     pub params: Vec<(String, f64)>,
-    /// The 1-based line of the `.model` card.
+    /// The line of the `.model` card, from 1 (see [`Netlist::place`]).
     pub line: usize,
 }
 
@@ -575,16 +598,18 @@ fn parse_value_at(s: &str, line: usize) -> Result<f64, ParseError> {
 // ------------------------------------------------------------------ tokens
 
 /// A token of an element or card: a word, or the punctuation of
-/// `PULSE(...)` and `D(IS=...)`. Commas are separators, like whitespace.
+/// `PULSE(...)` and `D(IS=...)`, or an expression in `{}` or `''`, as
+/// written. Commas are separators, like whitespace.
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     Word(String),
+    Expr(String),
     Open,
     Close,
     Eq,
 }
 
-fn tokenize(text: &str) -> Vec<Tok> {
+fn tokenize(text: &str, line: usize) -> Result<Vec<Tok>, ParseError> {
     let mut out = Vec::new();
     let mut word = String::new();
     let flush = |word: &mut String, out: &mut Vec<Tok>| {
@@ -592,7 +617,9 @@ fn tokenize(text: &str) -> Vec<Tok> {
             out.push(Tok::Word(std::mem::take(word)));
         }
     };
-    for c in text.chars() {
+    let separate = |c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '=');
+    let mut chars = text.char_indices();
+    while let Some((i, c)) = chars.next() {
         match c {
             '(' | ')' | '=' => {
                 flush(&mut word, &mut out);
@@ -602,18 +629,39 @@ fn tokenize(text: &str) -> Vec<Tok> {
                     _ => Tok::Eq,
                 });
             }
-            c if c.is_whitespace() || c == ',' => flush(&mut word, &mut out),
+            '{' | '\'' => {
+                let mut depth = 1;
+                let end = chars.find(|&(_, d)| {
+                    match (c, d) {
+                        ('{', '{') => depth += 1,
+                        ('{', '}') | ('\'', '\'') => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                });
+                let Some((end, _)) = end else {
+                    return err(line, format!("{c} is missing its partner"));
+                };
+                // `{r}k` would read as a suffix, and isn't one in ngspice.
+                let glued = |c: Option<char>| c.is_some_and(|c| !separate(c));
+                if !word.is_empty() || glued(text[end + 1..].chars().next()) {
+                    return err(line, format!("{} must stand on its own", &text[i..=end]));
+                }
+                out.push(Tok::Expr(text[i + 1..end].to_owned()));
+            }
+            c if separate(c) => flush(&mut word, &mut out),
             c => word.push(c.to_ascii_lowercase()),
         }
     }
     flush(&mut word, &mut out);
-    out
+    Ok(out)
 }
 
 fn describe(t: Option<&Tok>) -> String {
     match t {
         None => "end of line".into(),
         Some(Tok::Word(w)) => format!("{w:?}"),
+        Some(Tok::Expr(e)) => format!("{{{e}}}"),
         Some(Tok::Open) => "\"(\"".into(),
         Some(Tok::Close) => "\")\"".into(),
         Some(Tok::Eq) => "\"=\"".into(),
@@ -729,16 +777,8 @@ fn is_number(w: &str) -> bool {
 
 // ---------------------------------------------------------------- statements
 
-/// A logical line: its first physical line number and its text, with
-/// continuation lines joined.
-struct Statement {
-    line: usize,
-    text: String,
-}
-
 enum Parsed {
     Element(Box<Element>),
-    Model(String, Model),
     Options(Vec<(String, OptionValue)>),
     Temp(f64),
     Analysis(Analysis),
@@ -746,16 +786,22 @@ enum Parsed {
     Nodesets(Vec<NodeVoltage>),
     Measure(Box<Measure>),
     Fourier(Fourier),
-    End,
 }
 
 fn cursor<'a>(toks: &'a [Tok], line: usize) -> Cursor<'a> {
     Cursor { toks, pos: 0, line }
 }
 
-fn parse_statement(st: &Statement, models: &BTreeMap<String, Model>) -> Result<Parsed, ParseError> {
-    let toks = tokenize(&st.text);
-    let mut c = cursor(&toks, st.line);
+/// Parse an element, `.options` or analysis card from its tokens, every
+/// expression among them already replaced by its value, in `scope`. `text` is
+/// the statement as written, for a line the `behavioral` module reads.
+fn parse_statement(
+    toks: &[Tok],
+    line: usize,
+    text: Option<&str>,
+    scope: &Scope,
+) -> Result<Parsed, ParseError> {
+    let mut c = cursor(toks, line);
     let first = c.word("an element or card")?;
     if let Some(card) = first.strip_prefix('.') {
         return parse_card(card, &mut c);
@@ -763,25 +809,20 @@ fn parse_statement(st: &Statement, models: &BTreeMap<String, Model>) -> Result<P
     let name = first.to_owned();
     let letter = name.chars().next().unwrap_or_default();
     let Some(layout) = layout::layout(letter) else {
-        return err(st.line, format!("unsupported element type {letter:?}"));
+        return err(line, format!("unsupported element type {letter:?}"));
     };
-    let card = if behavioral::is_behavioral(letter, &st.text) {
-        behavioral::parse(letter, &st.text, &mut c)?
-    } else {
-        parse_element(&mut c, &layout, models)?
+    let card = match text {
+        Some(text) => behavioral::parse(letter, text, &mut c, scope)?,
+        None => parse_element(&mut c, &layout, &|w| scope.model(w).is_some())?,
     };
-    Ok(Parsed::Element(Box::new(Element {
-        name,
-        line: st.line,
-        card,
-    })))
+    Ok(Parsed::Element(Box::new(Element { name, line, card })))
 }
 
 /// The rest of an element line, after its name, as `layout` says.
 fn parse_element(
     c: &mut Cursor,
     layout: &layout::Layout,
-    models: &BTreeMap<String, Model>,
+    is_model: &dyn Fn(&str) -> bool,
 ) -> Result<Card, ParseError> {
     let mut card = Card::default();
     for what in layout.nodes {
@@ -791,7 +832,7 @@ fn parse_element(
         // The extra node is there when the next word isn't a model but the
         // one after it is (so a model can't be mistaken for a node).
         let next_is_model = |k: usize| match c.toks.get(c.pos + k) {
-            Some(Tok::Word(w)) => models.contains_key(w),
+            Some(Tok::Word(w)) => is_model(w),
             _ => false,
         };
         if !next_is_model(0) && next_is_model(1) {
@@ -810,7 +851,7 @@ fn parse_element(
     // The next word, if it names a model (and not a parameter: `rmod=`).
     let model_next = |c: &Cursor| {
         c.peek_word()
-            .filter(|w| models.contains_key(*w) && c.toks.get(c.pos + 1) != Some(&Tok::Eq))
+            .filter(|w| is_model(w) && c.toks.get(c.pos + 1) != Some(&Tok::Eq))
             .map(str::to_owned)
     };
     if layout.value_or_model {
@@ -1124,13 +1165,45 @@ fn parse_node_voltages(card: &str, c: &mut Cursor) -> Result<Vec<NodeVoltage>, P
     Ok(out)
 }
 
+/// A `.model` card.
+fn parse_model(c: &mut Cursor) -> Result<Model, ParseError> {
+    let line = c.line;
+    c.pos += 1; // .model
+    c.word("model name")?;
+    let kind = c.word("model type")?.to_owned();
+    if !MODEL_TYPES.contains(&kind.as_str()) {
+        return err(line, format!("model type {kind:?} is not supported"));
+    }
+    let parens = c.peek() == Some(&Tok::Open);
+    if parens {
+        c.pos += 1;
+    }
+    let mut params: Vec<(String, f64)> = Vec::new();
+    loop {
+        match c.peek() {
+            Some(Tok::Close) if parens => {
+                c.pos += 1;
+                break;
+            }
+            None if !parens => break,
+            None => return err(line, ".model is missing its \")\""),
+            _ => {}
+        }
+        let p = c.word("model parameter")?;
+        c.expect(Tok::Eq)?;
+        let v = c.value(p)?;
+        if params.iter().any(|(q, _)| q == p) {
+            return err(line, format!("model parameter {p} given twice"));
+        }
+        params.push((p.to_owned(), v));
+    }
+    c.finish(".model")?;
+    Ok(Model { kind, params, line })
+}
+
 fn parse_card(card: &str, c: &mut Cursor) -> Result<Parsed, ParseError> {
     let line = c.line;
     match card {
-        "end" => {
-            c.finish(".end")?;
-            Ok(Parsed::End)
-        }
         "op" => {
             c.finish(".op")?;
             Ok(Parsed::Analysis(Analysis::Op))
@@ -1227,38 +1300,6 @@ fn parse_card(card: &str, c: &mut Cursor) -> Result<Parsed, ParseError> {
             c.finish(".temp")?;
             Ok(Parsed::Temp(t))
         }
-        "model" => {
-            let name = c.word("model name")?.to_owned();
-            let kind = c.word("model type")?.to_owned();
-            if !MODEL_TYPES.contains(&kind.as_str()) {
-                return err(line, format!("model type {kind:?} is not supported"));
-            }
-            let parens = c.peek() == Some(&Tok::Open);
-            if parens {
-                c.pos += 1;
-            }
-            let mut params: Vec<(String, f64)> = Vec::new();
-            loop {
-                match c.peek() {
-                    Some(Tok::Close) if parens => {
-                        c.pos += 1;
-                        break;
-                    }
-                    None if !parens => break,
-                    None => return err(line, ".model is missing its \")\""),
-                    _ => {}
-                }
-                let p = c.word("model parameter")?;
-                c.expect(Tok::Eq)?;
-                let v = c.value(p)?;
-                if params.iter().any(|(q, _)| q == p) {
-                    return err(line, format!("model parameter {p} given twice"));
-                }
-                params.push((p.to_owned(), v));
-            }
-            c.finish(".model")?;
-            Ok(Parsed::Model(name, Model { kind, params, line }))
-        }
         _ => match smallsignal::parse_card(card, c)? {
             Some(a) => Ok(Parsed::Analysis(a)),
             None => err(line, format!("card .{card} is not supported")),
@@ -1266,184 +1307,219 @@ fn parse_card(card: &str, c: &mut Cursor) -> Result<Parsed, ParseError> {
     }
 }
 
-/// Split source text into the title and logical statements, dropping
-/// comments and blank lines and joining `+` continuations. Lines end at
-/// `\r\n`, `\n` or a lone `\r` (classic Mac), so no line ending can hide
-/// the circuit inside the title.
-fn statements(src: &str) -> Result<(String, Vec<Statement>), ParseError> {
-    let normalized = src.replace("\r\n", "\n").replace('\r', "\n");
-    let mut lines = normalized.lines().enumerate().map(|(i, l)| (i + 1, l));
-    let title = match lines.next() {
-        Some((_, t)) => t.trim().to_owned(),
-        None => return err(0, "empty netlist"),
-    };
-    let mut out: Vec<Statement> = Vec::new();
-    for (n, raw) in lines {
-        let l = raw.trim();
-        if l.is_empty() || l.starts_with('*') {
-            continue;
-        }
-        if let Some(rest) = l.strip_prefix('+') {
-            match out.last_mut() {
-                Some(prev) => {
-                    prev.text.push(' ');
-                    prev.text.push_str(rest);
-                }
-                None => return err(n, "continuation line with nothing to continue"),
-            }
-            continue;
-        }
-        out.push(Statement {
-            line: n,
-            text: l.to_owned(),
-        });
-    }
-    Ok((title, out))
-}
-
 /// Read and parse the netlist file at `path`.
 ///
-/// Files a netlist pulls in (`.include`, `.lib`) are found relative to
-/// `path`'s directory, as in ngspice, once those cards are supported; until
-/// then this is [`parse`] of the file's text. A file that can't be read is a
+/// Files it pulls in (`.include`, `.lib`) are found relative to the
+/// directory of the file that names them. A `path` that can't be read is a
 /// [`ParseError`] at line 0.
 pub fn parse_file(path: &std::path::Path) -> Result<Netlist, ParseError> {
     let src = std::fs::read_to_string(path).map_err(|e| ParseError {
         line: 0,
         message: format!("reading {}: {e}", path.display()),
     })?;
-    parse(&src)
+    parse_source(&src, Some(path))
 }
 
-/// Parse netlist text into a [`Netlist`].
-///
-/// Models are read first, so an element can be split knowing which words
-/// are model names (see [`layout::Layout::optional_node`]); then every
-/// statement in order.
+/// Parse netlist text into a [`Netlist`]. Text has no directory to find
+/// other files from, so `.include` and `.lib` are errors: use
+/// [`parse_file`].
 pub fn parse(src: &str) -> Result<Netlist, ParseError> {
-    let (title, stmts) = statements(src)?;
+    parse_source(src, None)
+}
 
-    let mut models = BTreeMap::new();
-    for st in &stmts {
-        let toks = tokenize(&st.text);
-        match toks.first() {
-            Some(Tok::Word(w)) if w == ".end" => break,
-            Some(Tok::Word(w)) if w == ".model" => {
-                let mut c = cursor(&toks, st.line);
-                c.pos = 1;
-                if let Parsed::Model(name, m) = parse_card("model", &mut c)? {
-                    if models.insert(name.clone(), m).is_some() {
-                        return err(st.line, format!("model {name} is defined twice"));
+fn parse_source(src: &str, path: Option<&std::path::Path>) -> Result<Netlist, ParseError> {
+    let mut loader = Loader::new();
+    let netlist = loader.netlist(src, path).and_then(|(title, statements)| {
+        let mut flat = Flat::default();
+        let body = scope::collect(&statements, &mut flat.globals)?;
+        flat.add(&Scope::netlist(&body))?;
+        flat.check_nodes()?;
+        flat.check_sweeps()?;
+        check_node_voltages(".ic", &flat.initial_voltages, &flat.elements)?;
+        check_node_voltages(".nodeset", &flat.nodesets, &flat.elements)?;
+        smallsignal::check(&flat.analyses, &flat.elements)?;
+        measure::check_analyses(&flat.measures, &flat.fouriers, &flat.analyses)?;
+        if let Some(t) = flat.temp {
+            flat.options.insert("temp".into(), OptionValue::Number(t));
+        }
+        Ok(Netlist {
+            title,
+            elements: flat.elements,
+            models: flat.models,
+            analyses: flat.analyses,
+            initial_voltages: flat.initial_voltages,
+            nodesets: flat.nodesets,
+            measures: flat.measures,
+            fouriers: flat.fouriers,
+            options: flat.options,
+            included: Vec::new(),
+        })
+    });
+    match netlist {
+        Ok(n) => Ok(Netlist {
+            included: loader.files,
+            ..n
+        }),
+        Err(e) => {
+            let (line, message) = source::place(&loader.files, e.line, e.message);
+            Err(ParseError { line, message })
+        }
+    }
+}
+
+/// The netlist with every subcircuit instance replaced by its elements.
+#[derive(Default)]
+struct Flat {
+    /// The `.global` nodes.
+    globals: HashSet<String>,
+    elements: Vec<Element>,
+    names: HashSet<String>,
+    models: BTreeMap<String, Model>,
+    analyses: Vec<Analysis>,
+    initial_voltages: Vec<NodeVoltage>,
+    nodesets: Vec<NodeVoltage>,
+    measures: Vec<Measure>,
+    fouriers: Vec<Fourier>,
+    options: BTreeMap<String, OptionValue>,
+    /// The `.temp` card's temperature, in degrees Celsius.
+    temp: Option<f64>,
+}
+
+impl Flat {
+    /// Add everything in `scope`, and in the instances it has. Models come
+    /// first, so an element can be split knowing which words are model names
+    /// (see [`layout::Layout::optional_node`]).
+    fn add(&mut self, scope: &Scope) -> Result<(), ParseError> {
+        // An error in a subcircuit is on its definition's line, so say which
+        // instance it is about.
+        let context = |mut e: ParseError| {
+            if !scope.path.is_empty() {
+                e.message += &format!(" (in {})", scope.path);
+            }
+            e
+        };
+        scope.check_params().map_err(context)?;
+        for (name, l) in &scope.body.models {
+            let toks = scope.resolve(&l.toks, true, l.line).map_err(context)?;
+            let model = parse_model(&mut cursor(&toks, l.line)).map_err(context)?;
+            self.models.insert(scope.own_model(name), model);
+        }
+        for item in &scope.body.items {
+            match item {
+                Item::Instance(x) => {
+                    let nodes = x.nodes.iter().map(|n| scope.node(n, &self.globals));
+                    let inner = Scope::instance(scope, x, nodes.collect())
+                        .or_else(|message| err(x.line, message))
+                        .map_err(context)?;
+                    self.add(&inner)?;
+                }
+                Item::Line(l) => self.statement(l, scope).map_err(context)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn statement(&mut self, l: &Line, scope: &Scope) -> Result<(), ParseError> {
+        let is_card = matches!(l.toks.first(), Some(Tok::Word(w)) if w.starts_with('.'));
+        let toks = scope.resolve(&l.toks, !is_card, l.line)?;
+        match parse_statement(&toks, l.line, l.text.as_deref(), scope)? {
+            Parsed::Element(mut e) => {
+                if let Some(model) = &mut e.card.model {
+                    match scope.model(model) {
+                        Some(full) => *model = full,
+                        None => return err(e.line, format!("{}: no .model named {model}", e.name)),
                     }
                 }
-            }
-            _ => {}
-        }
-    }
-
-    let mut elements: Vec<Element> = Vec::new();
-    let mut analyses = Vec::new();
-    let mut initial_voltages = Vec::new();
-    let mut nodesets = Vec::new();
-    let mut measures: Vec<Measure> = Vec::new();
-    let mut fouriers = Vec::new();
-    let mut names = HashSet::new();
-    let mut options = BTreeMap::new();
-    let mut temp = None;
-    for st in &stmts {
-        match parse_statement(st, &models)? {
-            Parsed::Element(e) => {
-                if !names.insert(e.name.clone()) {
-                    return err(st.line, format!("element {} is defined twice", e.name));
+                // The names inside a subcircuit become netlist-wide ones.
+                // Every field of `Card` that names something belongs here.
+                if !scope.path.is_empty() {
+                    e.name = scope.element(&e.name);
+                    for n in &mut e.card.nodes {
+                        *n = scope.node(n, &self.globals);
+                    }
+                    for r in &mut e.card.refs {
+                        *r = scope.element(r);
+                    }
+                    if let Some(b) = &mut e.card.behavior {
+                        b.expr
+                            .rename(&|n| scope.node(n, &self.globals), &|n| scope.element(n));
+                    }
                 }
-                elements.push(*e);
+                if !self.names.insert(e.name.clone()) {
+                    return err(e.line, format!("element {} is defined twice", e.name));
+                }
+                self.elements.push(*e);
             }
-            Parsed::Model(..) => {}
-            Parsed::Options(o) => options.extend(o),
+            Parsed::Options(o) => self.options.extend(o),
             Parsed::Temp(t) => {
-                if temp.replace(t).is_some() {
-                    return err(st.line, ".temp given twice");
+                if self.temp.replace(t).is_some() {
+                    return err(l.line, ".temp given twice");
                 }
             }
-            Parsed::Analysis(a) => analyses.push(a),
-            Parsed::InitialVoltages(v) => initial_voltages.extend(v),
-            Parsed::Nodesets(v) => nodesets.extend(v),
+            Parsed::Analysis(a) => self.analyses.push(a),
+            Parsed::InitialVoltages(v) => self.initial_voltages.extend(v),
+            Parsed::Nodesets(v) => self.nodesets.extend(v),
             Parsed::Measure(m) => {
-                if measures.iter().any(|other| other.name == m.name) {
+                if self.measures.iter().any(|other| other.name == m.name) {
                     return err(m.line, format!("measurement {} is defined twice", m.name));
                 }
-                measures.push(*m);
+                self.measures.push(*m);
             }
-            Parsed::Fourier(f) => fouriers.push(f),
-            Parsed::End => break,
+            Parsed::Fourier(f) => self.fouriers.push(f),
         }
+        Ok(())
     }
-    for e in &elements {
-        if let Some(model) = &e.card.model {
-            if !models.contains_key(model) {
-                return err(e.line, format!("{}: no .model named {model}", e.name));
+
+    /// Every node an expression names is connected to an element.
+    fn check_nodes(&self) -> Result<(), ParseError> {
+        let connected: HashSet<&str> = self
+            .elements
+            .iter()
+            .flat_map(|e| e.card.nodes.iter().map(String::as_str))
+            .collect();
+        for e in &self.elements {
+            let Some(b) = &e.card.behavior else { continue };
+            let unknown = b
+                .expr
+                .nodes()
+                .into_iter()
+                .find(|n| *n != GROUND && !connected.contains(n));
+            if let Some(n) = unknown {
+                return err(
+                    e.line,
+                    format!("{}: no element connects to node {n}", e.name),
+                );
             }
         }
+        Ok(())
     }
-    let connected: HashSet<&str> = elements
-        .iter()
-        .flat_map(|e| e.card.nodes.iter().map(String::as_str))
-        .collect();
-    for e in &elements {
-        let Some(b) = &e.card.behavior else { continue };
-        let unknown = b
-            .expr
-            .nodes()
-            .into_iter()
-            .find(|n| *n != GROUND && !connected.contains(n));
-        if let Some(n) = unknown {
-            return err(
-                e.line,
-                format!("{}: no element connects to node {n}", e.name),
-            );
-        }
-    }
-    for a in &analyses {
-        let Analysis::Dc(inner) = a else { continue };
-        for sweep in std::iter::once(inner).chain(inner.outer.as_deref()) {
-            let name = &sweep.source;
-            if name == SWEEP_TEMPERATURE {
-                continue;
-            }
-            match elements.iter().find(|e| &e.name == name) {
-                None => return err(sweep.line, format!(".dc: no element named {name}")),
-                Some(e) if !matches!(e.letter(), 'v' | 'i' | 'r') => {
-                    return err(
-                        sweep.line,
-                        format!(
-                            ".dc: {name} is not an independent source or a resistor; \
-                             only V, I and R elements and temp can be swept"
-                        ),
-                    )
+
+    /// Every `.dc` sweeps a source or a resistor the netlist has, or the temperature.
+    fn check_sweeps(&self) -> Result<(), ParseError> {
+        for a in &self.analyses {
+            let Analysis::Dc(inner) = a else { continue };
+            for sweep in std::iter::once(inner).chain(inner.outer.as_deref()) {
+                let name = &sweep.source;
+                if name == SWEEP_TEMPERATURE {
+                    continue;
                 }
-                Some(_) => {}
+                match self.elements.iter().find(|e| &e.name == name) {
+                    None => return err(sweep.line, format!(".dc: no element named {name}")),
+                    Some(e) if !matches!(e.letter(), 'v' | 'i' | 'r') => {
+                        return err(
+                            sweep.line,
+                            format!(
+                                ".dc: {name} is not an independent source or a resistor; \
+                                 only V, I and R elements and temp can be swept"
+                            ),
+                        )
+                    }
+                    Some(_) => {}
+                }
             }
         }
+        Ok(())
     }
-    smallsignal::check(&analyses, &elements)?;
-    for (card, voltages) in [(".ic", &initial_voltages), (".nodeset", &nodesets)] {
-        check_node_voltages(card, voltages, &elements)?;
-    }
-    measure::check_analyses(&measures, &fouriers, &analyses)?;
-    if let Some(t) = temp {
-        options.insert("temp".into(), OptionValue::Number(t));
-    }
-    Ok(Netlist {
-        title,
-        elements,
-        models,
-        analyses,
-        initial_voltages,
-        nodesets,
-        options,
-        measures,
-        fouriers,
-    })
 }
 
 /// Every node of an `.ic` or `.nodeset` card must be in the circuit, once.
