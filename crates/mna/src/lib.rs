@@ -348,8 +348,14 @@ impl System {
         out
     }
 
-    /// A conductance `g` between nodes `a` and `b`.
+    /// A conductance `g` between nodes `a` and `b`. From a node to itself it
+    /// carries no current, and nothing is stamped: `+g - g` added to the
+    /// node's other terms would round, and what is left could pass for a
+    /// path to ground in a floating circuit.
     pub fn conductance(&mut self, a: Option<usize>, b: Option<usize>, g: f64) {
+        if a == b {
+            return;
+        }
         self.add_group(a, &[(a, g), (b, -g)]);
         self.add_group(b, &[(b, g), (a, -g)]);
     }
@@ -2285,12 +2291,7 @@ mod sparse_tests {
         /// The block solver alone: it answers what the dense LU answers,
         /// within both error bounds, and nothing else.
         #[test]
-        fn block_matches_dense_on_random_systems((n, mut stamps) in system()) {
-            // Leave out conductances from a node to itself. They should do
-            // nothing, but `+g - g` rounds, and that can make a floating
-            // network pass every check with some answer, a different one
-            // from each factorization.
-            stamps.retain(|s| !matches!(s, Stamp::Conductance(a, b, _) if a == b));
+        fn block_matches_dense_on_random_systems((n, stamps) in system()) {
             let sys = build(n, &stamps);
             for threshold in THRESHOLDS {
                 compare_with_dense(&sys, solve_with_block_lu(&sys, threshold))?;
@@ -2389,6 +2390,38 @@ mod sparse_tests {
             if kind == 2 {
                 prop_assert_eq!(sparse.unwrap_err(), SolveError::Singular { index: a });
             }
+        }
+    }
+
+    /// Nodes 1 and 6 are joined only to each other, and node 6 also to
+    /// itself, by a much larger conductance. That one must not hide that
+    /// the pair is floating. (Found by the random systems above: each
+    /// factorization answered, with its own voltage for the pair.)
+    #[test]
+    fn a_conductance_from_a_node_to_itself_does_not_ground_it() {
+        let stamps = [
+            Stamp::Conductance(None, Some(7), 1.0),
+            Stamp::Branch(None, Some(8), 7, 1.0),
+            Stamp::Conductance(Some(0), Some(3), 1.0),
+            Stamp::Conductance(Some(1), Some(6), 3.3433071402455535e-6),
+            Stamp::Conductance(Some(7), Some(4), 1.0),
+            Stamp::Conductance(Some(9), Some(4), 1.0),
+            Stamp::Conductance(None, Some(5), 1.0),
+            Stamp::Conductance(Some(2), Some(0), 1.0),
+            Stamp::Entry(2, 1, 0.23133352742132116),
+            Stamp::Conductance(Some(6), Some(6), 1157.0882126378644),
+            Stamp::Entry(7, 2, 1.0),
+            Stamp::Entry(2, 8, 300.96354344933417),
+            Stamp::Conductance(None, Some(2), 1.0),
+        ];
+        let sys = build(10, &stamps);
+        let singular = |r: Result<(Solution, Vec<f64>), SolveError>| {
+            assert!(matches!(r, Err(SolveError::Singular { .. })), "{r:?}");
+        };
+        singular(solve_with_sparse_lu(&sys));
+        singular(solve_with_dense_lu(&sys));
+        for threshold in THRESHOLDS {
+            assert!(solve_with_block_lu(&sys, threshold).is_err());
         }
     }
 
