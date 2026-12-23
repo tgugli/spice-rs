@@ -9,7 +9,7 @@ mod dual;
 mod params;
 mod size;
 
-pub use dual::{above_zero, smooth, Dual};
+pub use dual::{smooth, Dual};
 pub use params::Params;
 pub use size::Shrink;
 

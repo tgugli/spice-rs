@@ -186,15 +186,6 @@ impl SubAssign for Dual {
     }
 }
 
-/// `1 + x`, bent to stay positive for `x` below -0.5.
-pub fn above_zero(x: Dual) -> Dual {
-    if x.v >= -0.5 {
-        1.0 + x
-    } else {
-        (1.0 + 3.0 * x) / (3.0 + 8.0 * x)
-    }
-}
-
 /// The upper of two straight lines meeting at 0, with their corner rounded:
 /// `(x + sqrt(x² + c)) / 2`.
 pub fn smooth(x: Dual, c: Dual) -> Dual {

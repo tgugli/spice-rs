@@ -1167,6 +1167,18 @@ fn parse_node_voltages(card: &str, c: &mut Cursor) -> Result<Vec<NodeVoltage>, P
     Ok(out)
 }
 
+/// A model's version in three parts as a number, the way ngspice takes both
+/// for the same: `3.2.4` is 3.24. `None` for anything else.
+fn version(w: &str) -> Option<f64> {
+    let (start, patch) = w.rsplit_once('.')?;
+    let (major, minor) = start.split_once('.')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !(digits(major) && digits(minor) && digits(patch)) {
+        return None;
+    }
+    format!("{start}{patch}").parse().ok()
+}
+
 /// A `.model` card.
 fn parse_model(c: &mut Cursor) -> Result<Model, ParseError> {
     let line = c.line;
@@ -1193,7 +1205,13 @@ fn parse_model(c: &mut Cursor) -> Result<Model, ParseError> {
         }
         let p = c.word("model parameter")?;
         c.expect(Tok::Eq)?;
-        let v = c.value(p)?;
+        let v = match c.peek_word().filter(|_| p == "version").map(version) {
+            Some(Some(v)) => {
+                c.pos += 1;
+                v
+            }
+            _ => c.value(p)?,
+        };
         if params.iter().any(|(q, _)| q == p) {
             return err(line, format!("model parameter {p} given twice"));
         }
@@ -1575,6 +1593,21 @@ mod tests {
         assert_eq!(parse_value("-0").unwrap(), 0.0);
         assert_eq!(parse_value("0e0").unwrap(), 0.0);
         assert_eq!(parse_value("+5").unwrap(), 5.0);
+    }
+
+    #[test]
+    fn a_models_version_can_have_three_parts() {
+        let version = |v: &str| {
+            let n = parse(&format!("t\n.model m NMOS(VERSION={v} L=1)\n.end\n"))?;
+            Ok::<f64, ParseError>(n.models["m"].params[0].1)
+        };
+        for (text, want) in [("3.3.0", 3.3), ("4.8.3", 4.83), ("3.24", 3.24), ("4", 4.0)] {
+            assert_eq!(version(text).unwrap(), want);
+        }
+        for text in ["3.3.", "3..3", "3.3.0.1", "3.3.x"] {
+            assert!(version(text).unwrap_err().message.contains("version"));
+        }
+        assert!(parse("t\n.model m NMOS(TOX=3.3.0)\n.end\n").is_err());
     }
 
     #[test]

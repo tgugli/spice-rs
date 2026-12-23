@@ -28,8 +28,7 @@
 //! with the values ([`Dual`]).
 
 use spice_compact::{
-    above_zero, sized, smooth, Card, Compact, DeviceError, Dual, Geometry, Params, Polarity,
-    Shrink, Terminals,
+    sized, smooth, Card, Compact, DeviceError, Dual, Geometry, Params, Polarity, Shrink, Terminals,
 };
 use spice_netlist::Model;
 use std::f64::consts::PI;
@@ -49,6 +48,15 @@ const MIN_EXP: f64 = 1.713908431e-15;
 const DELTA_1: f64 = 0.02;
 const DELTA_3: f64 = 0.02;
 const DELTA_4: f64 = 0.02;
+
+/// `1 + x`, bent to stay positive for `x` below -0.5.
+fn above_zero(x: Dual) -> Dual {
+    if x.v >= -0.5 {
+        1.0 + x
+    } else {
+        (1.0 + 3.0 * x) / (3.0 + 8.0 * x)
+    }
+}
 
 /// What a parameter's default can depend on.
 struct Defaults {
@@ -302,6 +310,10 @@ impl Bsim3Model {
         };
         let (xl, xw) = (get("xl", 0.0)?, get("xw", 0.0)?);
         let xpart = get("xpart", 0.0)?;
+        if xpart < 0.0 {
+            // ngspice then has none of the channel's charges.
+            return Err(p.error("a negative xpart is not supported".into()));
+        }
         let bottom = Junction {
             c: get("cj", 5e-4)?,
             m: get("mj", 0.5)?,

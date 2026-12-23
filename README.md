@@ -19,6 +19,10 @@ Among other things they don't allow charging for Berkeley's code itself: see
 `cargo test --workspace` turns it on. Tests of one package may not, and then
 the BSIM3 tests of the corpus fail: add `--features spice-analysis/bsim3`.
 
+With `--release` (as in `scripts/check.sh`) it also leaves a
+`target/release/spice-rs` that has BSIM3 in it. To hand out one
+without, run `cargo build --release` again first.
+
 ## License
 
 Except for `crates/bsim3` (above), licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or

@@ -149,10 +149,16 @@ fn what_isnt_implemented_is_refused() {
         ("nmos level=8 acm=2", "acm=2 is not supported"),
         ("nmos level=8 hdif=1u", "\"hdif\" is not supported"),
         ("nmos level=8 tox=0", "tox must be positive"),
+        ("nmos level=8 xpart=-1", "negative xpart"),
+        (
+            "nmos level=8 version=3.2.4",
+            "version 3.24 is not supported",
+        ),
     ] {
         let e = read(card).unwrap_err();
         assert!(e.contains(message), "{card}: {e}");
     }
+    read("nmos level=49 version=3.3.0").unwrap();
 }
 
 #[test]

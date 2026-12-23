@@ -2,13 +2,62 @@ This crate is a translation into Rust of BSIM3v3.3.0, by way of ngspice.
 Unlike the rest of spice-rs, it is not offered under the MIT or Apache
 licence, but under the terms of the original, below.
 
+The notices of the files it is translated from:
+
  * Copyright 2004 Regents of the University of California. All rights reserved.
+ * File: b3.c of BSIM3v3.3.0
+ * Author: 1995 Min-Chie Jeng and Mansun Chan
+ * Author: 1997-1999 Weidong Liu.
+ * Author: 2001  Xuemei Xi
+
+ * Copyright 2004 Regents of the University of California. All rights reserved.
+ * File: b3par.c of BSIM3v3.3.0
+ * Author: 1995 Min-Chie Jeng and Mansun Chan
+ * Author: 1997-1999 Weidong Liu.
+ * Author: 2001 Xuemei Xi
+
+ * Copyright 2004 Regents of the University of California. All rights reserved.
+ * File: b3mpar.c of BSIM3v3.3.0
+ * Author: 1995 Min-Chie Jeng and Mansun Chan. 
+ * Author: 1997-1999 Weidong Liu.
+ * Author: 2001  Xuemei Xi
+
+ * Copyright 2004 Regents of the University of California. All rights reserved.
+ * File: b3set.c of BSIM3v3.3.0
+ * Author: 1995 Min-Chie Jeng and Mansun Chan.
+ * Author: 1997-1999 Weidong Liu.
+ * Author: 2001  Xuemei Xi
+
+ * Copyright 2004 Regents of the University of California. All rights reserved.
+ * File: b3temp.c of BSIM3v3.3.0
+ * Author: 1995 Min-Chie Jeng and Mansun Chan.
+ * Author: 1997-1999 Weidong Liu.
+ * Author: 2001  Xuemei Xi
+
+ * Copyright 2004 Regents of the University of California. All rights reserved.
+ * File: b3check.c of BSIM3v3.3.0
+ * Author: 1995 Min-Chie Jeng
+ * Author: 1997-1999 Weidong Liu.
+ * Author: 2001 Xuemei Xi.
+ * Modified by Xuemei Xi, 10/05, 12/14, 2001.
+ * Modified by Xuemei Xi, 07/29/2005.
+ * Modified by Dietmar Warning, 12/21/2020.
+
+ * Copyright 2004 Regents of the University of California. All rights reserved.
+ * File: b3ld.c of BSIM3v3.3.0
  * Author: 1991 JianHui Huang and Min-Chie Jeng.
  * Modified by Mansun Chan (1995).
  * Author: 1997-1999 Weidong Liu.
  * Author: 2001 Xuemei Xi
  * Modified by Xuemei Xi, 10/05, 12/21, 2001.
  * Modified by Xuemei Xi, 07/29/2005.
+
+Copyright 2004 Regents of the University of California.  All rights reserved.
+Author: 1995 Min-Chie Jeng and Mansun Chan.
+Author: 1997-1999 Weidong Liu.
+Author: 2001- Xuemei Xi
+**** OpenMP support for ngspice by Holger Vogt 06/28/2010 ****
+File: bsim3def.h
 
 ------------------------------------------------------------------------
 
