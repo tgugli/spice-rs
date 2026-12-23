@@ -99,6 +99,13 @@ struct Parser<'a> {
     /// Whether an opening single quote is waiting for its partner.
     quoted: bool,
     depth: usize,
+    /// Whether `tok` is the first of the expression, a group or an argument.
+    first: bool,
+    /// Whether ngspice's parameter expressions apply the sign just read
+    /// before a power that follows it, and here it comes after.
+    sign_first: bool,
+    /// See [`Expr::parse_parameter`].
+    ambiguity: Option<String>,
 }
 
 fn is_name_char(c: char) -> bool {
@@ -106,6 +113,23 @@ fn is_name_char(c: char) -> bool {
 }
 
 impl<'a> Parser<'a> {
+    /// A parser at the first token of `src`.
+    fn new(src: &'a str) -> Result<Parser<'a>, String> {
+        let mut p = Parser {
+            src,
+            start: 0,
+            pos: 0,
+            tok: None,
+            quoted: false,
+            depth: 0,
+            first: true,
+            sign_first: false,
+            ambiguity: None,
+        };
+        p.advance()?;
+        Ok(p)
+    }
+
     fn rest(&self) -> &'a str {
         &self.src[self.pos..]
     }
@@ -114,6 +138,7 @@ impl<'a> Parser<'a> {
     fn advance(&mut self) -> Result<(), String> {
         self.pos += self.rest().len() - self.rest().trim_start().len();
         self.start = self.pos;
+        self.first = matches!(self.tok, None | Some(Tok::Op("(" | "{" | ",")));
         let rest = self.rest();
         let Some(c) = rest.chars().next() else {
             self.tok = None;
@@ -135,6 +160,15 @@ impl<'a> Parser<'a> {
             let from = if signed { mantissa + 2 } else { 0 };
             let len = from + word(&rest[from..]);
             let v = parse_value(&rest[..len]).map_err(|e| e.message)?;
+            if rest[mantissa..len].to_ascii_lowercase().starts_with("mil") {
+                self.ambiguity.get_or_insert_with(|| {
+                    format!(
+                        "{} is ambiguous: ngspice reads mil as m (1e-3) in parameter \
+                         expressions. Write the value in another unit",
+                        &rest[..len]
+                    )
+                });
+            }
             (Tok::Num(v), len)
         } else if c.is_ascii_alphabetic() || c == '_' {
             let len = word(rest);
@@ -233,11 +267,18 @@ impl<'a> Parser<'a> {
 
     fn unary(&mut self) -> Result<Expr, String> {
         self.nested(|p| {
-            if p.take("-")? {
+            if p.at("-") {
+                let first = p.first;
+                p.sign_first |= !first;
+                p.advance()?;
+                if !first {
+                    p.check_after_sign();
+                }
                 Ok(Expr::Neg(Box::new(p.unary()?)))
             } else if p.take("+")? {
                 p.unary()
             } else if p.take("!")? {
+                p.sign_first = true;
                 Ok(Expr::Not(Box::new(p.unary()?)))
             } else {
                 p.power()
@@ -245,19 +286,45 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// After an operator and a minus sign: in its parameter expressions
+    /// ngspice takes that sign only before a number. Before anything else it
+    /// is an error or, depending on what comes later, dropped.
+    fn check_after_sign(&mut self) {
+        if !matches!(self.tok, Some(Tok::Num(_))) {
+            self.ambiguity.get_or_insert_with(|| {
+                "a minus sign after an operator is ambiguous, except before a number: ngspice \
+                 can drop it in parameter expressions. Put the negative part in parentheses"
+                    .into()
+            });
+        }
+    }
+
     /// `a ^ b`, left-associative; but a signed exponent takes in every power
     /// after it, as in ngspice: `2^3^2` is `(2^3)^2`, and `2^-1^2` is
     /// `2^(-(1^2))`.
     fn power(&mut self) -> Result<Expr, String> {
+        let sign_first = std::mem::take(&mut self.sign_first);
         let mut a = self.primary()?;
         while self.take("^")? || self.take("**")? {
+            if sign_first {
+                self.ambiguity.get_or_insert_with(|| {
+                    "a sign or ! before a power is ambiguous here: ngspice applies it before \
+                     the power in parameter expressions. Put the power in parentheses"
+                        .into()
+                });
+            }
             let mut signed = false;
             let mut negative = false;
             while self.at("-") || self.at("+") {
                 signed = true;
-                negative ^= self.at("-");
+                let minus = self.at("-");
+                negative ^= minus;
                 self.advance()?;
+                if minus {
+                    self.check_after_sign();
+                }
             }
+            self.sign_first = negative;
             let mut b = if signed {
                 self.nested(Self::power)?
             } else {
@@ -355,25 +422,33 @@ pub type Names<'a, T> = &'a dyn Fn(&str) -> Option<T>;
 impl Expr {
     /// Read an expression, all of `src`.
     pub fn parse(src: &str) -> Result<Expr, String> {
-        let (e, rest) = Expr::parse_prefix(src)?;
-        if rest.is_empty() {
-            Ok(e)
-        } else {
-            Err(format!("unexpected {rest:?} after the expression"))
+        Expr::parse_noting_ambiguity(src).map(|(e, _)| e)
+    }
+
+    /// [`Expr::parse`] for a parameter expression: one that ngspice works
+    /// out itself (`.param`, or `{}` on an ordinary element), not one that
+    /// is a behavioral source's. ngspice reads the two by different rules,
+    /// and what has another value by the first is refused.
+    pub fn parse_parameter(src: &str) -> Result<Expr, String> {
+        match Expr::parse_noting_ambiguity(src)? {
+            (_, Some(ambiguity)) => Err(ambiguity),
+            (e, None) => Ok(e),
+        }
+    }
+
+    /// [`Expr::parse`], and why [`Expr::parse_parameter`] would refuse it.
+    pub(crate) fn parse_noting_ambiguity(src: &str) -> Result<(Expr, Option<String>), String> {
+        let mut p = Parser::new(src)?;
+        let e = p.ternary()?;
+        match src[p.start..].trim() {
+            "" => Ok((e, p.ambiguity)),
+            rest => Err(format!("unexpected {rest:?} after the expression")),
         }
     }
 
     /// Read the expression `src` starts with, and return the text after it.
     pub fn parse_prefix(src: &str) -> Result<(Expr, &str), String> {
-        let mut p = Parser {
-            src,
-            start: 0,
-            pos: 0,
-            tok: None,
-            quoted: false,
-            depth: 0,
-        };
-        p.advance()?;
+        let mut p = Parser::new(src)?;
         let e = p.ternary()?;
         Ok((e, src[p.start..].trim()))
     }

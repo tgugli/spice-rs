@@ -55,7 +55,17 @@ fn expressions_give_ngspices_values() {
         ("2^3^2", 64.0),
         ("2**-1", 0.5),
         ("(2^-3)^2", 1.0 / 64.0),
-        ("2^-3^1", 0.125),
+        ("2^(-(3^2))", 1.0 / 512.0),
+        ("-3^2 + 1", -8.0),
+        ("2*(-3^2)", -18.0),
+        ("2^-1", 0.5),
+        ("3*(-abs(-2))", -6.0),
+        ("1 ? -4 : 2", -4.0),
+        ("--2", 2.0),
+        ("1--2", 3.0),
+        ("max(-9, -3^2)", -9.0),
+        ("2*-3*2^2", -24.0),
+        ("!(1^0)", 0.0),
         ("(-2)^2", 4.0),
         ("pow(-2, 3)", -8.0),
         ("2-3-4", -5.0),
@@ -84,6 +94,23 @@ fn expressions_without_one_clear_value_are_refused() {
         // 1/64 in ngspice, and 2^-9 in its B sources.
         ("2^-3^2", "ambiguous"),
         ("2^-3^2^1", "ambiguous"),
+        // 18, 10, -8, 9, -4, 1 and 9 in ngspice.
+        ("2*-3^2", "ambiguous"),
+        ("1+-3**2", "ambiguous"),
+        ("1--3^2", "ambiguous"),
+        ("0 ? 2 : -3^2", "ambiguous"),
+        ("--2^2", "ambiguous"),
+        ("!1^0", "ambiguous"),
+        ("+-3^2", "ambiguous"),
+        // -6, 3, 6 and 4 in ngspice, and an error.
+        ("3*--2", "minus sign after an operator"),
+        ("1---2", "minus sign after an operator"),
+        ("3+-abs(-2)-1", "minus sign after an operator"),
+        ("1 ? -(4) : 2", "minus sign after an operator"),
+        ("2^-abs(1)", "minus sign after an operator"),
+        // 1e-3 in ngspice, though a plain `1mil` is 25.4e-6 there too.
+        ("1mil", "1mil is ambiguous"),
+        ("2*10MIL", "10MIL is ambiguous"),
         ("pow(-2, 0.5)", "NaN"),
         ("1/0", "inf"),
         ("1/(1/0)", "inf"),
@@ -106,7 +133,9 @@ fn expressions_without_one_clear_value_are_refused() {
 fn parameters_can_come_in_any_order_and_form() {
     for (body, want) in [
         ("R1 a 0 {j}\n.param j={k*2}\n.param k=3", 6.0),
-        (".param k=2 j=k*3 + 1 m = 4\nR1 a 0 {j}", 7.0),
+        (".param k=2 j={k*3 + 1} m = 4\nR1 a 0 {j}", 7.0),
+        (".param k=2 j='k*3 + 1' m = 4\nR1 a 0 {j}", 7.0),
+        (".param k=2 j = k*3 + 1\nR1 a 0 {j}", 7.0),
         (".param k=2, j='k*3'\nR1 a 0 'j'", 6.0),
         (".param K=2\n+ J={k == 2 ? 5 : 6}\nR1 a 0 {j}", 5.0),
         // The last value given is the one used everywhere.
@@ -153,6 +182,12 @@ fn parameter_errors() {
     refused(".param a\nR1 x 0 1", 2, "name=value");
     refused(".param 2a=1\nR1 x 0 1", 2, "not a parameter name");
     refused(".param a=1 b\nR1 x 0 1", 2, "after the expression");
+    // ngspice ends each of these values at its first space.
+    let spaced = "ends the value at its first space";
+    refused(".param k=2 *3 j=4", 2, spaced);
+    refused(".param k = 2 > 1 ? 5 : 6 j=3", 2, spaced);
+    refused(".subckt s p b = 3 * 2 a = 2\n.ends", 2, spaced);
+    refused(".subckt s p b=1\n.ends\nX1 o s b = 3 * 2", 4, spaced);
     // A bare name is a value only after `name=`. ngspice reads this one as
     // a model name.
     refused(".param k=2\nR1 x 0 k", 3, "invalid number");
@@ -192,6 +227,9 @@ fn function_errors() {
     refused(".func f(x, x) {x}", 2, "given twice");
     refused(".func f {x}", 2, ".func takes");
     refused(".func v(x) {x}", 2, "can't be called v");
+    // f's body has a different value in a parameter in ngspice (18, not -18).
+    let f = ".func f(x) {2*-x^2}";
+    refused(&format!("{f}\nR1 a 0 {{f(3)}}"), 3, "f(): a minus sign");
     // x in f is the parameter where f is defined, and g's argument where g
     // calls it. ngspice expands f there and gives 9, not 21.
     refused(
@@ -199,6 +237,22 @@ fn function_errors() {
         5,
         "ambiguous",
     );
+}
+
+/// More than the stack could take is an error, not a crash.
+#[test]
+fn long_chains_are_refused() {
+    let chain = |n: usize| {
+        let mut deck = String::from(".param p0=1\n");
+        for k in 1..=n {
+            deck += &format!(".param p{k}={{p{}+1}}\n", k - 1);
+        }
+        deck + &format!("R1 a 0 {{p{n}}}")
+    };
+    assert_eq!(get(&chain(400), "r1"), 401.0);
+    let e = read(&chain(9999)).unwrap_err();
+    assert!(e.message.contains("more than 500 deep"), "{e}");
+    assert!(e.message.len() < 200, "{e}");
 }
 
 // ------------------------------------------------------------- subcircuits
@@ -315,6 +369,23 @@ fn a_parameter_that_depends_on_who_asks_is_refused() {
     let own = ".param k=2\n.subckt s p k=1\nR1 p 0 {k}\n.ends\n\
                .subckt w p k=5\nX1 p s k={k+1}\n.ends\nX1 q w";
     assert_eq!(get(own, "r.x1.x1.r1"), 6.0);
+    // An instance's value that uses another of the subcircuit's names: 1, 10,
+    // 2, 8 and 2 in ngspice.
+    let s = ".param a=3\n.func f(x) {a*x}\n.subckt s p a=1 b=1\n.param k={2*b}\n\
+             R1 p 0 {b}\n.ends\n";
+    for x in ["b={a}", "b={a} a=10", "b={2*a}", "b={f(2)}"] {
+        refused(&format!("{s}X1 q s {x}"), 8, "b: a is ambiguous");
+    }
+    refused(&format!(".param k=5\n{s}X1 q s b={{k}}"), 9, "b: k is");
+    // Its own name is the caller's, and equal values are no problem.
+    assert_eq!(get(&format!("{s}X1 q s b={{a}} a=3"), "r.x1.r1"), 3.0);
+    let own = s.replace("a=3", "b=3").replace("{a*x}", "{x}");
+    assert_eq!(get(&format!("{own}X1 q s b={{b*2}}"), "r.x1.r1"), 6.0);
+    assert_eq!(get(&format!("{own}X1 q s b=b"), "r.x1.r1"), 3.0);
+    // Functions are looked up where they are written, in ngspice too.
+    let f = ".func f(x) {5*x}\n.subckt s p\nR1 p 0 {f(1)}\n.ends\n\
+             .subckt w p\n.func f(x) {7*x}\nX1 p s\n.ends\nX1 q w";
+    assert_eq!(get(f, "r.x1.x1.r1"), 5.0);
     // A function the subcircuit calls, likewise (ngspice gives 5).
     refused(
         ".param k=2\n.func f(x) {k*x}\n.subckt w p k=5\nR1 p 0 {f(1)}\n.ends\nX1 q w",
@@ -358,6 +429,46 @@ fn subcircuit_errors() {
         ".subckt s a\nD1 a 0 dd\n.ends\nX7 q s",
         3,
         "no .model named dd",
+    );
+}
+
+#[test]
+fn behavioral_sources_follow_their_own_rules() {
+    // ngspice-47 gives these values, and others in parameter expressions.
+    for (e, want) in [
+        ("2*-3^2", -18.0),
+        ("2*{2*-3^2}", -36.0),
+        ("(-2)^3", -8.0),
+        ("m^3", -8.0),
+        ("pwr(-2, 3)", -8.0),
+        ("2^-3^2", 1.0 / 512.0),
+        ("2^-(3^2)", 1.0 / 512.0),
+        ("1mil", 25.4e-6),
+        ("e", std::f64::consts::E),
+        ("{pi}", std::f64::consts::PI),
+        ("f(3)", -18.0),
+        ("g(1)", std::f64::consts::E),
+        // An argument still hides them.
+        ("h(7)", 7.0),
+    ] {
+        let n = read(&format!(
+            ".param m=-2 e=5 pi=7\n.func f(x) {{2*-x^2}}\n.func g(x) {{x*e}}\n\
+             .func h(e) {{e}}\nB1 a 0 V = {e}"
+        ));
+        let n = n.unwrap_or_else(|m| panic!("{e}: {m}"));
+        let b = n.element("b1").unwrap().card.behavior.clone().unwrap();
+        let Expr::Num(got) = b.expr else {
+            panic!("{e}: {b:?}")
+        };
+        assert!((got - want).abs() <= 1e-15 * want.abs(), "{e}: {got}");
+    }
+    let n = read(".param time=9\nB1 a 0 V = time").unwrap();
+    let b = n.element("b1").unwrap().card.behavior.clone().unwrap();
+    assert_eq!(b.expr, Expr::Name("time".into()));
+    refused(
+        ".param temper=5\nB1 a 0 V = temper",
+        3,
+        "\"temper\" is not supported",
     );
 }
 

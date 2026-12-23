@@ -12,24 +12,38 @@
 //! looks parameters up in the *instantiating* circuit first, and expands
 //! `.func` bodies where they are called. So a name for which the two rules
 //! give different values is an error rather than a choice made silently.
+//! For the same reason an instance's value can't use a name the subcircuit
+//! gives another value: ngspice would take the subcircuit's.
 //!
 //! Parameter values are worked out when first needed ([`Scope::value`]), so
 //! parameters can refer to later ones, and a cycle is an error.
 
-use crate::expr::{BinOp, Expr, Function, CONSTANTS};
+use crate::expr::{BinOp, Expr, CONSTANTS};
 use crate::source::Statement;
 use crate::{behavioral, cursor, err, is_number, tokenize, ParseError, Tok, GROUND};
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
-/// How deeply `.func` calls may nest.
-const MAX_CALLS: usize = 100;
+/// How deeply parameters may depend on each other and `.func` calls nest,
+/// together, before they are refused (rather than exhausting the stack).
+const MAX_DEPTH: usize = 500;
 
 /// An expression and the line it is on.
 #[derive(Debug)]
 pub(crate) struct Param {
     expr: Expr,
     line: usize,
+}
+
+/// A `.func`.
+#[derive(Debug)]
+struct Function {
+    args: Vec<String>,
+    body: Expr,
+    /// Why the body can't be used in a parameter expression, if it can't:
+    /// see [`Expr::parse_parameter`].
+    ambiguity: Option<String>,
 }
 
 /// A tokenized statement.
@@ -116,7 +130,7 @@ fn collect_into(
         };
         match keyword.as_str() {
             ".param" => {
-                let (head, params) = assignments(text).map_err(at)?;
+                let (head, params) = assignments(text, true).map_err(at)?;
                 if !head.is_empty() || params.is_empty() {
                     return err(line, ".param takes name=value pairs");
                 }
@@ -234,7 +248,11 @@ fn is_name(s: &str) -> bool {
 /// Split `head name=value name=value ...`: the text before the first
 /// `name=`, and each name (lowercase) with its expression, which runs up to
 /// the next `name=`. `PARAMS:` before the first name is dropped.
-fn assignments(text: &str) -> Result<(&str, Assignments), String> {
+///
+/// ngspice ends a value that isn't in braces or quotes at its first space,
+/// except (with `spaced_end`) the last one, so any other space in one is an
+/// error.
+fn assignments(text: &str, spaced_end: bool) -> Result<(&str, Assignments), String> {
     // Where each assignment's name starts, and where its `=` is.
     let mut found: Vec<(usize, usize)> = Vec::new();
     let mut depth = 0usize;
@@ -277,7 +295,13 @@ fn assignments(text: &str) -> Result<(&str, Assignments), String> {
             .get(eq + 1..end)
             .unwrap_or_default()
             .trim_matches(|c: char| c.is_whitespace() || c == ',');
-        let expr = Expr::parse(value).map_err(|m| format!("{name}: {m}"))?;
+        let last = k + 1 == found.len();
+        let expr = Expr::parse_parameter(value).map_err(|m| format!("{name}: {m}"))?;
+        if has_bare_space(value) && !(last && spaced_end) {
+            return Err(format!(
+                "{name}: ngspice ends the value at its first space. Put {value:?} in braces"
+            ));
+        }
         if out.iter().any(|(n, _)| *n == name) {
             return Err(format!("parameter {name} given twice"));
         }
@@ -290,6 +314,21 @@ fn assignments(text: &str) -> Result<(&str, Assignments), String> {
         _ => head,
     };
     Ok((head.trim(), out))
+}
+
+/// Whether `s` has a space outside braces and quotes.
+fn has_bare_space(s: &str) -> bool {
+    let mut depth = 0usize;
+    let mut quoted = false;
+    s.chars().any(|c| {
+        match c {
+            '\'' => quoted = !quoted,
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        c.is_whitespace() && depth == 0 && !quoted
+    })
 }
 
 /// `name(arg, ...) {body}`, with an optional `=` before the body.
@@ -320,9 +359,14 @@ fn function(text: &str) -> Result<(String, Function), String> {
         }
     }
     let body = body.trim();
-    let body =
-        Expr::parse(body.strip_prefix('=').unwrap_or(body)).map_err(|m| format!("{name}: {m}"))?;
-    Ok((name, Function { args, body }))
+    let (body, ambiguity) = Expr::parse_noting_ambiguity(body.strip_prefix('=').unwrap_or(body))
+        .map_err(|m| format!("{name}: {m}"))?;
+    let f = Function {
+        args,
+        body,
+        ambiguity,
+    };
+    Ok((name, f))
 }
 
 /// The plain words of `text`, lowercase.
@@ -337,7 +381,7 @@ fn words(text: &str, line: usize) -> Result<Vec<String>, String> {
 }
 
 fn subckt(text: &str, line: usize) -> Result<(String, Subckt), String> {
-    let (head, defaults) = assignments(text)?;
+    let (head, defaults) = assignments(text, false)?;
     let mut ports = words(head, line)?.into_iter();
     let name = ports.next().ok_or(".subckt needs a name")?;
     let ports: Vec<String> = ports.collect();
@@ -369,7 +413,7 @@ fn subckt(text: &str, line: usize) -> Result<(String, Subckt), String> {
 }
 
 fn instance(name: &str, text: &str, line: usize) -> Result<Instance, String> {
-    let (head, params) = assignments(text)?;
+    let (head, params) = assignments(text, false)?;
     let mut nodes = words(head, line)?;
     let subckt = nodes
         .pop()
@@ -404,6 +448,8 @@ pub(crate) struct Scope<'a> {
     ports: HashMap<&'a str, String>,
     /// The parameters worked out so far; `None` for one being worked out.
     values: RefCell<HashMap<String, Option<f64>>>,
+    /// How many parameters and calls are being worked out, in every scope.
+    depth: Rc<Cell<usize>>,
 }
 
 impl<'a> Scope<'a> {
@@ -415,6 +461,7 @@ impl<'a> Scope<'a> {
             path: String::new(),
             ports: HashMap::new(),
             values: RefCell::default(),
+            depth: Rc::default(),
         }
     }
 
@@ -442,6 +489,7 @@ impl<'a> Scope<'a> {
             ));
         }
         let mut values = HashMap::new();
+        let mut named = Vec::new();
         for (p, expr) in &x.params {
             if !subckt.formals.contains(p) {
                 return Err(format!(
@@ -449,22 +497,37 @@ impl<'a> Scope<'a> {
                     x.name
                 ));
             }
-            let v = caller.eval(expr).map_err(|m| format!("{p}: {m}"))?;
+            let used = RefCell::default();
+            let v = reduce(expr, &View::Scope(caller), &Kind::Parameter(Some(&used)))
+                .and_then(|e| e.eval(&|_| None))
+                .map_err(|m| format!("{p}: {m}"))?;
             values.insert(p.clone(), Some(v));
+            let hidden = |n: &String| n != p && subckt.body.params.contains_key(n);
+            named.extend(used.into_inner().into_iter().filter(hidden).map(|n| (p, n)));
         }
         let path = if caller.path.is_empty() {
             x.name.clone()
         } else {
             format!("{}.{}", caller.path, x.name)
         };
-        Ok(Scope {
+        let scope = Scope {
             body: &subckt.body,
             parent: Some(parent),
             caller: Some(caller),
             path,
             ports: subckt.ports.iter().map(String::as_str).zip(nodes).collect(),
             values: RefCell::new(values),
-        })
+            depth: caller.depth.clone(),
+        };
+        for (p, n) in named {
+            if Some(scope.own_value(&n)?) != caller.value(&n)? {
+                return Err(format!(
+                    "{p}: {n} is ambiguous: ngspice takes the subcircuit's own {n}, which is \
+                     different. Rename one"
+                ));
+            }
+        }
+        Ok(scope)
     }
 
     /// This scope and those it is defined in, innermost first.
@@ -529,6 +592,21 @@ impl<'a> Scope<'a> {
         Ok(())
     }
 
+    /// Run `f`, one level deeper than now.
+    fn deeper<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let depth = self.depth.get();
+        if depth == MAX_DEPTH {
+            return Err(format!(
+                "parameters and functions depend on each other more than {MAX_DEPTH} deep, \
+                 or a function calls itself"
+            ));
+        }
+        self.depth.set(depth + 1);
+        let r = f();
+        self.depth.set(depth);
+        r
+    }
+
     /// The value of this body's own parameter `name`.
     fn own_value(&self, name: &str) -> Result<f64, String> {
         match self.values.borrow().get(name) {
@@ -538,8 +616,11 @@ impl<'a> Scope<'a> {
         }
         self.values.borrow_mut().insert(name.to_owned(), None);
         let v = self
-            .eval(&self.body.params[name].expr)
-            .map_err(|m| format!("parameter {name}: {m}"))?;
+            .deeper(|| self.eval(&self.body.params[name].expr))
+            .map_err(|m| match m.starts_with("parameter ") {
+                true => m, // It says which one of those this depends on.
+                false => format!("parameter {name}: {m}"),
+            })?;
         self.values.borrow_mut().insert(name.to_owned(), Some(v));
         Ok(v)
     }
@@ -582,32 +663,23 @@ impl<'a> Scope<'a> {
     }
 
     /// The function called `name` here and the scope it is defined in.
-    fn function(&self, name: &str) -> Result<Option<(&'a Function, &Scope<'a>)>, String> {
-        let get = |s: &'_ Scope<'a>| s.body.functions.get(name);
-        let seen = self.lexical().find(|s| get(s).is_some());
-        let called = self.callers().find(|s| get(s).is_some());
-        match (seen, called) {
-            (Some(s), Some(c)) if !std::ptr::eq(s, c) => Err(format!(
-                "{name}() is ambiguous: {} and {} define it differently",
-                s.describe(),
-                c.describe()
-            )),
-            (Some(s), _) => Ok(get(s).map(|f| (f, s))),
-            (None, _) => Ok(None),
-        }
+    /// (ngspice looks functions up this way too.)
+    fn function(&self, name: &str) -> Option<(&'a Function, &Scope<'a>)> {
+        self.lexical()
+            .find_map(|s| Some((s.body.functions.get(name)?, s)))
     }
 
     /// `e` with every parameter and `.func` call replaced and every constant
     /// part worked out. What is left is a number, or an expression of `v()`,
-    /// `i()` and `time`.
+    /// `i()` and `time`. For behavioral sources: see [`Kind`].
     pub fn reduce(&self, e: &Expr) -> Result<Expr, String> {
-        reduce(e, &View::Scope(self), 0)
+        reduce(e, &View::Scope(self), &Kind::Source)
     }
 
-    /// The value of constant expression `e` here.
+    /// The value of parameter expression `e` here.
     pub fn eval(&self, e: &Expr) -> Result<f64, String> {
         // (If it isn't a number, this is the error that says why.)
-        self.reduce(e)?.eval(&|_| None)
+        reduce(e, &View::Scope(self), &Kind::Parameter(None))?.eval(&|_| None)
     }
 
     /// `toks` with every braced or quoted expression replaced by its value
@@ -619,7 +691,7 @@ impl<'a> Scope<'a> {
         for t in toks {
             let value = match t {
                 Tok::Expr(text) => {
-                    let e = Expr::parse(text).and_then(|e| self.eval(&e));
+                    let e = Expr::parse_parameter(text).and_then(|e| self.eval(&e));
                     Some(e.map_err(|m| at(format!("{{{text}}}: {m}")))?)
                 }
                 Tok::Word(w) if named && out.last() == Some(&Tok::Eq) && !is_number(w) => {
@@ -650,20 +722,33 @@ enum View<'v> {
 }
 
 impl View<'_> {
-    fn name(&self, n: &str) -> Result<Option<Expr>, String> {
+    /// What the argument called `n` is.
+    fn argument(&self, n: &str) -> Option<&Expr> {
         match self {
-            View::Scope(s) => Ok(s.value(n)?.map(Expr::Num)),
+            View::Scope(_) => None,
+            View::Call { args, .. } => args.iter().find(|(a, _)| *a == n).map(|(_, e)| e),
+        }
+    }
+
+    fn name(&self, n: &str, kind: &Kind) -> Result<Option<Expr>, String> {
+        match self {
+            View::Scope(s) => {
+                if let Kind::Parameter(Some(used)) = kind {
+                    used.borrow_mut().insert(n.to_owned());
+                }
+                Ok(s.value(n)?.map(Expr::Num))
+            }
             View::Call {
                 function,
-                args,
                 scope,
                 site,
+                ..
             } => {
-                if let Some((_, e)) = args.iter().find(|(a, _)| *a == n) {
+                if let Some(e) = self.argument(n) {
                     return Ok(Some(e.clone()));
                 }
                 let here = scope.value(n)?.map(Expr::Num);
-                if site.name(n)? != here {
+                if site.name(n, kind)? != here {
                     return Err(format!(
                         "{n} is ambiguous in {function}(): it is different where the \
                          function is defined and where it is called. Make it an argument"
@@ -674,7 +759,7 @@ impl View<'_> {
         }
     }
 
-    fn function(&self, name: &str) -> Result<Option<(&Function, &Scope<'_>)>, String> {
+    fn function(&self, name: &str) -> Option<(&Function, &Scope<'_>)> {
         match self {
             View::Scope(s) => s.function(name),
             View::Call { scope, .. } => scope.function(name),
@@ -682,41 +767,30 @@ impl View<'_> {
     }
 }
 
-/// Refuse a constant `2^-a^b` where it matters how it is read: here and in
-/// ngspice's B sources it is `2^-(a^b)`, and in ngspice's parameter
-/// expressions `(2^-a)^b`. `powers` is what follows the minus sign, and
-/// `value` what it reduces to.
-fn check_signed_exponent(
-    value: &Expr,
-    powers: &Expr,
-    reduce: &dyn Fn(&Expr) -> Result<Box<Expr>, String>,
-) -> Result<(), String> {
-    let mut first = powers;
-    let mut product = 1.0;
-    while let Expr::Binary(BinOp::Pow, a, b) = first {
-        let Expr::Num(b) = *reduce(b)? else {
-            return Ok(());
-        };
-        product *= b;
-        first = a;
-    }
-    match (value, *reduce(first)?) {
-        (Expr::Num(v), Expr::Num(a)) if *v != a * product => Err(
-            "a^-b^c is ambiguous: ngspice reads it as (a^-b)^c in parameter expressions. \
-             Use pow()"
-                .into(),
-        ),
-        _ => Ok(()),
-    }
+/// Which of ngspice's two sets of rules an expression follows. They differ in
+/// what a few forms mean and in which names come first.
+enum Kind<'k> {
+    /// A behavioral source's.
+    Source,
+    /// A parameter's, or `{}` on any other element. The parameters it uses
+    /// are added to the set, if there is one.
+    Parameter(Option<&'k RefCell<BTreeSet<String>>>),
 }
 
-fn reduce(e: &Expr, view: &View, depth: usize) -> Result<Expr, String> {
-    let sub = |e: &Expr| reduce(e, view, depth).map(Box::new);
+fn reduce(e: &Expr, view: &View, kind: &Kind) -> Result<Expr, String> {
+    let sub = |e: &Expr| reduce(e, view, kind).map(Box::new);
     let constant = |e: &Expr| matches!(e, Expr::Num(_));
     let (e, known) = match e {
         Expr::Num(_) | Expr::Voltage(..) | Expr::Current(_) => return Ok(e.clone()),
         Expr::Name(n) => {
-            if let Some(e) = view.name(n)? {
+            // In a source, these come before any parameter of the same name.
+            let own = matches!(kind, Kind::Source)
+                && (n == "time" || n == "temper" || CONSTANTS.iter().any(|(c, _)| c == n));
+            let found = match view.argument(n) {
+                None if !own => view.name(n, kind)?,
+                argument => argument.cloned(),
+            };
+            if let Some(e) = found {
                 return Ok(e);
             }
             return match CONSTANTS.iter().find(|(c, _)| c == n) {
@@ -737,11 +811,10 @@ fn reduce(e: &Expr, view: &View, depth: usize) -> Result<Expr, String> {
             (Expr::Not(a), known)
         }
         Expr::Binary(op, a, b) => {
-            if let (BinOp::Pow, Expr::Neg(powers)) = (op, &**b) {
-                check_signed_exponent(&*sub(powers)?, powers, &sub)?;
-            }
             let (a, b) = (sub(a)?, sub(b)?);
-            if let (BinOp::Pow, Expr::Num(x), Expr::Num(y)) = (op, &*a, &*b) {
+            if let (Kind::Parameter(_), BinOp::Pow, Expr::Num(x), Expr::Num(y)) =
+                (kind, op, &*a, &*b)
+            {
                 // ngspice's `^` takes the base's magnitude in parameter
                 // expressions: (-2)^3 is 8 there.
                 if *x < 0.0 && x.powf(*y) != x.abs().powf(*y) {
@@ -757,7 +830,7 @@ fn reduce(e: &Expr, view: &View, depth: usize) -> Result<Expr, String> {
         Expr::Cond(c, a, b) => {
             let c = sub(c)?;
             if let Expr::Num(v) = *c {
-                return reduce(if v != 0.0 { a } else { b }, view, depth);
+                return reduce(if v != 0.0 { a } else { b }, view, kind);
             }
             (Expr::Cond(c, sub(a)?, sub(b)?), false)
         }
@@ -769,9 +842,9 @@ fn reduce(e: &Expr, view: &View, depth: usize) -> Result<Expr, String> {
         Expr::Call(name, args) => {
             let args = args
                 .iter()
-                .map(|a| reduce(a, view, depth))
+                .map(|a| reduce(a, view, kind))
                 .collect::<Result<Vec<_>, _>>()?;
-            if let Some((f, scope)) = view.function(name)? {
+            if let Some((f, scope)) = view.function(name) {
                 if args.len() != f.args.len() {
                     return Err(format!(
                         "{name}() takes {} arguments, found {}",
@@ -779,8 +852,8 @@ fn reduce(e: &Expr, view: &View, depth: usize) -> Result<Expr, String> {
                         args.len()
                     ));
                 }
-                if depth == MAX_CALLS {
-                    return Err(format!("{name}() calls itself, or nests too deep"));
+                if let (Kind::Parameter(_), Some(m)) = (kind, &f.ambiguity) {
+                    return Err(format!("{name}(): {m}"));
                 }
                 let call = View::Call {
                     function: name,
@@ -788,10 +861,11 @@ fn reduce(e: &Expr, view: &View, depth: usize) -> Result<Expr, String> {
                     scope,
                     site: view,
                 };
-                return reduce(&f.body, &call, depth + 1);
+                return scope.deeper(|| reduce(&f.body, &call, kind));
             }
             let known = args.iter().all(constant);
-            if let ("pwr", [Expr::Num(x), _]) = (name.as_str(), &args[..]) {
+            if let (Kind::Parameter(_), "pwr", [Expr::Num(x), _]) = (kind, name.as_str(), &args[..])
+            {
                 if *x < 0.0 {
                     return Err(format!(
                         "pwr({x}, ...) is ambiguous: ngspice drops the sign in parameter \
