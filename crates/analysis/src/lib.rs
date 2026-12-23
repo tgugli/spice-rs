@@ -1123,19 +1123,75 @@ mod tests {
         assert_eq!((w.time[0], w.voltages["a"][0]), (0.5e-3, 0.0));
     }
 
+    /// `w` at time `t`, read by linear interpolation.
+    fn at(w: &Waveform, ys: &[f64], t: f64) -> f64 {
+        let k = w.time.partition_point(|&s| s < t).max(1);
+        let (t0, t1) = (w.time[k - 1], w.time[k]);
+        ys[k - 1] + (ys[k] - ys[k - 1]) * (t - t0) / (t1 - t0)
+    }
+
     #[test]
-    fn sawtooth_jumps_at_every_repeat() {
-        // The wrap is a jump in the source's value at a breakpoint.
-        let w = tran_ok(
-            "t\nV1 in 0 PWL(0 0 10u 1) r=0\nR1 in out 1k\nC1 out 0 1n\n.tran 0.1u 45u\n.end\n",
-        );
-        for (t, v) in w.time.iter().zip(&w.voltages["in"]) {
-            let phase = (t / 10e-6).fract();
-            if (0.001..0.999).contains(&phase) {
-                assert!((v - phase).abs() < 1e-9, "t={t:e}: {v}");
+    fn source_jumps_are_reported_as_jumps() {
+        // A sawtooth, and a PULSE cut off by its period, 0.5 to 1 V up.
+        for src in ["PWL(0 0 10u 1) r=0", "PULSE(0 1 0 10u 1u 5u 10u)"] {
+            let w = tran_ok(&format!(
+                "t\nV1 in 0 {src}\nR1 in 0 1k\n.tran 1u 100u\n.end\n"
+            ));
+            for k in 0..4000 {
+                let t = (f64::from(k) + 0.5) * 25e-9;
+                let v = at(&w, &w.voltages["in"], t);
+                let want = (t / 10e-6).fract();
+                assert!((v - want).abs() < 1e-4, "{src} t={t:e}: {v} vs {want}");
             }
         }
-        assert!(w.time.len() < 3000, "{} points", w.time.len());
+    }
+
+    #[test]
+    fn states_tied_to_a_jumping_source_jump_with_it() {
+        let saw = "PWL(0 0 10u 1) r=0";
+        // i(v1) between jumps: C dv/dt and v / R, with no impulse left.
+        let w = tran_ok(&format!(
+            "t\nV1 in 0 {saw}\nC1 in 0 1n\nR1 in 0 1k\n.tran 0.1u 45u\n.end\n"
+        ));
+        for k in 0..450 {
+            let t = (f64::from(k) + 0.5) * 1e-7;
+            let v = (t / 10e-6).fract();
+            assert!((at(&w, &w.voltages["in"], t) - v).abs() < 1e-4, "t={t:e}");
+            let i = -(1e-9 * 1e5 + v / 1e3);
+            // (The very first step ramps the current up from 0.)
+            if k > 0 {
+                assert!((at(&w, &w.currents["v1"], t) - i).abs() < 1e-6, "t={t:e}");
+            }
+        }
+        // Two capacitors in series, and the dual: an inductor in series
+        // with a current source.
+        let w = tran_ok(&format!(
+            "t\nV1 in 0 {saw}\nC1 in m 1n\nC2 m 0 1n\nR1 m 0 1g\n.tran 0.1u 45u\n.end\n"
+        ));
+        assert!((at(&w, &w.voltages["m"], 35e-6) - 0.25).abs() < 1e-3);
+        let w = tran_ok(&format!(
+            "t\nI1 0 a {saw}\nL1 a b 1m\nR1 b 0 1k\n.tran 0.1u 45u\n.end\n"
+        ));
+        assert!((at(&w, &w.voltages["b"], 35e-6) - 500.0).abs() < 0.1);
+        // A state that isn't tied keeps its value across the jump.
+        let w = tran_ok(&format!(
+            "t\nV1 in 0 {saw}\nR1 in out 10k\nC1 out 0 1n\n.tran 0.1u 45u\n.end\n"
+        ));
+        let out = &w.voltages["out"];
+        assert!((at(&w, out, 10e-6) - at(&w, out, 10.01e-6)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn curved_source_onsets_are_resolved() {
+        let w = tran_ok("t\nV1 a 0 EXP(0 1 10u 10n 50u 10n)\nR1 a 0 1k\n.tran 1u 100u\n.end\n");
+        for k in 0..100 {
+            let dt = f64::from(k) * 1e-9;
+            let rise = 1.0 - (-dt / 10e-9).exp();
+            for (t0, want) in [(10e-6, rise), (50e-6, 1.0 - rise)] {
+                let v = at(&w, &w.voltages["a"], t0 + dt);
+                assert!((v - want).abs() < 3e-4, "{t0:e} + {dt:e}: {v} vs {want}");
+            }
+        }
     }
 
     #[test]

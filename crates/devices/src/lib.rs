@@ -46,7 +46,7 @@ pub mod vcvs;
 pub mod vswitch;
 
 pub use device::{
-    Ac, Bind, Build, Dc, DcMode, Device, DeviceError, History, Method, Nonlinear, Quantity,
+    Ac, Bind, Build, Corner, Dc, DcMode, Device, DeviceError, History, Method, Nonlinear, Quantity,
     Reactive, Step, Tran, Unknowns,
 };
 pub use diode::{thermal_voltage, Diode, BOLTZMANN, CHARGE, GMIN, T_NOMINAL};

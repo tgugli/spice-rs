@@ -19,6 +19,13 @@
 //!   breakpoint, hit exactly. The first two steps of the run and after each
 //!   breakpoint use backward Euler, whose damping keeps the trapezoidal rule
 //!   from ringing on the corner; every other step is trapezoidal.
+//! - Where a source jumps ([`spice_devices::Corner::jump`]), the run lands
+//!   on the breakpoint with the value from before the jump, then crosses it
+//!   in a step too short to see (`initial::settle`) and starts the next
+//!   segment from there. No error check sees the jump: no step length
+//!   could make it smooth. Where a source starts to curve, the first step
+//!   is limited to what the source asks for, since the checks below can't
+//!   judge it from one point.
 //! - After each step the local truncation error of every device state
 //!   variable ([`spice_devices::Reactive::states`]) is estimated from divided
 //!   differences of the accepted points since the last breakpoint
@@ -57,10 +64,10 @@
 //!   loosened to get past it.
 
 use crate::circuit::Circuit;
-use crate::initial::Start;
+use crate::initial::{self, Start};
 use crate::newton::{self, NewtonError};
 use crate::{Options, SimError, Waveform};
-use spice_devices::{History, Method, Quantity, Step, Tran};
+use spice_devices::{Corner, History, Method, Quantity, Step, Tran};
 use std::collections::BTreeMap;
 
 /// Allowed local truncation error per step, relative to the state's scale.
@@ -207,9 +214,13 @@ pub(crate) fn run(
         });
     }
     let mut breaks: Vec<f64> = Vec::new();
+    let mut corners: Vec<Corner> = Vec::new();
     for d in &c.devices {
         breaks.extend(d.breakpoints(&tran)?);
+        corners.extend(d.corners(&tran)?);
     }
+    corners.sort_by(|a, b| a.t.total_cmp(&b.t));
+    let mut corners = corners.into_iter().peekable();
     breaks.push(tstop);
     breaks.sort_by(f64::total_cmp);
     let h_min = MIN_STEP_REL * h_max;
@@ -461,14 +472,7 @@ pub(crate) fn run(
         }
 
         // Accept.
-        for (d, slot) in c.devices.iter().zip(&c.slots) {
-            if let Some(r) = d.reactive() {
-                r.tran_accept(&x_new, &step_info, &mut hist[slot.states.clone()]);
-            }
-        }
-        for (d, slot, states) in c.nonlinear() {
-            d.accept(&eval[slot], &mut hist[states]);
-        }
+        initial::accept(c, &step_info, &x_new, &eval, &mut hist);
         for (p, h) in state_peak.iter_mut().zip(&hist) {
             *p = p.max(h.y.abs());
         }
@@ -498,6 +502,36 @@ pub(crate) fn run(
             h = (0.1 * (breaks[next_break] - t)).min(h_max);
         } else if hits {
             next_break += 1;
+            // The corners this breakpoint stands for (those merged into it
+            // are less than 10 h_min later).
+            let (mut jump, mut first_step) = (false, f64::INFINITY);
+            while let Some(k) = corners.next_if(|k| k.t < t + 10.0 * h_min) {
+                jump |= k.jump;
+                first_step = first_step.min(k.first_step);
+            }
+            if let (true, Some(&next)) = (jump, breaks.get(next_break)) {
+                t = initial::settle(
+                    c,
+                    options,
+                    tran,
+                    h_max,
+                    (t, next),
+                    &mut x,
+                    &mut eval,
+                    &mut hist,
+                )?;
+                for (p, h) in state_peak.iter_mut().zip(&hist) {
+                    *p = p.max(h.y.abs());
+                }
+                for (p, v) in peak.iter_mut().zip(&x) {
+                    *p = p.max(v.abs());
+                }
+                time.push(t);
+                for (v, &k) in columns.iter_mut().zip(&reported_at) {
+                    v.push(x[k]);
+                }
+            }
+            h = h.min(first_step.max(10.0 * h_min));
             seg_t = vec![t];
             seg_y = vec![hist.iter().map(|h| h.y).collect()];
             seg_x = vec![x.clone()];

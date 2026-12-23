@@ -12,8 +12,8 @@
 //!   operating point than the one the hint asked for.
 //! - `.ic v(n)=x` holds the node during a transient run's own operating
 //!   point, and lets it go at t = 0. Other analyses don't use it, as in
-//!   ngspice. A node that can't be held there (one that a voltage source or
-//!   an inductor ties to another voltage) is an error.
+//!   ngspice. A node that can't be held there (such as one that a voltage
+//!   source or an inductor ties to another voltage) is an error.
 //! - With `uic` there is no operating point. The run starts from the state
 //!   the initial conditions give: each capacitor's voltage and inductor's
 //!   current is its `ic=`, or else follows from the `.ic` voltages, which
@@ -22,7 +22,8 @@
 //! Releasing held nodes, or starting from given states, makes the rest of
 //! the circuit jump at t = 0. [`release`] finds the solution just after:
 //! the one where every state still has its value and every other unknown
-//! satisfies the circuit's equations.
+//! satisfies the circuit's equations. [`settle`] does the same where a
+//! source jumps during the run.
 
 use crate::circuit::Circuit;
 use crate::newton::{self, NewtonError};
@@ -148,8 +149,9 @@ pub(crate) fn start(
             return Err(SimError::Netlist {
                 line: h.line,
                 message: format!(
-                    ".ic can't hold {name} at {:e} V: a voltage source or an inductor ties it \
-                     to another voltage ({v:e} V)",
+                    ".ic can't hold {name} at {:e} V: the rest of the circuit keeps it at \
+                     {v:e} V (look for a voltage source, an inductor, a junction or a very \
+                     small resistance there)",
                     h.volts
                 ),
             });
@@ -233,40 +235,96 @@ fn release(
         h: RELEASE_STEP_REL * h_max,
         method: Method::BackwardEuler,
     };
-    let params = newton::Params {
-        max_iterations: options.dc_max_iterations,
-        context: "in the initial solution of the transient analysis",
-        dc_hint: false,
-        damping: true,
-    };
-    let solve = |hist: &[History], x: &[f64], eval: &[f64]| {
-        let mut lin = Vec::with_capacity(c.devices.len() + hist.len());
-        for (d, slot) in c.devices.iter().zip(&c.slots) {
-            d.tran_linear(&step, &hist[slot.states.clone()], &mut lin)?;
-        }
-        let solve_from = |mut x: Vec<f64>, mut eval: Vec<f64>| {
-            newton::solve(c, &lin, &mut x, &mut eval, &params).map(|_| (x, eval))
+    let scratch = || Some((vec![0.0; c.u.len()], dc_start(c)));
+    let (x, eval) = short_step(c, options, &step, &hist, x, eval, scratch)?;
+    accept(c, &step, &x, &eval, &mut hist);
+    short_step(c, options, &step, &hist, &x, &eval, scratch)
+}
+
+/// Cross a jump of a source at time `t` in the middle of a run, as
+/// [`release`] crosses t = 0: two short steps, of which the first takes
+/// the impulse. `x`, `eval` and `hist` are the solution, evaluation points
+/// and history at `t`, before the jump, and become those at the time
+/// returned, after it. That is at most a quarter of the way to `next`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn settle(
+    c: &Circuit,
+    options: &Options,
+    tran: Tran,
+    h_max: f64,
+    (t, next): (f64, f64),
+    x: &mut Vec<f64>,
+    eval: &mut Vec<f64>,
+    hist: &mut [History],
+) -> Result<f64, SimError> {
+    let h = (RELEASE_STEP_REL * h_max).min((next - t) / 8.0);
+    let mut now = t;
+    for _ in 0..2 {
+        let step = Step {
+            tran,
+            t: now + h,
+            h,
+            method: Method::BackwardEuler,
         };
-        solve_from(x.to_vec(), eval.to_vec())
-            .or_else(|_| solve_from(vec![0.0; c.u.len()], dc_start(c)))
-            .map_err(|e| match e {
-                NewtonError::Solve(e) => e,
-                NewtonError::NoConvergence { iterations, detail } => SimError::NoConvergence {
-                    analysis: "tran at t=0".into(),
-                    detail: format!(
-                        "Newton-Raphson did not converge in {iterations} iterations; {detail}"
-                    ),
-                },
-            })
-    };
-    let (x, eval) = solve(&hist, x, eval)?;
+        now = step.t;
+        // Starting from scratch would forget the state of a switch.
+        (*x, *eval) = short_step(c, options, &step, hist, x, eval, || None)?;
+        accept(c, &step, x, eval, hist);
+    }
+    Ok(now)
+}
+
+/// Record an accepted step in the history.
+pub(crate) fn accept(c: &Circuit, step: &Step, x: &[f64], eval: &[f64], hist: &mut [History]) {
     for (d, slot) in c.devices.iter().zip(&c.slots) {
         if let Some(r) = d.reactive() {
-            r.tran_accept(&x, &step, &mut hist[slot.states.clone()]);
+            r.tran_accept(x, step, &mut hist[slot.states.clone()]);
         }
     }
     for (d, slot, states) in c.nonlinear() {
         d.accept(&eval[slot], &mut hist[states]);
     }
-    solve(&hist, &x, &eval)
+}
+
+/// Solve `step` from guess `x` and evaluation points `eval`, with the
+/// iterations and damping of an operating point, as its solution can be far
+/// from the guess; if that fails, from the guess `fallback` gives, if any.
+fn short_step(
+    c: &Circuit,
+    options: &Options,
+    step: &Step,
+    hist: &[History],
+    x: &[f64],
+    eval: &[f64],
+    fallback: impl Fn() -> Option<(Vec<f64>, Vec<f64>)>,
+) -> Result<(Vec<f64>, Vec<f64>), SimError> {
+    let t = step.t;
+    let context = format!("in the transient analysis at t={t:e}");
+    let params = newton::Params {
+        max_iterations: options.dc_max_iterations,
+        context: &context,
+        dc_hint: false,
+        damping: true,
+    };
+    let mut lin = Vec::with_capacity(c.devices.len() + hist.len());
+    for (d, slot) in c.devices.iter().zip(&c.slots) {
+        d.tran_linear(step, &hist[slot.states.clone()], &mut lin)?;
+    }
+    let solve_from = |mut x: Vec<f64>, mut eval: Vec<f64>| {
+        newton::solve(c, &lin, &mut x, &mut eval, &params).map(|_| (x, eval))
+    };
+    solve_from(x.to_vec(), eval.to_vec())
+        .or_else(|e| match fallback() {
+            Some((x, eval)) => solve_from(x, eval),
+            None => Err(e),
+        })
+        .map_err(|e| match e {
+            NewtonError::Solve(e) => e,
+            NewtonError::NoConvergence { iterations, detail } => SimError::NoConvergence {
+                analysis: format!("tran at t={t:e}"),
+                detail: format!(
+                    "Newton-Raphson did not converge in {iterations} iterations; {detail}"
+                ),
+            },
+        })
 }

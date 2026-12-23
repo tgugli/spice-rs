@@ -19,8 +19,8 @@
 
 use crate::waveform::{dc_mode_value, phasor, Wave};
 use crate::{
-    ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step,
-    Tran, Unknowns,
+    ac, Ac, Bind, Build, Corner, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive,
+    Step, Tran, Unknowns,
 };
 use spice_mna::System;
 use spice_netlist::{Element, SourceSpec};
@@ -94,6 +94,10 @@ impl Device for VoltageSource {
 
     fn breakpoints(&self, tran: &Tran) -> Result<Vec<f64>, DeviceError> {
         Ok(Wave::new(&self.name, &self.spec, tran.tstep, tran.tstop)?.breakpoints(tran.tstop))
+    }
+
+    fn corners(&self, tran: &Tran) -> Result<Vec<Corner>, DeviceError> {
+        Ok(Wave::new(&self.name, &self.spec, tran.tstep, tran.tstop)?.corners(tran.tstop))
     }
 
     fn tran_linear(

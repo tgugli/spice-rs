@@ -7,7 +7,7 @@
 //! `i(element)`, each sorted by name.
 //!
 //! - `.op`: the signals, then one row of values.
-//! - `.dc`: the sweep scale as ngspice names it (`v-sweep` or `i-sweep`),
+//! - `.dc`: the sweep scale as ngspice names it (`v-sweep`, `i-sweep` or `res-sweep`),
 //!   then the signals, then one row per sweep value.
 //! - `.tran`: `time`, then the signals, then one row per time point.
 //! - `.ac`: `frequency`, then `<signal>.re` and `<signal>.im` for each

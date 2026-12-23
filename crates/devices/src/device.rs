@@ -235,6 +235,21 @@ pub struct Tran {
     pub tstop: f64,
 }
 
+/// What the transient analysis must know about one of a device's
+/// breakpoints beyond its time (see [`Device::corners`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Corner {
+    /// The breakpoint's time.
+    pub t: f64,
+    /// Whether the input's value jumps there. At `t` itself it has the
+    /// value from before the jump.
+    pub jump: bool,
+    /// The longest step to take from there, s: how fast the input curves
+    /// away from the breakpoint, which no earlier point shows. Infinite
+    /// where it is straight.
+    pub first_step: f64,
+}
+
 /// One transient step, from the last accepted time point to `t`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Step {
@@ -303,6 +318,12 @@ pub trait Device {
     /// Times in `(0, tstop)` where the device's inputs have corners, which
     /// the run must step to exactly.
     fn breakpoints(&self, tran: &Tran) -> Result<Vec<f64>, DeviceError>;
+
+    /// The breakpoints at which the device's input jumps or starts to curve,
+    /// not only bends.
+    fn corners(&self, _tran: &Tran) -> Result<Vec<Corner>, DeviceError> {
+        Ok(Vec::new())
+    }
 
     /// The device's linear stamps for `step`, from its state history at the
     /// last accepted time point (empty unless [`Device::reactive`] is

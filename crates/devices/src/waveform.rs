@@ -9,7 +9,7 @@
 //! (since version 43) gives 0 instead of `vo` at t = 0, has other defaults
 //! and silently limits `mdi` to `fc / fs`.
 
-use crate::{DcMode, DeviceError};
+use crate::{Corner, DcMode, DeviceError};
 use spice_netlist::{SourceSpec, TranFunction};
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -200,6 +200,9 @@ impl Wave {
                 let mut time = t - td;
                 if time > per {
                     time -= per * (time / per).floor();
+                    if time <= wrap_tolerance(t, td, per) {
+                        time = per;
+                    }
                 }
                 if time <= 0.0 || time >= tr + pw + tf {
                     v1
@@ -314,6 +317,62 @@ impl Wave {
         out.retain(|&t| t > 0.0 && t < tstop);
         out
     }
+
+    /// The breakpoints where the waveform jumps (a PULSE or PWL whose
+    /// repetition doesn't start at the value the last one ended at) or
+    /// starts to curve (a delayed SIN, an EXP's rise and fall).
+    pub fn corners(&self, tstop: f64) -> Vec<Corner> {
+        // The step over which the chord of a curve whose second derivative
+        // is `1 / scale^2` of its amplitude is off by 1e-4 of it.
+        let curve = |t: f64, scale: f64| Corner {
+            t,
+            jump: false,
+            first_step: 8e-4f64.sqrt() * scale,
+        };
+        let jumps = |first: f64, period: f64| {
+            (0..)
+                .map(move |n| first + f64::from(n) * period)
+                .take_while(|&t| t < tstop)
+                .map(|t| Corner {
+                    t,
+                    jump: true,
+                    first_step: f64::INFINITY,
+                })
+                .collect()
+        };
+        let mut out: Vec<Corner> = match *self {
+            Wave::Constant(_) | Wave::Sffm { .. } => Vec::new(),
+            Wave::Pulse { v1, td, per, .. } if self.value(td + per) != v1 => jumps(td + per, per),
+            Wave::Pulse { .. } => Vec::new(),
+            Wave::Sin { td, freq, .. } => vec![curve(td, 1.0 / (2.0 * PI * freq.abs()))],
+            Wave::Exp {
+                td1,
+                tau1,
+                td2,
+                tau2,
+                ..
+            } => vec![curve(td1, tau1), curve(td2, tau2)],
+            Wave::Pwl {
+                ref points,
+                repeat_from: Some(k),
+                td,
+            } if points[k].1 != points[points.len() - 1].1 => {
+                let end = points[points.len() - 1].0;
+                jumps(td + end, end - points[k].0)
+            }
+            Wave::Pwl { .. } => Vec::new(),
+        };
+        out.retain(|c| c.t > 0.0 && c.t < tstop);
+        out
+    }
+}
+
+/// How far past the start of a repetition `t` may be and still count as the
+/// end of the one before, which is the same instant: the rounding of `t`.
+/// If the values there differ, the jump must be on the same side of the
+/// breakpoint every time (see [`Corner::jump`]).
+fn wrap_tolerance(t: f64, td: f64, end: f64) -> f64 {
+    16.0 * f64::EPSILON * (t.abs() + td + end.abs())
 }
 
 /// A PWL's value at time `t`: linear between its points, constant before
@@ -329,11 +388,7 @@ fn pwl_value(points: &[(f64, f64)], repeat_from: Option<usize>, t: f64, td: f64)
         let from = points[k].0;
         let period = end - from;
         time -= period * ((time - from) / period).floor();
-        // A repetition's last instant is the next one's first. It has the
-        // last point's value, as at `end` itself, also when rounding puts
-        // `t` just past it: if the two values differ, the jump must be on
-        // the same side of the breakpoint there every time.
-        if time - from <= 16.0 * f64::EPSILON * (t.abs() + td + end.abs()) {
+        if time - from <= wrap_tolerance(t, td, end) {
             return last;
         }
     }
