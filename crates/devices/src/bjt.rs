@@ -31,7 +31,7 @@
 //! | `EG` | energy gap for `IS`, eV | 1.11 | >= 0 |
 //! | `XTI` | temperature exponent of `IS` | 3 | any |
 //! | `XTB` | temperature exponent of `BF` and `BR` | 0 | any |
-//! | `TRB1` (`TRB`), `TRB2` | coefficients of `RB`, 1/K, 1/K² | 0 | any |
+//! | `TRB1` (`TRB`), `TRB2` | coefficients of `RB`, 1/K, 1/K² | 0 | 0 only |
 //! | `TRC1` (`TRC`), `TRC2` | coefficients of `RC`, 1/K, 1/K² | 0 | any |
 //! | `TRE1` (`TRE`), `TRE2` | coefficients of `RE`, 1/K, 1/K² | 0 | any |
 //!
@@ -43,10 +43,10 @@
 //! `f = (T / TNOM - 1) EG / vt + XTI ln(T / TNOM)` and `b = (T /
 //! TNOM)^XTB`: `IS` is multiplied by `exp(f)`, `BF` and `BR` by `b`, `ISE`
 //! by `exp(f / NE) / b`, `ISC` by `exp(f / NC) / b`, and each resistance by
-//! `1 + TR1 (T - TNOM) + TR2 (T - TNOM)²`. (One difference: in ngspice
-//! `RBM` defaults to `RB` at `TNOM` and doesn't follow `TRB1` and `TRB2`, so
-//! high injection divides what they add. Here the whole of `RB` follows
-//! them.)
+//! `1 + TR1 (T - TNOM) + TR2 (T - TNOM)²`. `RB` stays
+//! constant: with `TRB1` or `TRB2`, ngspice's base resistance depends on the
+//! bias, since `RBM` defaults to `RB` at `TNOM` and doesn't follow them. That
+//! needs the `RBM` model, so a nonzero `TRB1` or `TRB2` is refused.
 //!
 //! The model is ngspice-42's `bjtload.c`, written for an NPN with
 //! `vbe` and `vbc` the internal junction voltages; a PNP is the same with
@@ -149,9 +149,8 @@ pub struct BjtModel {
     /// Temperature exponents of `is`, and of `bf` and `br`.
     pub xti: f64,
     pub xtb: f64,
-    /// First and second order temperature coefficients of `rb`, `rc` and
-    /// `re`, 1/K and 1/K².
-    pub trb: [f64; 2],
+    /// First and second order temperature coefficients of `rc` and `re`,
+    /// 1/K and 1/K².
     pub trc: [f64; 2],
     pub tre: [f64; 2],
 }
@@ -183,7 +182,7 @@ impl BjtModel {
         let (mut ise, mut ne, mut isc, mut nc) = (0.0, 1.5, 0.0, 2.0);
         let (mut rb, mut rc, mut re) = (0.0, 0.0, 0.0);
         let (mut tnom, mut eg, mut xti, mut xtb) = (None, 1.11, 3.0, 0.0);
-        let (mut trb, mut trc, mut tre) = ([0.0; 2], [0.0; 2], [0.0; 2]);
+        let (mut trc, mut tre) = ([0.0; 2], [0.0; 2]);
         let bad = |msg: String| Err(DeviceError::at(m.line, msg));
         for (p, v) in &m.params {
             let v = *v;
@@ -198,8 +197,13 @@ impl BjtModel {
                 }
                 "xti" => Some(&mut xti),
                 "xtb" => Some(&mut xtb),
-                "trb" | "trb1" => Some(&mut trb[0]),
-                "trb2" => Some(&mut trb[1]),
+                "trb" | "trb1" | "trb2" if v == 0.0 => continue,
+                "trb" | "trb1" | "trb2" => {
+                    return bad(format!(
+                        "{p} is not supported (ngspice's base resistance then depends on \
+                         the bias, which needs its RBM model)"
+                    ))
+                }
                 "trc" | "trc1" => Some(&mut trc[0]),
                 "trc2" => Some(&mut trc[1]),
                 "tre" | "tre1" => Some(&mut tre[0]),
@@ -232,7 +236,7 @@ impl BjtModel {
                     return bad(format!(
                         "BJT model parameter {p:?} is not supported (IS, BF, BR, NF, NR, \
                          VAF, VAR, IKF, IKR, ISE, NE, ISC, NC, RB, RC, RE, TNOM, EG, XTI, \
-                         XTB, TRB1, TRB2, TRC1, TRC2, TRE1, TRE2)"
+                         XTB, TRC1, TRC2, TRE1, TRE2)"
                     ))
                 }
             };
@@ -275,7 +279,6 @@ impl BjtModel {
             eg,
             xti,
             xtb,
-            trb,
             trc,
             tre,
         })
@@ -300,7 +303,6 @@ impl BjtModel {
             br: temps.positive("BR", self.br * beta)?,
             ise: leakage("ISE", self.ise, self.ne)?,
             isc: leakage("ISC", self.isc, self.nc)?,
-            rb: temps.resistance("RB", self.rb, self.trb[0], self.trb[1])?,
             rc: temps.resistance("RC", self.rc, self.trc[0], self.trc[1])?,
             re: temps.resistance("RE", self.re, self.tre[0], self.tre[1])?,
             vt: temps.vt(),
@@ -1064,7 +1066,7 @@ mod tests {
     fn temperature_scales_the_parameters() {
         let m = model(
             "IS=1e-15 BF=100 BR=2 NE=1.6 ISE=1e-14 ISC=1e-13 RB=100 RC=10 RE=1 TNOM=50 EG=1.2 \
-             XTI=2.5 XTB=1.7 TRB=1m TRC1=2m TRC2=10u TRE1=-1m",
+             XTI=2.5 XTB=1.7 TRC1=2m TRC2=10u TRE1=-1m",
         );
         let tnom = m.tnom.unwrap();
         assert_eq!(tnom, 323.15);
@@ -1085,7 +1087,7 @@ mod tests {
             ("br", p.br, 2.0 * b),
             ("ise", p.ise, 1e-14 * (f / 1.6).exp() / b),
             ("isc", p.isc, 1e-13 * (f / 2.0).exp() / b),
-            ("rb", p.rb, 105.0),
+            ("rb", p.rb, 100.0),
             ("rc", p.rc, 11.25),
             ("re", p.re, 0.95),
             ("vt", p.vt, vt),
@@ -1093,7 +1095,17 @@ mod tests {
             assert!((got - want).abs() < 1e-12 * want, "{what}: {got} vs {want}");
         }
         assert!(m.at_temperature(&Temps { t: 1e5, tnom }).is_err());
-        let n = parse(".model qm NPN(TNOM=-300)");
-        assert!(BjtModel::from_model(&n.models["qm"]).is_err());
+        for (p, name) in [
+            ("TNOM=-300", "tnom"),
+            ("TRB=1m", "trb"),
+            ("TRB2=1u", "trb2"),
+        ] {
+            let n = parse(&format!(".model qm NPN(RB=100 {p})"));
+            let e = BjtModel::from_model(&n.models["qm"])
+                .unwrap_err()
+                .to_string();
+            assert!(e.starts_with(&format!("line 2: {name} ")), "{e}");
+        }
+        model("RB=100 TRB1=0 TRB2=0");
     }
 }
