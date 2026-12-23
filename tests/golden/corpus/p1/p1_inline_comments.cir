@@ -1,0 +1,9 @@
+Inline comments after semicolons and dollar signs on elements and cards
+* features: res cap vsrc inline_comment ac
+* golden: v(out)
+V1 in 0 DC 0 AC 1   ; the source
+R1 in out 1k        $ series resistor
+C1 out 0 47n ; shunt capacitor
+R2 out 0 100k $ load
+.ac dec 10 100 100k ; sweep
+.end

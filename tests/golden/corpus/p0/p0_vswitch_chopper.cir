@@ -1,0 +1,13 @@
+Voltage-controlled switch charging and releasing an RC node, driven by a slow pulse
+* features: res cap vsrc src_pulse vswitch tran
+* golden: v(sw) v(out)
+V1 in 0 DC 5
+Vc ctl 0 PULSE(0 2 10u 5u 5u 20u 60u)
+S1 in sw ctl 0 smod
+C1 sw 0 10n
+R2 sw 0 10k
+R1 sw out 1k
+C2 out 0 1n
+.model smod SW(VT=1 VH=0.2 RON=100 ROFF=1meg)
+.tran 0.1u 200u
+.end

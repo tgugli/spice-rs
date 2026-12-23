@@ -1,0 +1,12 @@
+Four-terminal NPN with a substrate junction capacitance loading the collector
+* features: res vsrc src_pulse bjt bjt_charge tran
+* golden: v(c)
+Vcc vcc 0 DC 5
+Vsub sub 0 DC -5
+V1 in 0 PULSE(0.6 0.75 10n 2n 2n 200n 400n)
+Rb in b 1k
+Rc vcc c 10k
+Q1 c b 0 sub qs
+.model qs NPN(IS=1e-16 BF=100 CJS=2p VJS=0.6 MJS=0.5 CJC=1p TF=0.2n)
+.tran 0.5n 400n
+.end

@@ -1,0 +1,10 @@
+Zener shunt regulator swept from reverse breakdown through forward conduction
+* features: res vsrc diode diode_bv dc
+* golden: v(z) i(v1)
+V1 in 0 DC 0
+R1 in z 330
+D1 0 z dz
+RL z 0 2.2k
+.model dz D(IS=1e-14 N=1 RS=3 BV=5.1 IBV=5m)
+.dc V1 -3 15 0.05
+.end

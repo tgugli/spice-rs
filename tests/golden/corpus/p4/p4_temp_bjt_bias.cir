@@ -1,0 +1,13 @@
+BJT bias point at -20 C, set through .options temp
+* features: res vsrc bjt options temp device_temp op
+* golden: v(b) v(c) v(e)
+.options temp=-20
+Vcc vcc 0 DC 12
+R1 vcc b 47k
+R2 b 0 10k
+Rc vcc c 3.3k
+Re e 0 1k
+Q1 c b e qn
+.model qn NPN(IS=1e-15 BF=150 VAF=80)
+.op
+.end

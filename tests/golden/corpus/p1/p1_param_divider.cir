@@ -1,0 +1,11 @@
+Resistor divider whose values are parameters, one defined from another
+* features: res vsrc param op
+* golden: v(mid) v(low) i(v1)
+.param vin=9 rtop=4.7k
+.param rbot={2*rtop} rlow={rtop/2}
+V1 in 0 DC {vin}
+R1 in mid {rtop}
+R2 mid low {rbot}
+R3 low 0 {rlow}
+.op
+.end

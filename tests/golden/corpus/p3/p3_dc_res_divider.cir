@@ -1,0 +1,8 @@
+DC sweep of a divider's lower resistor value
+* features: res vsrc dc_res dc
+* golden: v(mid) i(v1)
+V1 in 0 DC 10
+R1 in mid 4.7k
+R2 mid 0 1k
+.dc R2 1k 20k 500
+.end

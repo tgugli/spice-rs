@@ -1,0 +1,8 @@
+Transient output that starts at tstart, well after the RC has settled
+* features: res cap vsrc src_sin tran_tstart tran
+* golden: v(in) v(out)
+V1 in 0 SIN(0 1 1k)
+R1 in out 1k
+C1 out 0 470n
+.tran 5u 10m 6m
+.end

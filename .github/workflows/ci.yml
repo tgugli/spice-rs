@@ -44,6 +44,28 @@ jobs:
             echo "$changed"
             exit 1
           fi
+      # tests/corpus/enabled.txt turns corpus tests on as features are built.
+      # Implementation PRs add to it freely; removing a line turns tests off,
+      # which could hide a regression, so that needs the owner's label too.
+      - name: Guard corpus features from being disabled
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'approved-reference-change') }}
+        run: |
+          removed=$(git diff --unified=0 "$BASE_SHA...$HEAD_SHA" -- tests/corpus/enabled.txt \
+            | grep -E '^-[^-#]' | grep -vE '^-[[:space:]]*$' || true)
+          if [ -z "$removed" ]; then
+            echo "No corpus features disabled."
+          elif [ "$APPROVED" = "true" ]; then
+            echo "Corpus features disabled, approved by label:"
+            echo "$removed"
+          else
+            echo "::error::This PR removes features from tests/corpus/enabled.txt without the 'approved-reference-change' label:"
+            echo "$removed"
+            exit 1
+          fi
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2

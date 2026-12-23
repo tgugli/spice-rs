@@ -1,0 +1,10 @@
+Bridge of tempco resistors swept over temperature
+* features: res vsrc res_tc temp dc_temp dc
+* golden: v(a) v(b)
+V1 in 0 DC 5
+R1 in a 1k tc1=4e-3
+R2 a 0 1k
+R3 in b 1k
+R4 b 0 1k tc1=-1e-3 tc2=2e-6
+.dc temp -50 150 10
+.end

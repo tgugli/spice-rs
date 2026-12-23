@@ -1,0 +1,9 @@
+VCCS with a VALUE expression: a tanh transconductor driven by a sine
+* features: res cap vsrc src_sin vccs eg_value tran
+* golden: v(out)
+V1 in 0 SIN(0 0.3 10k)
+G1 0 out VALUE={1m*tanh(v(in)/0.05)}
+R1 out 0 2k
+C1 out 0 1n
+.tran 0.2u 300u
+.end

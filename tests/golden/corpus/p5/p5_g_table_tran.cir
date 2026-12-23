@@ -1,0 +1,8 @@
+VCCS with a TABLE of current against voltage, driven by a triangle
+* features: res vsrc src_pwl vccs eg_table tran
+* golden: v(out)
+V1 in 0 PWL(0 -2 1m 2 2m -2)
+G1 0 out TABLE {v(in)} = (-2, 0) (0, 1m) (1, 1.5m) (2, 1.6m)
+R1 out 0 1k
+.tran 2u 2m
+.end

@@ -1,0 +1,8 @@
+Inductor with an initial current ringing into a capacitor (uic)
+* features: res cap ind ic_element uic tran
+* golden: v(a) i(l1)
+L1 a 0 1m IC=10m
+C1 a 0 100n IC=0
+R1 a 0 2k
+.tran 0.1u 300u uic
+.end

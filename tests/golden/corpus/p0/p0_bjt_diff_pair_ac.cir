@@ -1,0 +1,15 @@
+Resistively loaded NPN differential pair with a tail resistor, small-signal gain
+* features: res vsrc bjt ac
+* golden: v(c1) v(c2) v(t)
+Vcc vcc 0 DC 10
+Vee vee 0 DC -10
+V1 b1 0 DC 0 AC 0.5
+V2 b2 0 DC 0 AC -0.5
+Rc1 vcc c1 10k
+Rc2 vcc c2 10k
+Q1 c1 b1 t qn
+Q2 c2 b2 t qn
+Rt t vee 9.3k
+.model qn NPN(IS=1e-16 BF=200 VAF=100 RB=100 RC=10 RE=1)
+.ac dec 10 10 1meg
+.end

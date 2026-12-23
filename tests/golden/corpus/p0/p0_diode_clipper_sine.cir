@@ -1,0 +1,13 @@
+Series-resistor diode clipper with offset references on both rails
+* features: res vsrc src_sin diode tran
+* golden: v(out) i(vhi) i(vlo)
+V1 in 0 SIN(0 4 500)
+R1 in out 470
+D1 out hi dc1
+Vhi hi 0 DC 1.5
+D2 lo out dc1
+Vlo lo 0 DC -2
+RL out 0 47k
+.model dc1 D(IS=5n N=1.8 RS=1)
+.tran 10u 4m
+.end

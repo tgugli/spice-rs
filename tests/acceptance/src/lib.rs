@@ -12,6 +12,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 pub mod analytic;
+pub mod corpus;
 
 /// A path relative to the repository root.
 pub fn repo_path(rel: &str) -> PathBuf {
@@ -110,6 +111,17 @@ pub struct Tolerances {
     pub analytic: AnalyticTol,
     pub properties: PropertyTol,
     pub parser: ParserTol,
+    /// Corpus block kinds beyond op, dc, ac and tran, which use the
+    /// sections above.
+    pub corpus: std::collections::BTreeMap<String, KindTol>,
+}
+
+/// `rel` and `abs` for one corpus block kind.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KindTol {
+    pub rel: f64,
+    pub abs: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -784,6 +796,25 @@ mod tests {
             assert!(
                 value > 0.0 && value <= ceiling,
                 "{name} = {value} is outside (0, {ceiling}]"
+            );
+        }
+        // Every corpus kind has a ceiling, so a new kind needs one here.
+        let corpus_ceilings = [
+            ("tf", 1e-5, 1e-11),
+            ("noise", 1e-4, 1e-20),
+            ("pz", 1e-5, 1e-8),
+            ("sens", 1e-2, 1e-11),
+            ("meas", 1e-2, 1e-8),
+            ("four", 1e-2, 1e-8),
+        ];
+        for (kind, k) in &t.corpus {
+            let &(_, rel_max, abs_max) = corpus_ceilings
+                .iter()
+                .find(|c| c.0 == kind)
+                .unwrap_or_else(|| panic!("corpus.{kind} has no ceiling in this test"));
+            assert!(
+                k.rel > 0.0 && k.rel <= rel_max && k.abs >= 0.0 && k.abs <= abs_max,
+                "corpus.{kind} = {k:?} is outside (0, {rel_max}] / [0, {abs_max}]"
             );
         }
     }

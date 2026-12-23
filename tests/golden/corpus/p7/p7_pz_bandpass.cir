@@ -1,0 +1,10 @@
+Poles and zeros of an RLC band-pass with a bridging capacitor
+* features: res cap ind vsrc pz
+V1 in 0 DC 0 AC 1
+R1 in t 1k
+L1 t 0 1m
+C1 t 0 100n
+C2 in t 1n
+R2 t 0 20k
+.pz in 0 t 0 vol pz
+.end

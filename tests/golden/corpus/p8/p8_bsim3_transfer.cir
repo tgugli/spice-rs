@@ -1,0 +1,9 @@
+BSIM3v3 NMOS transfer curve from subthreshold to strong inversion, mostly default parameters
+* features: vsrc mos1 mos1_cap bsim3 dc
+* golden: i(vd)
+Vg g 0 DC 0
+Vd d 0 DC 1.2
+M1 d g 0 0 nb3 L=0.18u W=2u AD=1p AS=1p PD=5u PS=5u
+.model nb3 NMOS(LEVEL=8 VERSION=3.3 TOX=4n VTH0=0.4 U0=400 NCH=1.7e17)
+.dc Vg 0 1.8 0.01
+.end

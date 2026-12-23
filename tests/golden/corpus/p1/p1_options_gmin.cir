@@ -1,0 +1,12 @@
+A reverse-biased diode chain where a raised gmin sets the leakage
+* features: res vsrc diode options op
+* xyce: skip, the netlist tests ngspice .options that the Xyce run drops
+* golden: v(a) v(b) i(v1)
+.options gmin=1e-9
+V1 in 0 DC -10
+R1 in a 1meg
+D1 a b dleak
+D2 b 0 dleak
+.model dleak D(IS=1e-15)
+.op
+.end

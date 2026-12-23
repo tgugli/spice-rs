@@ -1,0 +1,9 @@
+MOSFET level 3 output curve, with velocity saturation, DIBL and kappa
+* features: vsrc mos1 mos1_cap mos3 dc
+* golden: i(vd)
+Vg g 0 DC 2
+Vd d 0 DC 0
+M1 d g 0 0 n3 L=1u W=10u
+.model n3 NMOS(LEVEL=3 VTO=0.7 KP=80u GAMMA=0.4 PHI=0.7 TOX=15n NSUB=3e16 VMAX=1e5 THETA=0.1 ETA=0.02 KAPPA=0.5)
+.dc Vd 0 3.3 0.033
+.end

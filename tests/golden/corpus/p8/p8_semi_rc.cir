@@ -1,0 +1,12 @@
+Semiconductor resistor and capacitor models sized by length and width
+* features: res cap vsrc semi_rc ac
+* golden: v(a) v(out)
+V1 in 0 DC 0 AC 1
+R1 in a rpoly L=20u W=2u
+C1 a 0 cmim L=20u W=20u
+R2 a out rpoly L=10u W=1u
+C2 out 0 cmim L=10u W=10u
+.model rpoly R(RSH=100)
+.model cmim C(CJ=1e-3 CJSW=1e-9)
+.ac dec 20 1k 1g
+.end

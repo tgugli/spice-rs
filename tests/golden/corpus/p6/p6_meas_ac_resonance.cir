@@ -1,0 +1,11 @@
+AC measurements of a resonant tank: peak frequency and magnitude
+* features: res cap ind vsrc ac ac_lin meas_ac
+* golden: v(t)
+V1 in 0 DC 0 AC 1
+R1 in t 10k
+L1 t 0 1m
+C1 t 0 10n
+.ac lin 401 40k 60k
+.meas ac vpeak max vm(t)
+.meas ac fhalf when vm(t)=0.5 rise=1
+.end

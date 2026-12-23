@@ -1,0 +1,10 @@
+N-channel JFET source follower with a source resistor, gate swept
+* features: res vsrc jfet dc
+* golden: v(s) i(vdd)
+Vdd vdd 0 DC 15
+Vg g 0 DC 0
+J1 vdd g s jn
+Rs s 0 4.7k
+.model jn NJF(VTO=-2 BETA=1.3m LAMBDA=0.01 IS=1e-14)
+.dc Vg -4 4 0.05
+.end

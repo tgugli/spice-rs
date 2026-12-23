@@ -1,0 +1,9 @@
+Behavioral current proportional to a control voltage charging a capacitor
+* features: res cap vsrc src_pwl bsource tran
+* golden: v(c)
+Vctl ctl 0 PWL(0 0.5 1m 2 2m 0.5)
+B1 0 c I = 10u*v(ctl)
+C1 c 0 10n
+R1 c 0 100k
+.tran 2u 2m
+.end

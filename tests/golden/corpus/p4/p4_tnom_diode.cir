@@ -1,0 +1,10 @@
+Diode model parameters given at TNOM = 50 C, simulated at 27 C
+* features: res vsrc diode options temp device_temp op
+* golden: v(a) i(v1)
+.options tnom=50
+V1 in 0 DC 5
+R1 in a 2k
+D1 a 0 dd
+.model dd D(IS=1e-13 N=1.1 RS=2)
+.op
+.end

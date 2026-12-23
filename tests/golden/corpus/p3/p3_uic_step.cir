@@ -1,0 +1,10 @@
+uic with no initial conditions: every capacitor and inductor starts from zero
+* features: res cap ind vsrc uic tran
+* golden: v(a) v(b) i(l1)
+V1 in 0 DC 2
+R1 in a 50
+L1 a b 1m
+C1 b 0 1u
+R2 b 0 1k
+.tran 1u 1m uic
+.end

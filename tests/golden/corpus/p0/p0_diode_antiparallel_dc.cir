@@ -1,0 +1,11 @@
+Anti-parallel diode limiter swept through both polarities
+* features: res vsrc diode dc
+* golden: v(out) i(v1)
+V1 in 0 DC 0
+R1 in out 1k
+D1 out 0 dsi
+D2 0 out dsi
+RL out 0 10k
+.model dsi D(IS=4n N=1.9 RS=0.5)
+.dc V1 -3 3 0.02
+.end

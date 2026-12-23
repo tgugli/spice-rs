@@ -1,0 +1,12 @@
+Transfer function from a current source to a current, through an F source
+* features: res vsrc isrc cccs tf
+I1 0 a DC 1m
+R1 a 0 2k
+Vs a m DC 0
+R2 m 0 1k
+F1 0 o Vs 5
+Ro o 0 1k
+Vmeas o p DC 0
+R3 p 0 1k
+.tf i(vmeas) I1
+.end

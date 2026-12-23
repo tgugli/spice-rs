@@ -1,0 +1,11 @@
+CMOS inverter transient with level 2 devices and their capacitances
+* features: vsrc src_pulse mos1 mos1_cap mos2 tran
+* golden: v(out)
+Vdd vdd 0 DC 5
+V1 in 0 PULSE(0 5 1n 0.5n 0.5n 10n 20n)
+M1 out in 0 0 n2 L=1u W=4u AD=4p AS=4p PD=10u PS=10u
+M2 out in vdd vdd p2 L=1u W=10u AD=10p AS=10p PD=22u PS=22u
+.model n2 NMOS(LEVEL=2 VTO=0.8 KP=60u GAMMA=0.5 PHI=0.6 TOX=20n NSUB=1e16 CGSO=0.2n CGDO=0.2n CJ=0.4m CJSW=0.3n)
+.model p2 PMOS(LEVEL=2 VTO=-0.8 KP=25u GAMMA=0.6 PHI=0.6 TOX=20n NSUB=2e16 CGSO=0.2n CGDO=0.2n CJ=0.5m CJSW=0.35n)
+.tran 20p 40n
+.end

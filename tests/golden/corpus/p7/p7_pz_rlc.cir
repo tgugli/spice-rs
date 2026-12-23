@@ -1,0 +1,8 @@
+Complex poles of a series RLC's voltage across the capacitor
+* features: res cap ind vsrc pz
+V1 in 0 DC 0 AC 1
+R1 in a 20
+L1 a b 1m
+C1 b 0 1u
+.pz in 0 b 0 vol pz
+.end

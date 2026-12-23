@@ -1,0 +1,11 @@
+RC step response measured: 10-90% rise time, maximum, minimum
+* features: res cap vsrc src_pulse tran meas_tran
+* golden: v(out)
+V1 in 0 PULSE(0 1 10u 10n 10n 200u 400u)
+R1 in out 1k
+C1 out 0 10n
+.tran 0.1u 400u
+.meas tran trise trig v(out) val=0.1 rise=1 targ v(out) val=0.9 rise=1
+.meas tran vmax max v(out)
+.meas tran vmin min v(out) from=100u to=400u
+.end

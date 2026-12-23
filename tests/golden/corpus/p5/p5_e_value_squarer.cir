@@ -1,0 +1,8 @@
+VCVS with a VALUE expression squaring its input, swept
+* features: res vsrc vcvs eg_value dc
+* golden: v(out)
+V1 in 0 DC 0
+E1 out 0 VALUE={v(in)*v(in)/2}
+R1 out 0 1k
+.dc V1 -2 2 0.05
+.end

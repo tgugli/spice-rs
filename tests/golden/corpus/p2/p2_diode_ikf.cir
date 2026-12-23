@@ -1,0 +1,9 @@
+Diode forward curve into high injection, where IKF bends the current
+* features: res vsrc diode diode_hi dc
+* golden: v(a) i(v1)
+V1 in 0 DC 0
+R1 in a 1
+D1 a 0 dhi
+.model dhi D(IS=1e-13 N=1 RS=0.1 IKF=10m)
+.dc V1 0 2 0.01
+.end

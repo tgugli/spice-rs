@@ -1,0 +1,498 @@
+# Every feature the test corpus covers, the implementation phase it belongs
+# to, and how to spot it in a netlist.
+#
+# Phases run from the features most real netlists need to the most
+# specialized. A corpus test belongs to the latest phase among its features,
+# and lives in that phase's directory (p0/, p1/, ...).
+#
+# `detect` holds regular expressions (Rust `regex` syntax). A netlist whose
+# logical lines (title and `*` comments dropped, `+` continuations joined,
+# lowercased, whitespace collapsed) match any of them uses the feature, and
+# must name it on its `* features:` line. A netlist may name features that
+# can't be detected from its text (gmin stepping, say), but never omit one
+# that can.
+#
+# Owner-only: CI fails a PR that changes this file without the
+# approved-reference-change label. Implementation threads enable features in
+# tests/corpus/enabled.txt instead.
+
+# ------------------------------------------------------------------ phases
+
+[phase.0]
+title = "Baseline"
+summary = "What main or the open device PRs (#23 to #29) already build: R, L, C, independent V and I with DC, AC, PULSE and SIN, the diode's DC core, K, E, F, G, H, J, M (level 1), Q (Gummel-Poon DC), S and W, under .op, single-source .dc, .ac dec and .tran from 0. These tests combine them in circuits the device PRs' own tests don't."
+
+[phase.1]
+title = "Netlist language"
+summary = "What it takes to read real netlists at all: .param and {expressions}, subcircuits, .include and .lib, .func, .global, inline comments and .options. Present in roughly a third to a half of the netlists in ngspice's examples and Xyce's regression suite."
+
+[phase.2]
+title = "Device charge storage and instance parameters"
+summary = "Junction and diffusion capacitance for D, Q, J and M, diode breakdown and high injection, BJT base-resistance modulation, and the instance parameters every model shares: area, m= and off. Any transistor circuit's transient or AC response depends on these."
+
+[phase.3]
+title = "Sources, initial conditions and analysis variants"
+summary = "PWL, EXP, SFFM and AM sources, IC= on C, L and devices, .ic, .nodeset, uic, .tran with tstart > 0, .ac lin and oct, nested .dc and sweeping a resistor."
+
+[phase.4]
+title = "Temperature and convergence"
+summary = ".temp, TNOM, .dc over temperature, per-instance temp and dtemp, temperature coefficients and the device temperature models, Gear integration, and circuits whose operating point needs gmin or source stepping."
+
+[phase.5]
+title = "Behavioral sources"
+summary = "B sources, E and G with VALUE and TABLE, POLY forms of E, F, G and H."
+
+[phase.6]
+title = "Measurements"
+summary = ".meas on transient, AC and DC results, and .four."
+
+[phase.7]
+title = "Small-signal analyses"
+summary = ".tf, .noise, .sens and .pz."
+
+[phase.8]
+title = "Advanced models and distributed elements"
+summary = "MOS levels 2 and 3, BSIM3, BSIM4, JFET level 2, the semiconductor R and C models, lossless (T) and lossy (O) transmission lines and the distributed RC line (U)."
+
+# ---------------------------------------------------------- phase 0: baseline
+
+[feature.res]
+phase = 0
+summary = "R: linear resistor"
+detect = ['^r\S*\s']
+
+[feature.cap]
+phase = 0
+summary = "C: linear capacitor"
+detect = ['^c\S*\s']
+
+[feature.ind]
+phase = 0
+summary = "L: linear inductor"
+detect = ['^l\S*\s']
+
+[feature.vsrc]
+phase = 0
+summary = "V: independent voltage source, DC and AC values"
+detect = ['^v\S*\s']
+
+[feature.isrc]
+phase = 0
+summary = "I: independent current source, DC and AC values"
+detect = ['^i\S*\s']
+
+[feature.src_pulse]
+phase = 0
+summary = "PULSE(...) on V and I"
+detect = ['^[vi]\S*\s.*\bpulse\b']
+
+[feature.src_sin]
+phase = 0
+summary = "SIN(...) on V and I"
+detect = ['^[vi]\S*\s.*\bsin\b']
+
+[feature.diode]
+phase = 0
+summary = "D: diode DC core (IS, N, RS)"
+detect = ['^d\S*\s']
+
+[feature.mutual]
+phase = 0
+summary = "K: mutual inductance (PR #23)"
+detect = ['^k\S*\s']
+
+[feature.vcvs]
+phase = 0
+summary = "E: linear voltage-controlled voltage source (PR #24)"
+detect = ['^e\S*\s']
+
+[feature.vccs]
+phase = 0
+summary = "G: linear voltage-controlled current source (PR #24)"
+detect = ['^g\S*\s']
+
+[feature.cccs]
+phase = 0
+summary = "F: linear current-controlled current source (PR #25)"
+detect = ['^f\S*\s']
+
+[feature.ccvs]
+phase = 0
+summary = "H: linear current-controlled voltage source (PR #25)"
+detect = ['^h\S*\s']
+
+[feature.jfet]
+phase = 0
+summary = "J: JFET level 1, DC (PR #26)"
+detect = ['^j\S*\s']
+
+[feature.bjt]
+phase = 0
+summary = "Q: Gummel-Poon BJT, DC (PR #27)"
+detect = ['^q\S*\s']
+
+[feature.mos1]
+phase = 0
+summary = "M: MOSFET level 1, DC (PR #28)"
+detect = ['^m\S*\s']
+
+[feature.vswitch]
+phase = 0
+summary = "S: voltage-controlled switch (PR #29)"
+detect = ['^s\S*\s']
+
+[feature.iswitch]
+phase = 0
+summary = "W: current-controlled switch (PR #29)"
+detect = ['^w\S*\s']
+
+[feature.op]
+phase = 0
+summary = ".op"
+detect = ['^\.op\b']
+
+[feature.dc]
+phase = 0
+summary = ".dc of one independent source"
+detect = ['^\.dc\b']
+
+[feature.ac]
+phase = 0
+summary = ".ac dec"
+detect = ['^\.ac\b']
+
+[feature.tran]
+phase = 0
+summary = ".tran from t = 0, with tmax"
+detect = ['^\.tran\b']
+
+# --------------------------------------------------- phase 1: netlist language
+
+[feature.inline_comment]
+phase = 1
+summary = "Inline comments after ; or $"
+detect = [';', '\s\$\s', '\s\$$']
+
+[feature.param]
+phase = 1
+summary = ".param and {expression} values, with operators and the built-in functions"
+# Braces on E and G lines are also VALUE= and TABLE syntax (phase 5), so
+# only a braced linear gain counts there.
+detect = ['^\.param\b', '^[^eg]\S*\s.*\{', '^[eg]\S*(\s+\S+){4}\s+\{']
+
+[feature.subckt]
+phase = 1
+summary = ".subckt/.ends and X instances, nested, with local nodes and models"
+detect = ['^\.subckt\b', '^x\S*\s']
+
+[feature.subckt_params]
+phase = 1
+summary = "Subcircuit parameters: params: defaults and per-instance overrides"
+detect = ['^\.subckt\b.*=', '^x\S*\s.*=']
+
+[feature.include]
+phase = 1
+summary = ".include of a file relative to the netlist"
+detect = ['^\.inc(lude)?\b']
+
+[feature.lib]
+phase = 1
+summary = ".lib file section, with .lib/.endl sections in the library"
+detect = ['^\.lib\b']
+
+[feature.func]
+phase = 1
+summary = ".func user-defined functions"
+detect = ['^\.func\b']
+
+[feature.global]
+phase = 1
+summary = ".global nodes shared into subcircuits"
+detect = ['^\.global\b']
+
+[feature.options]
+phase = 1
+summary = ".options card: parsed, with the tolerance and gmin options honored"
+detect = ['^\.options?\b']
+
+# ------------------------------- phase 2: device charge storage and instances
+
+[feature.diode_cap]
+phase = 2
+summary = "Diode junction and diffusion capacitance: CJO, VJ, M, FC, TT"
+detect = ['^\.model\s+\S+\s+d\b.*\b(cjo|cj0|cj|tt)\s*=']
+
+[feature.diode_bv]
+phase = 2
+summary = "Diode reverse breakdown: BV, IBV, NBV"
+detect = ['^\.model\s+\S+\s+d\b.*\b(bv|ibv|nbv)\s*=']
+
+[feature.diode_hi]
+phase = 2
+summary = "Diode high injection and recombination: IKF, IKR, ISR, NR"
+detect = ['^\.model\s+\S+\s+d\b.*\b(ikf|ik|ikr|isr|nr)\s*=']
+
+[feature.bjt_charge]
+phase = 2
+summary = "BJT charge storage: CJE, CJC, CJS with VJ*/MJ*, TF, TR, XTF, VTF, ITF, PTF, XCJC"
+detect = ['^\.model\s+\S+\s+(npn|pnp)\b.*\b(cje|cjc|cjs|tf|tr|xtf|vtf|itf|ptf|xcjc)\s*=']
+
+[feature.bjt_rb]
+phase = 2
+summary = "BJT base resistance modulation: RBM, IRB"
+detect = ['^\.model\s+\S+\s+(npn|pnp)\b.*\b(rbm|irb)\s*=']
+
+[feature.mos1_cap]
+phase = 2
+summary = "MOSFET level 1 charge: Meyer gate capacitance (TOX, CGSO, CGDO, CGBO) and junction capacitance (CBD, CBS, CJ, MJ, CJSW, MJSW, PB, FC, AD, AS, PD, PS)"
+detect = [
+  '^\.model\s+\S+\s+(nmos|pmos)\b.*\b(tox|cgso|cgdo|cgbo|cbd|cbs|cj|cjsw|mj|mjsw)\s*=',
+  '^m\S*\s.*\b(ad|as|pd|ps)\s*=',
+]
+
+[feature.jfet_cap]
+phase = 2
+summary = "JFET gate capacitance: CGS, CGD, PB, FC"
+detect = ['^\.model\s+\S+\s+(njf|pjf)\b.*\b(cgs|cgd)\s*=']
+
+[feature.area]
+phase = 2
+summary = "Area factor on D, Q and J"
+detect = ['^[dqj]\S*\s.*\barea\s*=']
+
+[feature.multiplier]
+phase = 2
+summary = "m= multiplier on any element"
+detect = ['^[a-z]\S*\s.*\sm\s*=']
+
+[feature.device_off]
+phase = 2
+summary = "off flag on D, Q, J and M at the operating point"
+detect = ['^[dqjm]\S*\s.*\soff\b']
+
+[feature.device_ic]
+phase = 3
+summary = "ic= on D, Q, J and M with uic"
+detect = ['^[dqjm]\S*\s.*\bic\s*=']
+
+# ------------------------- phase 3: sources, initial conditions, analyses
+
+[feature.src_pwl]
+phase = 3
+summary = "PWL(...) on V and I"
+detect = ['^[vi]\S*\s.*\bpwl\b']
+
+[feature.src_pwl_repeat]
+phase = 3
+summary = "PWL with r= repeat and td= delay"
+detect = ['^[vi]\S*\s.*\bpwl\b.*\b(r|td)\s*=']
+
+[feature.src_exp]
+phase = 3
+summary = "EXP(...) on V and I"
+detect = ['^[vi]\S*\s.*\bexp\b']
+
+[feature.src_sffm]
+phase = 3
+summary = "SFFM(VO VA FC MDI FS) on V and I, the standard SPICE form: VO + VA sin(2πFC t + MDI sin 2πFS t)"
+detect = ['^[vi]\S*\s.*\bsffm\b']
+
+[feature.ic_element]
+phase = 3
+summary = "IC= on C and L"
+detect = ['^[cl]\S*\s.*\bic\s*=']
+
+[feature.dot_ic]
+phase = 3
+summary = ".ic node voltages"
+detect = ['^\.ic\b']
+
+[feature.uic]
+phase = 3
+summary = ".tran ... uic: start from initial conditions without an operating point"
+detect = ['^\.tran\b.*\buic\b']
+
+[feature.nodeset]
+phase = 3
+summary = ".nodeset initial guesses"
+detect = ['^\.nodeset\b']
+
+[feature.tran_tstart]
+phase = 3
+summary = ".tran with tstart > 0 (output starts there)"
+detect = ['^\.tran\s+\S+\s+\S+\s+[1-9]']
+
+[feature.ac_lin]
+phase = 3
+summary = ".ac lin"
+detect = ['^\.ac\s+lin\b']
+
+[feature.ac_oct]
+phase = 3
+summary = ".ac oct"
+detect = ['^\.ac\s+oct\b']
+
+[feature.dc_nested]
+phase = 3
+summary = ".dc with a second, outer sweep"
+detect = ['^\.dc(\s+\S+){8}']
+
+[feature.dc_res]
+phase = 3
+summary = ".dc sweeping a resistor's value"
+detect = ['^\.dc\s+r']
+
+[feature.dc_temp]
+phase = 4
+summary = ".dc sweeping the temperature"
+detect = ['^\.dc\s+temp\b']
+
+# ------------------------------------ phase 4: temperature and convergence
+
+[feature.temp]
+phase = 4
+summary = "Circuit temperature: .temp or .options temp=, and tnom"
+detect = ['^\.temp\b', '^\.options?\b.*\b(temp|tnom)\s*=', '^\.dc\s+temp\b']
+
+[feature.inst_temp]
+phase = 4
+summary = "Per-instance temp= and dtemp="
+detect = ['^[a-z]\S*\s.*\b(temp|dtemp)\s*=']
+
+[feature.res_tc]
+phase = 4
+summary = "Resistor temperature coefficients tc1, tc2"
+detect = ['^r\S*\s.*\btc[12]?\s*=']
+
+[feature.device_temp]
+phase = 4
+summary = "Device temperature models: EG, XTI, XTB, TNOM on .model cards, and every device's built-in temperature dependence away from 27 C"
+detect = ['^\.model\b.*\b(eg|xti|xtb|tnom|trs|trb)\s*=']
+
+[feature.gear]
+phase = 4
+summary = "Gear integration: method=gear, maxord"
+detect = ['\bmethod\s*=\s*gear\b', '\bmaxord\s*=']
+
+[feature.gmin_stepping]
+phase = 4
+summary = "Operating points ngspice finds only with gmin stepping"
+detect = []
+
+[feature.source_stepping]
+phase = 4
+summary = "Operating points ngspice finds only with source stepping"
+detect = []
+
+# -------------------------------------------- phase 5: behavioral sources
+
+[feature.bsource]
+phase = 5
+summary = "B: behavioral V= and I= sources, with time, v() and i() in expressions"
+detect = ['^b\S*\s']
+
+[feature.eg_value]
+phase = 5
+summary = "E and G with VALUE={expr}"
+detect = ['^[eg]\S*\s.*\bvalue\s*=']
+
+[feature.eg_table]
+phase = 5
+summary = "E and G with TABLE {expr} = (x, y) ..."
+detect = ['^[eg]\S*\s.*\btable\b']
+
+[feature.poly]
+phase = 5
+summary = "POLY(n) forms of E, F, G and H"
+detect = ['^[efgh]\S*\s.*\bpoly\s*\(']
+
+# ------------------------------------------------- phase 6: measurements
+
+[feature.meas_tran]
+phase = 6
+summary = ".meas tran: trig/targ, find/when/at, min, max, avg, rms, pp, integ"
+detect = ['^\.meas(ure)?\s+tran\b']
+
+[feature.meas_ac]
+phase = 6
+summary = ".meas ac"
+detect = ['^\.meas(ure)?\s+ac\b']
+
+[feature.meas_dc]
+phase = 6
+summary = ".meas dc"
+detect = ['^\.meas(ure)?\s+dc\b']
+
+[feature.four]
+phase = 6
+summary = ".four: Fourier analysis of a transient result"
+detect = ['^\.four(ier)?\b']
+
+# ------------------------------------------ phase 7: small-signal analyses
+
+[feature.tf]
+phase = 7
+summary = ".tf: DC transfer function, input and output resistance"
+detect = ['^\.tf\b']
+
+[feature.noise]
+phase = 7
+summary = ".noise: output and input noise spectra and totals"
+detect = ['^\.noise\b']
+
+[feature.sens]
+phase = 7
+summary = ".sens: DC sensitivity of an output to every parameter"
+detect = ['^\.sens\b']
+
+[feature.pz]
+phase = 7
+summary = ".pz: poles and zeros"
+detect = ['^\.pz\b']
+
+# ------------------------------- phase 8: advanced models, distributed parts
+
+[feature.mos2]
+phase = 8
+summary = "MOSFET level 2"
+detect = ['^\.model\s+\S+\s+(nmos|pmos)\b.*\blevel\s*=\s*2\b']
+
+[feature.mos3]
+phase = 8
+summary = "MOSFET level 3"
+detect = ['^\.model\s+\S+\s+(nmos|pmos)\b.*\blevel\s*=\s*3\b']
+
+[feature.bsim3]
+phase = 8
+summary = "BSIM3v3 (level 8 or 49)"
+detect = ['^\.model\s+\S+\s+(nmos|pmos)\b.*\blevel\s*=\s*(8|49)\b']
+
+[feature.bsim4]
+phase = 8
+summary = "BSIM4 (level 14 or 54)"
+detect = ['^\.model\s+\S+\s+(nmos|pmos)\b.*\blevel\s*=\s*(14|54)\b']
+
+[feature.jfet2]
+phase = 8
+summary = "JFET level 2 (Parker-Skellern)"
+detect = ['^\.model\s+\S+\s+(njf|pjf)\b.*\blevel\s*=\s*2\b']
+
+[feature.semi_rc]
+phase = 8
+summary = "Semiconductor resistor and capacitor models (.model R / .model C with geometry)"
+detect = ['^\.model\s+\S+\s+[rc]\b']
+
+[feature.tline]
+phase = 8
+summary = "T: lossless transmission line"
+detect = ['^t\S*\s']
+
+[feature.ltra]
+phase = 8
+summary = "O: lossy transmission line (LTRA)"
+detect = ['^o\S*\s', '^\.model\s+\S+\s+ltra\b']
+
+[feature.urc]
+phase = 8
+summary = "U: uniform distributed RC line"
+detect = ['^u\S*\s', '^\.model\s+\S+\s+urc\b']

@@ -1,0 +1,11 @@
+Coupled-inductor step-down transformer with a resistive load and source resistance
+* features: res ind vsrc src_sin mutual tran
+* golden: v(p) v(s) i(vin)
+Vin in 0 SIN(0 10 1k)
+Rs in p 5
+L1 p 0 10m
+L2 s 0 1m
+K1 L1 L2 0.98
+RL s 0 50
+.tran 2u 5m
+.end

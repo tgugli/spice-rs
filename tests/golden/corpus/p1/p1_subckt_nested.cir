@@ -1,0 +1,18 @@
+Divider subcircuits built from a resistor-pair subcircuit, two levels deep
+* features: res vsrc subckt op
+* golden: v(a) v(b) v(c) i(v1)
+.subckt pair p n
+R1 p m 1k
+R2 m n 1k
+.ends pair
+.subckt quad top mid bot
+X1 top mid pair
+X2 mid bot pair
+.ends quad
+V1 in 0 DC 8
+X1 in a 0 quad
+X2 a b 0 quad
+R1 b c 3k
+R2 c 0 1k
+.op
+.end

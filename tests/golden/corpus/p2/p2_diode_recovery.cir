@@ -1,0 +1,9 @@
+Reverse recovery of a diode with transit time, switched from forward to reverse through a resistor
+* features: res vsrc src_pulse diode diode_cap tran
+* golden: v(a) i(v1)
+V1 in 0 PULSE(3 -3 1u 50n 50n 2u 4u)
+R1 in a 2k
+D1 a 0 dsw
+.model dsw D(IS=1e-12 N=1.5 RS=2 TT=100n CJO=10p VJ=0.6 M=0.5)
+.tran 2n 4u
+.end

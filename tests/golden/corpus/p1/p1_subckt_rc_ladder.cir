@@ -1,0 +1,14 @@
+Four instances of an RC section subcircuit in cascade
+* features: res cap vsrc subckt ac
+* golden: v(n1) v(n2) v(n4)
+.subckt rcsec a b
+R1 a b 1k
+C1 b 0 22n
+.ends rcsec
+V1 in 0 DC 0 AC 1
+X1 in n1 rcsec
+X2 n1 n2 rcsec
+X3 n2 n3 rcsec
+X4 n3 n4 rcsec
+.ac dec 20 100 1meg
+.end

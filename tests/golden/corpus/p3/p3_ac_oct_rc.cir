@@ -1,0 +1,10 @@
+Two-pole RC filter swept by octaves
+* features: res cap vsrc ac_oct ac
+* golden: v(a) v(out)
+V1 in 0 DC 0 AC 1
+R1 in a 1k
+C1 a 0 10n
+R2 a out 10k
+C2 out 0 1n
+.ac oct 8 100 1meg
+.end

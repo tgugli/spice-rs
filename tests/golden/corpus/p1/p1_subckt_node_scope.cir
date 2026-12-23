@@ -1,0 +1,15 @@
+Subcircuit internal nodes named like top-level nodes stay separate
+* features: res vsrc subckt op
+* golden: v(mid) v(out) v(a) i(v1)
+.subckt div in out
+R1 in mid 2k
+R2 mid out 1k
+R3 out 0 1k
+.ends div
+V1 in 0 DC 12
+R1 in mid 1k
+X1 mid out div
+R2 out a 4.7k
+R3 a 0 4.7k
+.op
+.end

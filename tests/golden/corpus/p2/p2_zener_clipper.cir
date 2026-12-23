@@ -1,0 +1,10 @@
+Back-to-back zeners clipping a sine symmetrically
+* features: res vsrc src_sin diode diode_bv tran
+* golden: v(out) i(v1)
+V1 in 0 SIN(0 10 1k)
+R1 in out 1k
+D1 out m dz
+D2 0 m dz
+.model dz D(IS=1e-14 N=1 BV=3.3 IBV=1m RS=5)
+.tran 2u 3m
+.end

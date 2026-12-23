@@ -1,0 +1,10 @@
+Current gain of an NPN rolling off with frequency, from TF with XTF, VTF and ITF
+* features: vsrc isrc bjt bjt_charge ac
+* golden: i(vc) i(vb)
+Ib 0 b DC 10u AC 1u
+Vb b bb DC 0
+Q1 c bb 0 qft
+Vc c 0 DC 3
+.model qft NPN(IS=1e-16 BF=120 TF=50p XTF=3 VTF=4 ITF=10m CJE=0.5p CJC=0.3p XCJC=0.5 RB=50)
+.ac dec 20 1meg 100g
+.end

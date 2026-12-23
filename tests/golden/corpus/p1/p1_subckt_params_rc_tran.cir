@@ -1,0 +1,12 @@
+RC subcircuit whose capacitor is computed from a time-constant parameter
+* features: res cap vsrc src_pulse subckt subckt_params param tran
+* golden: v(o1) v(o2)
+.subckt rclp in out params: tau=1u r=1k
+R1 in out {r}
+C1 out 0 {tau/r}
+.ends rclp
+V1 in 0 PULSE(0 1 1u 10n 10n 20u 40u)
+X1 in o1 rclp tau=2u
+X2 in o2 rclp tau=5u r=2k
+.tran 20n 60u
+.end

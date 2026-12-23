@@ -1,0 +1,11 @@
+Quarter-wave open stub notching a 25 MHz source, by frequency
+* features: res vsrc tline ac ac_lin
+* xyce: skip, Xyce does not give the open stub notch that ngspice computes from F= and NL=
+* golden: v(a)
+V1 in 0 DC 0 AC 1
+Rs in a 50
+T1 a 0 s 0 Z0=50 F=25meg NL=0.25
+Ropen s 0 1g
+RL a 0 50
+.ac lin 200 1meg 100meg
+.end

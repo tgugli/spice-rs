@@ -1,0 +1,12 @@
+NPN common-emitter stage with divider bias and emitter degeneration
+* features: res vsrc bjt op
+* golden: v(b) v(c) v(e) i(vcc)
+Vcc vcc 0 DC 12
+R1 vcc b 47k
+R2 b 0 10k
+Rc vcc c 3.3k
+Re e 0 1k
+Q1 c b e qn
+.model qn NPN(IS=1e-15 BF=150 BR=3 VAF=80 NF=1 NR=1)
+.op
+.end

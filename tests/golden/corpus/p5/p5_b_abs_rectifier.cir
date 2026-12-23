@@ -1,0 +1,9 @@
+Behavioral ideal full-wave rectifier, abs() of a sine, filtered
+* features: res cap vsrc src_sin bsource tran
+* golden: v(r) v(out)
+V1 in 0 SIN(0 3 500)
+B1 r 0 V = abs(v(in))
+R1 r out 1k
+C1 out 0 1u
+.tran 10u 6m
+.end

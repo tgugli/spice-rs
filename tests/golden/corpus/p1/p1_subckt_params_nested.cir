@@ -1,0 +1,15 @@
+A parameter passed down through two subcircuit levels into an expression
+* features: res cap vsrc subckt subckt_params param ac
+* golden: v(o)
+.subckt stage in out params: f=1k
+R1 in out 1k
+C1 out 0 {1/(6.28318530717959*f*1k)}
+.ends stage
+.subckt filt in out params: fc=1k
+X1 in m stage f={fc}
+X2 m out stage f={2*fc}
+.ends filt
+V1 in 0 DC 0 AC 1
+X1 in o filt fc=5k
+.ac dec 20 100 1meg
+.end

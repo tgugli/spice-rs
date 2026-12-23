@@ -1,0 +1,16 @@
+Five-section RC ladder, a slow low-pass with real poles spread over two decades
+* features: res cap vsrc ac
+* golden: v(n1) v(n3) v(n5) i(v1)
+V1 in 0 DC 0 AC 1
+R1 in n1 1k
+C1 n1 0 10n
+R2 n1 n2 1k
+C2 n2 0 10n
+R3 n2 n3 1k
+C3 n3 0 10n
+R4 n3 n4 1k
+C4 n4 0 10n
+R5 n4 n5 1k
+C5 n5 0 10n
+.ac dec 20 100 10meg
+.end

@@ -1,0 +1,15 @@
+Poles and zeros of a common-emitter amplifier linearized at its bias
+* features: res cap vsrc bjt pz
+Vcc vcc 0 DC 12
+V1 in 0 DC 0 AC 1
+Cin in b 1u
+R1 vcc b 82k
+R2 b 0 15k
+Rc vcc c 4.7k
+Re e 0 1k
+Ce e 0 10u
+Cl c 0 1n
+Q1 c b e qn
+.model qn NPN(IS=1e-15 BF=150 VAF=80)
+.pz in 0 c 0 vol pz
+.end

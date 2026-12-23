@@ -1,0 +1,13 @@
+Identical diodes, one at an absolute temp= and one offset by dtemp=, against one at the circuit temperature
+* features: res vsrc diode inst_temp device_temp op
+* golden: v(a) v(b) v(c)
+V1 in 0 DC 5
+R1 in a 10k
+D1 a 0 dd
+R2 in b 10k
+D2 b 0 dd temp=100
+R3 in c 10k
+D3 c 0 dd dtemp=-30
+.model dd D(IS=1e-14)
+.op
+.end

@@ -1,0 +1,10 @@
+Inverting amplifier built from a gain-of-1e5 VCVS op-amp with a feedback capacitor
+* features: res cap vsrc vcvs ac
+* golden: v(out) v(inn) i(v1)
+V1 in 0 DC 0 AC 1
+R1 in inn 1k
+R2 inn out 10k
+C2 inn out 1n
+E1 out 0 0 inn 1e5
+.ac dec 20 10 10meg
+.end

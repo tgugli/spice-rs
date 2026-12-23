@@ -1,0 +1,8 @@
+VCVS with a TABLE clipping its input between two levels, swept
+* features: res vsrc vcvs eg_table dc
+* golden: v(out)
+V1 in 0 DC 0
+E1 out 0 TABLE {v(in)} = (-2, -1) (-1, -1) (1, 1) (2, 1.5)
+R1 out 0 1k
+.dc V1 -3 3 0.05
+.end

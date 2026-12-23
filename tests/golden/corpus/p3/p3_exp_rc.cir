@@ -1,0 +1,8 @@
+Exponential rise and fall source into an RC
+* features: res cap vsrc src_exp tran
+* golden: v(in) v(out)
+V1 in 0 EXP(0 2 5u 3u 30u 8u)
+R1 in out 1k
+C1 out 0 3n
+.tran 50n 80u
+.end

@@ -1,0 +1,12 @@
+Villard voltage doubler driven by a 1 kHz sine into a light load
+* features: res cap vsrc src_sin diode tran
+* golden: v(out) v(mid) i(v1)
+V1 in 0 SIN(0 5 1k)
+C1 in mid 10u
+D1 0 mid dd
+D2 mid out dd
+C2 out 0 10u
+RL out 0 10k
+.model dd D(IS=1n N=1.7 RS=2)
+.tran 5u 10m
+.end

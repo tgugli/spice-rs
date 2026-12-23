@@ -1,0 +1,9 @@
+Series RLC current on a linear sweep across its resonance
+* features: res cap ind vsrc ac_lin ac
+* golden: i(v1) v(b)
+V1 in 0 DC 0 AC 1
+R1 in a 10
+L1 a b 10m
+C1 b 0 100n
+.ac lin 100 4k 6k
+.end

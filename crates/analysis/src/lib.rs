@@ -36,7 +36,10 @@ mod ac;
 mod circuit;
 mod newton;
 mod sweep;
+mod table;
 mod tran;
+
+pub use table::Table;
 
 use circuit::Circuit;
 use newton::NewtonError;

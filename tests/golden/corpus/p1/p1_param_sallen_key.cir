@@ -1,0 +1,14 @@
+Unity-gain Sallen-Key low-pass designed from f0 and Q parameters
+* features: res cap vsrc vcvs param ac
+* golden: v(out)
+.param f0=2k q=0.707 r=10k
+.param c2={1/(2*3.14159265358979*f0*r*2*q)}
+.param c1={4*q*q*c2}
+V1 in 0 DC 0 AC 1
+R1 in a {r}
+R2 a b {r}
+C1 a out {c1}
+C2 b 0 {c2}
+E1 out 0 b 0 1
+.ac dec 25 10 100k
+.end

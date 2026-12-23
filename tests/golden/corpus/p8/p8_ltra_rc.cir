@@ -1,0 +1,10 @@
+Lossy RC transmission line (LTRA) charging a load
+* features: res vsrc src_pulse ltra tran
+* golden: v(b)
+V1 in 0 PULSE(0 1 1u 0.1u 0.1u 50u 100u)
+Rs in a 100
+O1 a 0 b 0 rcline
+RL b 0 100k
+.model rcline LTRA(R=1k L=0 C=10n LEN=1)
+.tran 0.1u 40u
+.end

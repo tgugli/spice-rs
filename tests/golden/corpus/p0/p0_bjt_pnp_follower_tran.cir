@@ -1,0 +1,12 @@
+PNP emitter follower driving a load, with a sine riding on a DC bias
+* features: res vsrc src_sin bjt tran
+* golden: v(e) v(b) i(vcc)
+Vcc 0 vcc DC 10
+V1 b 0 SIN(-5 1 2k)
+Re 0 e 2.2k
+Q1 vcc b e qp
+RL e lo 10k
+Vlo lo 0 DC -2
+.model qp PNP(IS=1e-15 BF=80 VAF=50 RB=50)
+.tran 2u 1.5m
+.end

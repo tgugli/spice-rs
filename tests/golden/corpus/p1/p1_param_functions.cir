@@ -1,0 +1,12 @@
+Resistor values from the built-in functions of parameter expressions
+* features: res vsrc param op
+* golden: v(a) v(b) v(c) v(d) i(v1)
+.param base=1k
+V1 in 0 DC 10
+R1 in a {sqrt(base*4k)}
+R2 a b {base*exp(1)}
+R3 b c {abs(-1.5k) + log10(1000)*100}
+R4 c d {max(2k, base) - min(300, base)}
+R5 d 0 {pow(2, 10) + 0.5*base}
+.op
+.end

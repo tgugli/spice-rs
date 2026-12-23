@@ -1,0 +1,14 @@
+Rectified sine measured: average, RMS, peak-to-peak and integral over windows
+* features: res cap vsrc src_sin diode tran meas_tran
+* golden: v(out)
+V1 in 0 SIN(0 5 1k)
+D1 in out dd
+C1 out 0 2u
+R1 out 0 1k
+.model dd D(IS=1e-14 N=1)
+.tran 2u 6m
+.meas tran vavg avg v(out) from=4m to=6m
+.meas tran vrms rms v(out) from=4m to=6m
+.meas tran vpp pp v(out) from=4m to=6m
+.meas tran vint integ v(out) from=4m to=6m
+.end

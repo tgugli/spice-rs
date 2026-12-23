@@ -1,0 +1,12 @@
+Resistor values from a user-defined parallel-combination function
+* features: res vsrc param func op
+* xyce: skip, Xyce 7.10 evaluates the nested .func calls wrongly (v(b) comes out 0)
+* golden: v(a) v(b) i(v1)
+.func par(x, y) {x*y/(x+y)}
+.param r1=3k r2=6k
+V1 in 0 DC 10
+R1 in a {par(r1, r2)}
+R2 a b {par(r1, par(r2, r2))}
+R3 b 0 {par(1k, 1k)*4}
+.op
+.end

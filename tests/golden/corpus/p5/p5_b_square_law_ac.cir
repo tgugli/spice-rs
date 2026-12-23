@@ -1,0 +1,9 @@
+Square-law behavioral transconductor linearized at its bias for AC
+* features: res vsrc bsource ac
+* golden: v(out)
+V1 in 0 DC 1.5 AC 0.1
+Vdd vdd 0 DC 10
+R1 vdd out 2k
+B1 out 0 I = 1m*(v(in) - 0.5)^2
+.ac dec 5 10 1meg
+.end

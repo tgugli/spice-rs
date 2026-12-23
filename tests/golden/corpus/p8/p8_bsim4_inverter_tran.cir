@@ -1,0 +1,11 @@
+BSIM4 CMOS inverter driven by a pulse, with the model's intrinsic charges
+* features: vsrc src_pulse mos1 bsim4 tran
+* golden: v(out)
+Vdd vdd 0 DC 1.2
+V1 in 0 PULSE(0 1.2 50p 20p 20p 500p 1n)
+M1 out in 0 0 nb4 L=0.1u W=1u
+M2 out in vdd vdd pb4 L=0.1u W=2u
+.model nb4 NMOS(LEVEL=14 VERSION=4.8 TOXE=2.5n VTH0=0.35 U0=0.03)
+.model pb4 PMOS(LEVEL=14 VERSION=4.8 TOXE=2.5n VTH0=-0.35 U0=0.012)
+.tran 2p 2n
+.end

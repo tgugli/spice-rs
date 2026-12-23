@@ -1,0 +1,9 @@
+Fourier analysis of an RC-filtered square wave and its source
+* features: res cap vsrc src_pulse tran four
+* golden: v(out)
+V1 in 0 PULSE(-1 1 0 1u 1u 499u 1m)
+R1 in out 1k
+C1 out 0 100n
+.tran 1u 6m
+.four 1k v(out) v(in)
+.end

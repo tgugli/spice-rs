@@ -1,0 +1,15 @@
+Subcircuit with its own diode model, used twice in a half-wave rectifier
+* features: res cap vsrc src_sin diode subckt tran
+* golden: v(out1) v(out2)
+.subckt rect in out
+D1 in out dloc
+C1 out 0 2u
+R1 out 0 5k
+.model dloc D(IS=3n N=1.8 RS=1)
+.ends rect
+V1 in 0 SIN(0 6 1k)
+X1 in out1 rect
+R2 in b 100
+X2 b out2 rect
+.tran 5u 4m
+.end

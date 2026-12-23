@@ -1,0 +1,9 @@
+Fast corner from the same library, a diode load swept
+* features: res vsrc diode param lib dc
+* golden: v(a) i(v1)
+.lib inc/corners.lib fast
+V1 in 0 DC 0
+R1 in a {rsheet}
+D1 a 0 dc1
+.dc V1 -1 4 0.05
+.end

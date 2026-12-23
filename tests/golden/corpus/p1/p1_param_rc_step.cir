@@ -1,0 +1,10 @@
+RC step response with the source levels and time constant as parameters
+* features: res cap vsrc src_pulse param tran
+* golden: v(out)
+.param vhi=3.3 tau=50u r=10k
+.param c={tau/r}
+V1 in 0 PULSE(0 {vhi} {tau/5} 1n 1n {4*tau} {10*tau})
+R1 in out {r}
+C1 out 0 {c}
+.tran {tau/100} {10*tau}
+.end

@@ -1,0 +1,10 @@
+Underdamped RLC step integrated with Gear's method
+* features: res cap ind vsrc src_pulse options gear tran
+* golden: v(b) i(l1)
+.options method=gear
+V1 in 0 PULSE(0 1 10u 1u 1u 1 2)
+R1 in a 10
+L1 a b 1m
+C1 b 0 1u
+.tran 0.5u 1m
+.end

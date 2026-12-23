@@ -1,0 +1,14 @@
+NMOS common-source stage with resistor load and a coupling capacitor at the gate
+* features: res cap vsrc src_sin mos1 tran
+* golden: v(d) v(g)
+Vdd vdd 0 DC 5
+V1 in 0 SIN(0 0.2 10k)
+Cc in g 1u
+R1 vdd g 300k
+R2 g 0 100k
+Rd vdd d 5k
+Rs s 0 500
+M1 d g s 0 nm L=1u W=10u
+.model nm NMOS(LEVEL=1 VTO=0.7 KP=120u LAMBDA=0.03)
+.tran 0.5u 300u
+.end

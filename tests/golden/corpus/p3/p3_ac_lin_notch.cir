@@ -1,0 +1,13 @@
+Twin-T notch filter swept on a linear frequency grid around its null
+* features: res cap vsrc ac_lin ac
+* golden: v(out)
+V1 in 0 DC 0 AC 1
+R1 in a 10k
+R2 a out 10k
+C3 a 0 31.8n
+C1 in b 15.9n
+C2 b out 15.9n
+R3 b 0 5k
+RL out 0 1meg
+.ac lin 201 500 1.5k
+.end

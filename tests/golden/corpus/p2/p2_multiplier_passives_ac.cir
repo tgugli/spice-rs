@@ -1,0 +1,10 @@
+m= on resistors and capacitors: parallel copies of each element
+* features: res cap vsrc multiplier ac
+* golden: v(a) v(b)
+V1 in 0 DC 0 AC 1
+R1 in a 2k m=2
+C1 a 0 10n m=3
+R2 a b 1k m=4
+C2 b 0 1n
+.ac dec 20 100 10meg
+.end

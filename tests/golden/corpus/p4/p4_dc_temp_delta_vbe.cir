@@ -1,0 +1,10 @@
+Two NPNs at an 8:1 current ratio: their delta-VBE swept over temperature
+* features: isrc bjt temp device_temp dc_temp dc
+* golden: v(b1) v(b2)
+I1 0 b1 DC 80u
+I2 0 b2 DC 10u
+Q1 b1 b1 0 qn
+Q2 b2 b2 0 qn
+.model qn NPN(IS=2e-16 BF=100)
+.dc temp -20 100 10
+.end

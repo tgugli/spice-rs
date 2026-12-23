@@ -1,0 +1,13 @@
+CMOS inverter switching threshold measured from its transfer curve
+* features: vsrc mos1 dc meas_dc
+* golden: v(out)
+Vdd vdd 0 DC 3.3
+Vin in 0 DC 0
+M1 out in 0 0 nm L=1u W=4u
+M2 out in vdd vdd pm L=1u W=10u
+.model nm NMOS(LEVEL=1 VTO=0.7 KP=110u LAMBDA=0.04)
+.model pm PMOS(LEVEL=1 VTO=-0.8 KP=40u LAMBDA=0.05)
+.dc Vin 0 3.3 0.01
+.meas dc vth when v(out)=1.65
+.meas dc vol min v(out)
+.end

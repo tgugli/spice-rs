@@ -1,0 +1,16 @@
+* Process corners for the phase 1 .lib tests: each section sets the
+* same parameters and models to different values.
+.lib typ
+.param rsheet=1k
+.model dc1 D(IS=1n N=1.8)
+.endl typ
+
+.lib fast
+.param rsheet=800
+.model dc1 D(IS=3n N=1.7)
+.endl fast
+
+.lib slow
+.param rsheet=1.25k
+.model dc1 D(IS=0.4n N=1.9)
+.endl slow

@@ -1,0 +1,9 @@
+Poles of a two-section RC ladder's voltage transfer
+* features: res cap vsrc pz
+V1 in 0 DC 0 AC 1
+R1 in a 1k
+C1 a 0 1u
+R2 a out 1k
+C2 out 0 1u
+.pz in 0 out 0 vol pz
+.end

@@ -1,0 +1,11 @@
+NMOS common-source stage with the off flag: off only sets the first guess, so the operating point is the unique one
+* features: res vsrc mos1 device_off op
+* golden: v(d) v(g)
+Vdd vdd 0 DC 5
+Rg1 vdd g 300k
+Rg2 g 0 100k
+Rd vdd d 10k
+M1 d g 0 0 nm L=1u W=10u off
+.model nm NMOS(LEVEL=1 VTO=0.7 KP=50u LAMBDA=0.02)
+.op
+.end

@@ -1,0 +1,8 @@
+POLY(1) VCCS with a cubic transfer, swept
+* features: res vsrc vccs poly dc
+* golden: v(out)
+V1 in 0 DC 0
+G1 0 out POLY(1) in 0 0 1m 0 0.2m
+R1 out 0 1k
+.dc V1 -2 2 0.05
+.end

@@ -1,0 +1,9 @@
+LC tank kicked by a current pulse, ringing down through a parallel loss resistor
+* features: res cap ind isrc src_pulse tran
+* golden: v(t) i(l1)
+I1 0 t PULSE(0 10m 10u 1u 1u 20u 1)
+L1 t 0 100u
+C1 t 0 10n
+R1 t 0 2k
+.tran 0.1u 300u
+.end

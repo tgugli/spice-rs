@@ -1,0 +1,11 @@
+NPN current mirror with its output swept from saturation into the active region
+* features: res vsrc bjt dc
+* golden: i(vout) v(ref)
+Vcc vcc 0 DC 10
+Rref vcc ref 9.3k
+Q1 ref ref 0 qn
+Q2 out ref 0 qn
+Vout out 0 DC 0
+.model qn NPN(IS=2e-15 BF=120 VAF=60 IKF=50m ISE=1e-14 NE=1.5)
+.dc Vout 0 10 0.05
+.end

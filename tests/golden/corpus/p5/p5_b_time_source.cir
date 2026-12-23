@@ -1,0 +1,8 @@
+Behavioral source written in time: a damped sine driving an RC
+* features: res cap bsource tran
+* golden: v(s) v(out)
+B1 s 0 V = 2*sin(2*pi*1k*time)*exp(-time/2m)
+R1 s out 1k
+C1 out 0 100n
+.tran 5u 5m
+.end

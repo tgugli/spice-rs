@@ -1,0 +1,15 @@
+Three CMOS inverters in a chain with Meyer gate and junction capacitances
+* features: vsrc src_pulse mos1 mos1_cap tran
+* golden: v(o1) v(o2) v(o3)
+Vdd vdd 0 DC 3.3
+V1 in 0 PULSE(0 3.3 1n 0.2n 0.2n 5n 10n)
+M1 o1 in 0 0 nc L=0.5u W=2u AD=2p AS=2p PD=6u PS=6u
+M2 o1 in vdd vdd pc L=0.5u W=5u AD=5p AS=5p PD=12u PS=12u
+M3 o2 o1 0 0 nc L=0.5u W=2u AD=2p AS=2p PD=6u PS=6u
+M4 o2 o1 vdd vdd pc L=0.5u W=5u AD=5p AS=5p PD=12u PS=12u
+M5 o3 o2 0 0 nc L=0.5u W=2u AD=2p AS=2p PD=6u PS=6u
+M6 o3 o2 vdd vdd pc L=0.5u W=5u AD=5p AS=5p PD=12u PS=12u
+.model nc NMOS(LEVEL=1 VTO=0.6 KP=150u GAMMA=0.4 PHI=0.7 LAMBDA=0.05 TOX=10n CGSO=0.3n CGDO=0.3n CGBO=0.1n CJ=0.5m MJ=0.5 CJSW=0.3n MJSW=0.3 PB=0.8)
+.model pc PMOS(LEVEL=1 VTO=-0.7 KP=60u GAMMA=0.5 PHI=0.7 LAMBDA=0.06 TOX=10n CGSO=0.3n CGDO=0.3n CGBO=0.1n CJ=0.6m MJ=0.5 CJSW=0.35n MJSW=0.3 PB=0.8)
+.tran 20p 20n
+.end

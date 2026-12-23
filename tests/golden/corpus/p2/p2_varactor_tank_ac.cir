@@ -1,0 +1,13 @@
+LC tank tuned by a reverse-biased varactor, its resonance set by CJO, VJ and M
+* features: res cap ind vsrc diode diode_cap ac
+* golden: v(t)
+Vb bias 0 DC 4
+Rb bias k 100k
+V1 in 0 DC 0 AC 1
+R1 in t 10k
+L1 t 0 100u
+Cc t k 1n
+D1 0 k dvar
+.model dvar D(IS=1e-14 CJO=100p VJ=0.7 M=0.45)
+.ac dec 100 300k 3meg
+.end

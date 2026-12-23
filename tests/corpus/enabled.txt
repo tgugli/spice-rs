@@ -1,0 +1,11 @@
+# Features the simulator supports, one id from tests/golden/corpus/features.toml
+# per line. A corpus test runs once every feature on its `* features:` line is
+# listed here, and is generated as ignored until then.
+#
+# Implementation threads add a feature here in the PR that builds it, which
+# turns its corpus tests on. This file is not owner-only, but CI refuses a PR
+# that removes a line from it without the approved-reference-change label:
+# turning tests off hides regressions.
+#
+# Every corpus test starts out ignored, so this list starts empty, even for
+# the baseline (phase 0) features already on main.

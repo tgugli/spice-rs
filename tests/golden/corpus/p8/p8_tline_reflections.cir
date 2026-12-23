@@ -1,0 +1,9 @@
+Lossless line mismatched at both ends, the pulse bouncing back and forth
+* features: res vsrc src_pulse tline tran
+* golden: v(a) v(b)
+V1 in 0 PULSE(0 1 1n 0.2n 0.2n 3n 100n)
+Rs in a 10
+T1 a 0 b 0 Z0=75 TD=5n
+RL b 0 300
+.tran 0.02n 60n
+.end

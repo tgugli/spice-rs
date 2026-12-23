@@ -1,0 +1,10 @@
+Diode forward drop at 75 C, set by .temp
+* features: res vsrc diode temp device_temp op
+* golden: v(a) i(v1)
+.temp 75
+V1 in 0 DC 5
+R1 in a 2k
+D1 a 0 dd
+.model dd D(IS=1e-14 N=1.05 RS=2)
+.op
+.end

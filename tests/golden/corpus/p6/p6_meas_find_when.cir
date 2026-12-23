@@ -1,0 +1,11 @@
+Sine through an RC: find a value at a crossing, and the time of a crossing
+* features: res cap vsrc src_sin tran meas_tran
+* golden: v(out)
+V1 in 0 SIN(0 1 1k)
+R1 in out 1k
+C1 out 0 100n
+.tran 1u 3m
+.meas tran tcross when v(out)=0.3 rise=2
+.meas tran vat find v(out) when v(in)=0.5 fall=2
+.meas tran vlate find v(out) at=2.5m
+.end

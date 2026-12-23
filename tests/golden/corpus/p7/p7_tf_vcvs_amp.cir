@@ -1,0 +1,11 @@
+Non-inverting VCVS amplifier with finite gain and output resistance
+* features: res vsrc vcvs tf
+V1 in 0 DC 0
+Rin in p 10k
+E1 x 0 p n 1e4
+Rout x out 100
+R1 out n 9k
+R2 n 0 1k
+RL out 0 2k
+.tf v(out) V1
+.end
