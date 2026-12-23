@@ -12,9 +12,14 @@
 //! - `.tran`: `time`, then the signals, then one row per time point.
 //! - `.ac`: `frequency`, then `<signal>.re` and `<signal>.im` for each
 //!   signal, then one row per frequency.
+//! - `.meas`: every measurement's name, then one row of values.
+//! - `.four`: `frequency`, then `<signal>.mag` and `<signal>.phase` (in
+//!   degrees, of a sine, as ngspice prints it) for each signal, then one row
+//!   per harmonic, starting with the DC term at 0 Hz.
 //!
 //! Several analysis cards give several CSV blocks, in card order, separated
-//! by a blank line.
+//! by a blank line. The `.meas` block follows them, then one block per `.four`
+//! card.
 //!
 //! Any parse or simulation error goes to stderr with a non-zero exit status
 //! and nothing on stdout, so a failed run can't be mistaken for a result. A
@@ -22,7 +27,9 @@
 //! length differs from the sweep, time or frequency axis (it is never padded or
 //! truncated), an empty sweep, a non-finite value, or time going backwards.
 
-use spice_analysis::{AcSweep, AnalysisResult, Complex64, DcSweep, OpPoint, Waveform};
+use spice_analysis::{
+    AcSweep, AnalysisResult, Complex64, DcSweep, FourierSeries, Measurements, OpPoint, Waveform,
+};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -219,6 +226,52 @@ fn ac_csv<W: Write>(s: &AcSweep, out: &mut Csv<W>) -> Result<(), String> {
     Ok(())
 }
 
+fn meas_csv<W: Write>(m: &Measurements, out: &mut Csv<W>) -> Result<(), String> {
+    let names: Vec<&str> = m.values.iter().map(|(n, _)| n.as_str()).collect();
+    out.text(&names.join(","));
+    out.text("\n");
+    for (k, (name, v)) in m.values.iter().enumerate() {
+        if k > 0 {
+            out.text(",");
+        }
+        out.value(*v, || format!(".meas: {name}"))?;
+    }
+    out.text("\n");
+    Ok(())
+}
+
+fn four_csv<W: Write>(f: &FourierSeries, out: &mut Csv<W>) -> Result<(), String> {
+    let n = f.harmonics.iter().map(|(_, h)| h.len()).max().unwrap_or(0);
+    let columns: Vec<(String, &Vec<Complex64>)> = f
+        .harmonics
+        .iter()
+        .map(|(name, h)| (name.clone(), h))
+        .collect();
+    check_lengths(".four", "harmonic", n, &columns)?;
+    out.text("frequency");
+    for (name, _) in &columns {
+        out.text(&format!(",{name}.mag,{name}.phase"));
+    }
+    out.text("\n");
+    for k in 0..n {
+        out.value(k as f64 * f.frequency, || format!(".four: harmonic {k}"))?;
+        for (name, h) in &columns {
+            // The DC term is a signed value, not an amplitude and a phase.
+            let (mag, phase) = if k == 0 {
+                (h[k].re, 0.0)
+            } else {
+                (h[k].norm(), h[k].arg().to_degrees())
+            };
+            out.text(",");
+            out.value(mag, || format!(".four: {name}.mag of harmonic {k}"))?;
+            out.text(",");
+            out.value(phase, || format!(".four: {name}.phase of harmonic {k}"))?;
+        }
+        out.text("\n");
+    }
+    Ok(())
+}
+
 /// The CSV for `results`: one block per analysis, separated by blank lines.
 fn results_csv<W: Write>(results: &[AnalysisResult], out: &mut Csv<W>) -> Result<(), String> {
     for (k, r) in results.iter().enumerate() {
@@ -230,6 +283,8 @@ fn results_csv<W: Write>(results: &[AnalysisResult], out: &mut Csv<W>) -> Result
             AnalysisResult::Dc(s) => dc_csv(s, out),
             AnalysisResult::Tran(w) => tran_csv(w, out),
             AnalysisResult::Ac(s) => ac_csv(s, out),
+            AnalysisResult::Meas(m) => meas_csv(m, out),
+            AnalysisResult::Four(f) => four_csv(f, out),
         }?;
     }
     Ok(())

@@ -11,9 +11,11 @@
 //! - signals are `v(node)` then `i(element)`, each sorted by name;
 //! - a swept analysis puts its scale first: `v-sweep`/`i-sweep` (`.dc`),
 //!   `time` (`.tran`), `frequency` (`.ac`);
-//! - a complex signal is two columns, `<name>.re` and `<name>.im`.
+//! - a complex signal is two columns, `<name>.re` and `<name>.im`;
+//! - `.meas` has a column per measurement, by name, and `.four` two per
+//!   harmonic k of each signal, `<name>.h<k>.re` and `.im`.
 
-use crate::{AcSweep, AnalysisResult, DcSweep, OpPoint, Waveform};
+use crate::{AcSweep, AnalysisResult, DcSweep, FourierSeries, Measurements, OpPoint, Waveform};
 use std::collections::BTreeMap;
 
 /// One analysis result as columns of numbers.
@@ -99,6 +101,31 @@ fn ac_table(s: &AcSweep) -> Table {
     t
 }
 
+fn meas_table(m: &Measurements) -> Table {
+    let mut t = Table {
+        analysis: "meas".into(),
+        ..Table::default()
+    };
+    for (name, value) in &m.values {
+        t.push(name.clone(), vec![*value]);
+    }
+    t
+}
+
+fn four_table(f: &FourierSeries) -> Table {
+    let mut t = Table {
+        analysis: "four".into(),
+        ..Table::default()
+    };
+    for (name, harmonics) in &f.harmonics {
+        for (k, z) in harmonics.iter().enumerate() {
+            t.push(format!("{name}.h{k}.re"), vec![z.re]);
+            t.push(format!("{name}.h{k}.im"), vec![z.im]);
+        }
+    }
+    t
+}
+
 impl AnalysisResult {
     /// This result as a [`Table`].
     pub fn table(&self) -> Table {
@@ -107,6 +134,8 @@ impl AnalysisResult {
             AnalysisResult::Dc(s) => dc_table(s),
             AnalysisResult::Tran(w) => tran_table(w),
             AnalysisResult::Ac(s) => ac_table(s),
+            AnalysisResult::Meas(m) => meas_table(m),
+            AnalysisResult::Four(f) => four_table(f),
         }
     }
 }

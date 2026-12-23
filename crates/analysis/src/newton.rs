@@ -25,7 +25,10 @@
 //! update is small (`RELTOL` relative plus `VNTOL` / `ABSTOL` absolute), and
 //! the circuit's own equations, with the nonlinear currents evaluated
 //! exactly at the new solution, balance to `RELTOL` of the currents meeting
-//! at each node plus `ABSTOL`. Otherwise, after the iteration cap, the
+//! at each node plus `ABSTOL`. In DC the first iteration never counts: its
+//! update is from the starting guess, so it is small by coincidence when the
+//! answer is the guess (all zeros, for two diodes back to back with no
+//! input), while the devices are still linearized far from it. Otherwise, after the iteration cap, the
 //! answer is an error: the last iterate is never returned as a result.
 
 use crate::circuit::{solve_error, Circuit};
@@ -261,7 +264,8 @@ pub(crate) fn solve(
                 (worst, worst_at) = (r, i);
             }
         }
-        let update_small = worst <= 1.0;
+        // (`damping` is on in DC only.)
+        let update_small = worst <= 1.0 && !(damping && iteration == 1);
         let delta = x_new[worst_at] - x[worst_at];
         x.copy_from_slice(&x_new);
 

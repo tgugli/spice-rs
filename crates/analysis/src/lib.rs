@@ -1,7 +1,9 @@
 //! Analyses: DC operating point, DC sweep, transient, AC.
 //!
 //! [`run`] executes every analysis card in a netlist, in order, and returns
-//! one [`AnalysisResult`] per card.
+//! one [`AnalysisResult`] per card. After those come the numbers computed from
+//! them: one result with every `.meas` card's value (see the `measure`
+//! module), if there are any, then one per `.four` card (see `four`).
 //!
 //! Conventions, chosen to match ngspice so results compare directly:
 //! - Node voltages are keyed by lowercase node name; ground is not included.
@@ -38,13 +40,17 @@
 
 mod ac;
 mod circuit;
+mod four;
 mod initial;
+mod measure;
 mod newton;
 mod options;
 mod sweep;
 mod table;
 mod tran;
 
+pub use four::FourierSeries;
+pub use measure::Measurements;
 pub use table::Table;
 
 use circuit::Circuit;
@@ -56,13 +62,17 @@ use std::fmt;
 
 pub use num_complex::Complex64;
 
-/// The result of one analysis card.
+/// The result of one analysis card, or of the cards that measure one.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnalysisResult {
     Op(OpPoint),
     Dc(DcSweep),
     Tran(Waveform),
     Ac(AcSweep),
+    /// Every `.meas` card's value.
+    Meas(Measurements),
+    /// One `.four` card's harmonics.
+    Four(FourierSeries),
 }
 
 /// DC operating point (`.op`).
@@ -217,8 +227,9 @@ impl Default for Options {
     }
 }
 
-/// Run every analysis in `netlist`, in the order of its analysis cards.
-/// Fails as a whole if any analysis fails.
+/// Run every analysis in `netlist`, in the order of its analysis cards, and
+/// then its `.meas` and `.four` cards. Fails as a whole if any of them fails,
+/// including a measurement with no answer.
 pub fn run(netlist: &Netlist) -> Result<Vec<AnalysisResult>, SimError> {
     run_with(netlist, &Options::default())
 }
@@ -228,7 +239,8 @@ pub fn run(netlist: &Netlist) -> Result<Vec<AnalysisResult>, SimError> {
 pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResult>, SimError> {
     let options = &options::apply(&netlist.options, options)?;
     let circuit = Circuit::compile(netlist)?;
-    netlist
+    measure::check_signals(netlist, &circuit.u)?;
+    let mut results = netlist
         .analyses
         .iter()
         .map(|a| match *a {
@@ -254,7 +266,18 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
                 ac::sweep(&circuit, &x, &eval, sweep.frequencies()).map(AnalysisResult::Ac)
             }
         })
-        .collect()
+        .collect::<Result<Vec<_>, SimError>>()?;
+    let measured = (!netlist.measures.is_empty())
+        .then(|| measure::run(netlist, &results).map(AnalysisResult::Meas))
+        .transpose()?;
+    let series = netlist
+        .fouriers
+        .iter()
+        .map(|card| four::run(card, &results).map(AnalysisResult::Four))
+        .collect::<Result<Vec<_>, SimError>>()?;
+    results.extend(measured);
+    results.extend(series);
+    Ok(results)
 }
 
 /// The DC operating point, as a vector of every unknown (internal nodes
@@ -392,6 +415,17 @@ mod tests {
         let (r1, r2, r3) = (1e3, 1e3, 1e-9);
         let va = 1e-3 * r1 * (r2 + r3) / (r1 + r2 + r3);
         assert!((r.voltages["a"] - va).abs() <= 1e-14 * va, "{r:?}");
+    }
+
+    #[test]
+    fn an_answer_equal_to_the_starting_guess_is_found() {
+        // Everything is 0, as the first guess is, but the diodes start out
+        // linearized at vcrit, where their large equal and opposite currents
+        // make that system's answer look like rounding error alone.
+        let r = op("t\nV1 in 0 0\nR1 in out 1k\nD1 out 0 dd\nD2 0 out dd\n\
+                    .model dd D(IS=1e-14)\n.op\n.end\n")
+        .unwrap();
+        assert_eq!((r.voltages["out"], r.currents["v1"]), (0.0, 0.0), "{r:?}");
     }
 
     #[test]

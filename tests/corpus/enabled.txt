@@ -52,3 +52,9 @@ src_sffm
 tran_tstart
 uic
 options
+
+# Phase 6.
+four
+meas_ac
+meas_dc
+meas_tran
