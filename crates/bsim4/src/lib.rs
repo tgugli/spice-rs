@@ -1,3 +1,30 @@
+// The notice of the ngspice file this is translated from (b4ld.c). This
+// file is a changed version of it: a translation into Rust with parts left
+// out, by the spice-rs project.
+//
+// /* ******************************************************************************
+//    *  BSIM4 4.8.3 released on 05/19/2025                                        *
+//    *  BSIM4 Model Equations                                                     *
+//    ******************************************************************************
+//
+//    ******************************************************************************
+//    *  Copyright (c) 2025 University of California                               *
+//    *                                                                            *
+//    *  Project Directors: Prof. Sayeef Salahuddin and Prof. Chenming Hu          *
+//    *  Developers list: https://www.bsim.berkeley.edu/models/bsim4/auth_bsim4/   *
+//    ******************************************************************************/
+//
+// /*
+// Licensed under Educational Community License, Version 2.0 (the "License"); you may
+// not use this file except in compliance with the License. You may obtain a copy of the license at
+// http://opensource.org/licenses/ECL-2.0
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+// WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations
+// under the License.
+//
+// BSIM4 model is supported by the members of Silicon Integration Initiative's Compact Model Coalition. A link to the most recent version of this
+// standard can be found at: http://www.si2.org/cmc
+// */
 //! BSIM4, the Berkeley MOSFET model for channels below 100 nm, as ngspice has
 //! it (`LEVEL=14` or `54`, `VERSION=4.8`: BSIM4 4.8.3).
 //!
@@ -31,6 +58,13 @@
 //! stress (`SA`, `SB`, `SD`) and well proximity (`SC`, `WPEMOD`). The noise
 //! parameters are accepted, but `.noise` is refused.
 //!
+//! Two results to know about. With `PARAMCHK=1`, a negative `CGSO`, `CGDO` or
+//! `CGBO` counts as 0, as ngspice says it does (its first analysis still uses
+//! the negative value). And with `IGCMOD` but no `PIGCD`, the equations give a
+//! large gate current just below the threshold, here as in ngspice, so a
+//! circuit with resistance can have two solutions there, and the two
+//! simulators can find different ones.
+//!
 //! The names and the order of the steps are those of ngspice's `b4ld.c`; the
 //! derivatives come with the values ([`Dual`]).
 
@@ -39,7 +73,7 @@ mod card;
 pub use card::Bsim4Model;
 
 use card::Sized;
-use spice_compact::{smooth, Compact, Dual, Terminals};
+use spice_compact::{root_rise, smooth, Compact, Dual, Terminals};
 
 /// The model's own constants, which differ a little from the rest of the
 /// simulator's.
@@ -753,8 +787,7 @@ impl Bsim4 {
         } else if t3.v < 0.0 {
             -t3
         } else {
-            let t0 = 0.5 * self.k1ox;
-            self.k1ox * ((t0 * t0 + t3).sqrt() - t0)
+            self.k1ox * root_rise(0.5 * self.k1ox, t3)
         };
         let voxdepinv = depletion + c.vgsteff;
         let vt = self.vt();
@@ -877,16 +910,16 @@ impl Bsim4 {
         let vgb = o.vgs_eff - o.vbseff;
         let vfbeff = self.vfbeff(vgb);
         let accumulation = |cox_wl: Dual| {
-            let t0 = 0.5 * k1ox;
             let t3 = vgb - vfbeff - vgsteff;
+            // ngspice's `T1 - T0`.
             let t1: Dual = if k1ox == 0.0 {
                 0.0.into()
             } else if t3.v < 0.0 {
-                t0 + t3 / k1ox
+                t3 / k1ox
             } else {
-                (t0 * t0 + t3).sqrt()
+                root_rise(0.5 * k1ox, t3)
             };
-            [cox_wl * (vfbeff - vfb), cox_wl * k1ox * (t1 - t0)]
+            [cox_wl * (vfbeff - vfb), cox_wl * k1ox * t1]
         };
         // The source's share of an inversion charge.
         let source = |cox_wl: Dual, v: Dual, t0: Dual| {

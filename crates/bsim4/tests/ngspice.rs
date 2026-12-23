@@ -180,3 +180,19 @@ fn a_card_that_doesnt_fit_the_size_is_refused() {
         assert!(e.contains(message), "{card}: {e}");
     }
 }
+
+/// The gate's overlap that tunnels, which is `LINT` by default, is never
+/// negative: that would turn its current around.
+#[test]
+fn a_negative_overlap_does_not_tunnel() {
+    let g = geometry("l=0.25u w=4u");
+    let current = |dlcig: &str| {
+        let m = read(&format!("nmos lint=-5n igcmod=1 {dlcig}")).unwrap();
+        let t = m.at(&g, 300.15, 300.15, 0.0).unwrap();
+        t.currents([-1.0, 0.0, 0.0])[0].v
+    };
+    let none = current("dlcig=0");
+    assert_eq!(current(""), none);
+    assert_eq!(current("dlcig=-1n dlcigd=-2n"), none);
+    assert!(current("dlcig=5n") < 10.0 * none.min(-1e-30));
+}

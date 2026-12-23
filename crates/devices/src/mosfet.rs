@@ -1002,6 +1002,18 @@ fn build_compact(
     let [rd, rs] = card.series(size("nrd")?, size("nrs")?);
     let mut fingers = Fingers::default();
     if card.has_fingers() {
+        // Effects that spice-bsim4 doesn't have, which 0 turns off.
+        for key in [
+            "sa", "sb", "sd", "sca", "scb", "scc", "sc", "rgatemod", "rbodymod", "rgeomod",
+            "trnqsmod", "acnqsmod",
+        ] {
+            if let Some(v) = x.take(key).filter(|&v| v != 0.0) {
+                return Err(DeviceError::at(
+                    e.line,
+                    format!("{}: {key}={v} is not supported (only 0)", e.name),
+                ));
+            }
+        }
         let mut whole = |key: &str, range: std::ops::RangeInclusive<f64>| match x.take(key) {
             Some(v) if v.fract() != 0.0 || !range.contains(&v) => Err(DeviceError::at(
                 e.line,
@@ -1856,7 +1868,11 @@ mod tests {
                 2,
                 "geomod must be",
             ),
-            ("M1 d g s b mm sa=1u\n.model mm NMOS(LEVEL=54)", 2, "sa"),
+            (
+                "M1 d g s b mm sa=1u rgatemod=0\n.model mm NMOS(LEVEL=54)",
+                2,
+                "sa=0.000001 is not",
+            ),
             (
                 "M1 d g s b mm\n.model mm NMOS(LEVEL=54 RGATEMOD=1)",
                 3,

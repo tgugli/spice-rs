@@ -298,6 +298,33 @@ fn bsim4_inverters_switch_as_in_ngspice() {
     assert_b_and_c(body, &points, 1e-3);
 }
 
+/// A BSIM4 card with large terms that nearly cancel in its charges. Their
+/// rounding used to be more than Newton's method accepts, which stopped the
+/// run where the gate starts to rise. The voltages are ngspice-47's, with
+/// `reltol` at 1e-5.
+#[test]
+fn a_bsim4_charge_keeps_its_digits() {
+    let body = "M1 b c s 0 x L=5u W=1u NF=2 m=3\n\
+         .model x NMOS(LEVEL=14 NDEP=2.5e18 NGATE=2e26 VBM=-2 K3=20 LINT=5n WCGSL=-1e-13 \
+         PBSWGS=0.9 MJSWD=0.2 CGDO=0.1n CGBO=0.02n)\n\
+         Vdd dd 0 1.2\n\
+         Rd dd b 1k\n\
+         Rs s 0 1\n\
+         Rg gg c 2k\n\
+         Vg gg 0 PULSE(0 1.2 0.2n 0.3n 0.1n 1n 3n)\n\
+         C1 b 0 50f\n\
+         .tran 0.01n 3n";
+    let points = [
+        (0.3, [1.200385, 0.056252]),
+        (0.5, [1.201339, 0.422464]),
+        (1.0, [1.200378, 1.043604]),
+        (1.55, [1.199652, 1.127551]),
+        (1.7, [1.198439, 0.727131]),
+        (2.5, [1.199863, 0.058947]),
+    ];
+    assert_b_and_c(body, &points, 1e-3);
+}
+
 /// Checks the voltages of nodes b and c of `body` at some times, ns.
 fn assert_b_and_c(body: &str, points: &[(f64, [f64; 2])], tol: f64) {
     let (time, [b, c]) = tran(body, ["b", "c"]);

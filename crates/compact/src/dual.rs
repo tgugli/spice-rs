@@ -189,12 +189,44 @@ impl SubAssign for Dual {
 /// The upper of two straight lines meeting at 0, with their corner rounded:
 /// `(x + sqrt(x² + c)) / 2`.
 pub fn smooth(x: Dual, c: Dual) -> Dual {
-    0.5 * (x + (x * x + c).sqrt())
+    let r = (x * x + c).sqrt();
+    if x.v < 0.0 {
+        // The sum would lose the digits of a small result.
+        0.5 * c / (r - x)
+    } else {
+        0.5 * (x + r)
+    }
+}
+
+/// `sqrt(a² + x) - a`, for `x` not negative.
+pub fn root_rise(a: f64, x: Dual) -> Dual {
+    let r = (a * a + x).sqrt();
+    if a > 0.0 {
+        // The difference would lose the digits of a small result.
+        x / (r + a)
+    } else {
+        r - a
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both stay exact where the terms they are defined with nearly cancel.
+    #[test]
+    fn small_results_keep_their_digits() {
+        let y = smooth(Dual::var(-1e4, 0), 1e-3.into());
+        assert!((y.v / 2.5e-8 - 1.0).abs() < 1e-10, "{y:?}");
+        assert!((y.d[0] / 2.5e-12 - 1.0).abs() < 1e-10, "{y:?}");
+        let y = root_rise(1e4, Dual::var(1e-3, 0));
+        assert!((y.v / 5e-8 - 1.0).abs() < 1e-10, "{y:?}");
+        assert!((y.d[0] / 5e-5 - 1.0).abs() < 1e-10, "{y:?}");
+        // And on their other side, down to 0.
+        assert_eq!(smooth(3.0.into(), 16.0.into()).v, 4.0);
+        assert_eq!(root_rise(-2.0, 0.0.into()).v, 4.0);
+        assert_eq!(root_rise(2.0, 0.0.into()).v, 0.0);
+    }
 
     #[test]
     fn derivatives_match_finite_differences() {

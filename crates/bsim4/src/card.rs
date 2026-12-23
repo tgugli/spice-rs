@@ -1,3 +1,31 @@
+// The notice of the ngspice files this is translated from (b4set.c,
+// b4temp.c, b4check.c, b4geo.c, b4mpar.c and b4par.c). This file is a changed
+// version of them: a translation into Rust with parts left out, by the
+// spice-rs project.
+//
+// /* ******************************************************************************
+//    *  BSIM4 4.8.3 released on 05/19/2025                                        *
+//    *  BSIM4 Model Equations                                                     *
+//    ******************************************************************************
+//
+//    ******************************************************************************
+//    *  Copyright (c) 2025 University of California                               *
+//    *                                                                            *
+//    *  Project Directors: Prof. Sayeef Salahuddin and Prof. Chenming Hu          *
+//    *  Developers list: https://www.bsim.berkeley.edu/models/bsim4/auth_bsim4/   *
+//    ******************************************************************************/
+//
+// /*
+// Licensed under Educational Community License, Version 2.0 (the "License"); you may
+// not use this file except in compliance with the License. You may obtain a copy of the license at
+// http://opensource.org/licenses/ECL-2.0
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+// WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations
+// under the License.
+//
+// BSIM4 model is supported by the members of Silicon Integration Initiative's Compact Model Coalition. A link to the most recent version of this
+// standard can be found at: http://www.si2.org/cmc
+// */
 //! The `.model` card of BSIM4: its parameters, their defaults (ngspice's
 //! `b4set.c`) and what they come to for one transistor (`b4temp.c`).
 
@@ -693,7 +721,8 @@ impl Bsim4Model {
         };
         let dwj = get("dwj", width_cv.int)?;
         let dlcig = get("dlcig", lint)?;
-        let dlcig = [dlcig, get("dlcigd", dlcig)?];
+        // (Negative ones would turn the current around; ngspice takes 0 too.)
+        let dlcig = [dlcig, get("dlcigd", dlcig)?].map(|l| l.max(0.0));
         let dmcg = get("dmcg", 0.0)?;
         let dmcgt = get("dmcgt", 0.0)?;
         let layout = Layout {
