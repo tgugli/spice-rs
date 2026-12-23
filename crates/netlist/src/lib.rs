@@ -28,6 +28,7 @@
 //! one the netlist describes. The first line is always the title, whatever
 //! it says, as in SPICE.
 
+pub mod expr;
 pub mod layout;
 
 use std::collections::{BTreeMap, HashSet};
