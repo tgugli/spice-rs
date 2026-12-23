@@ -16,7 +16,7 @@
 //!   depletion layer that `NSUB` gives (with `NEFF` when there is `VMAX`),
 //!   down to a limit at punch-through.
 //! - With `NFS`, the current falls exponentially below `von`; without it, it
-//!   is 0 there. (With `VMAX` too, unlike in ngspice, whose current there
+//!   is 0 where `vdsat` without `VMAX` is. (With `VMAX` too, unlike in ngspice, whose current there
 //!   grows from 0 at `von` to microamperes as the gate voltage falls, then
 //!   jumps to 0.)
 //!
@@ -189,13 +189,8 @@ impl Mos2 {
         let xn = self
             .states
             .map(|states| 1.0 + states - (gamma * dsrgdb + dgdvb * sarg) + factor);
-        match xn {
-            Some(xn) => on.von += self.vt * xn,
-            // (ngspice goes on down to vbin, where VMAX makes it find a
-            // negative vdsat, and with it a current that rises as the gate
-            // turns the transistor off.)
-            None if vgs <= vth => return on,
-            None => {}
+        if let Some(xn) = xn {
+            on.von += self.vt * xn;
         }
         let von = on.von;
         let vgst = vgs - von;
@@ -243,11 +238,21 @@ impl Mos2 {
             vdsat = ((vgsx - vbin) / eta).max(0.0);
             (dsdvgs, dsdvbs) = (1.0, 0.0);
         }
+        // Off: this is at vth, or a little below it with a forward biased
+        // bulk. (ngspice goes on, and where VMAX makes it find a negative
+        // vdsat, its current rises again as the gate turns the transistor
+        // off.)
+        if xn.is_none() && vdsat <= 0.0 {
+            return on;
+        }
         if self.vmax > 0.0 {
             let v1 = (vgsx - vbin) / eta + phib;
             let xv = self.vmax * l / ueff;
             if let Some(x) = baum(gammad, v1, phib, xv, sarg3) {
                 vdsat = x * x - phib;
+            }
+            if xn.is_none() && vdsat <= 0.0 {
+                return on;
             }
         }
 
@@ -396,10 +401,36 @@ impl Mos2 {
     }
 }
 
+/// Below this `gamma / eta`, √V, two pairs of the quartic's roots nearly
+/// cancel, which Ferrari's method can't resolve.
+const SMALL_GAMMA: f64 = 1e-3;
+
+/// [`baum`] by Newton's method, from the exact answer without any body
+/// effect, where the quartic is quadratic in `x²`.
+fn baum_newton(gammad: f64, v1: f64, v2: f64, xv: f64, sarg3: f64) -> Option<f64> {
+    let v = v1 - v2;
+    let vdsat = 2.0 * v * xv / (v + xv + v.hypot(xv));
+    let mut x = (v2 + vdsat).sqrt();
+    if gammad > 0.0 {
+        let (b1, c1) = (-2.0 * (v1 + xv), -2.0 * gammad * xv);
+        let d1 = 2.0 * v1 * (v2 + xv) - v2 * v2 - 4.0 / 3.0 * gammad * sarg3;
+        let a1 = gammad / 0.75;
+        for _ in 0..12 {
+            let poly = (((x + a1) * x + b1) * x + c1) * x + d1;
+            let slope = ((4.0 * x + 3.0 * a1) * x + 2.0 * b1) * x + c1;
+            x -= poly / slope;
+        }
+    }
+    (x.is_finite() && x > 0.0).then_some(x)
+}
+
 /// The square root of `PHI - vbs + vdsat` when the carriers reach `VMAX`:
 /// the smallest positive root of Baum's quartic, found with Ferrari's
-/// method as ngspice does. `None` if it finds none to 1e-6.
+/// method as ngspice does. `None` if there is none.
 fn baum(gammad: f64, v1: f64, v2: f64, xv: f64, sarg3: f64) -> Option<f64> {
+    if gammad < SMALL_GAMMA {
+        return baum_newton(gammad, v1, v2, xv, sarg3);
+    }
     let a1 = gammad / 0.75;
     let b1 = -2.0 * (v1 + xv);
     let c1 = -2.0 * gammad * xv;
@@ -437,5 +468,38 @@ fn baum(gammad: f64, v1: f64, v2: f64, xv: f64, sarg3: f64) -> Option<f64> {
             }
         }
     }
-    best
+    // (Rounding can lose the root where xv is large: a very long channel.)
+    best.or_else(|| baum_newton(gammad, v1, v2, xv, sarg3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without a body effect, `vdsat` with `VMAX` has a formula, and Baum's
+    /// quartic has to agree with it, however small the body effect gets.
+    #[test]
+    fn baum_without_body_effect() {
+        for k in 0..200 {
+            let v = 0.01 * f64::from(k + 1);
+            for (phib, xv) in [(0.7, 1.7), (2.2, 0.05), (0.7, 1e3)] {
+                let want = v + xv - v.hypot(xv);
+                let vdsat = |gammad: f64| {
+                    let sarg3 = f64::powf(phib, 1.5);
+                    let x = baum(gammad, v + phib, phib, xv, sarg3).unwrap();
+                    x * x - phib
+                };
+                for gammad in [0.0, 1e-9, 1e-7] {
+                    let got = vdsat(gammad);
+                    assert!(
+                        (got - want).abs() < 1e-9 + 5.0 * gammad,
+                        "{v} {phib} {xv} {gammad}: {got}, not {want}"
+                    );
+                }
+                // No step where the methods change.
+                let (a, b) = (vdsat(0.999_999 * SMALL_GAMMA), vdsat(SMALL_GAMMA));
+                assert!((a - b).abs() < 1e-7, "{v} {phib} {xv}: {a} {b}");
+            }
+        }
+    }
 }

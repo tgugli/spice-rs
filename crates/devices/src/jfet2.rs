@@ -267,7 +267,8 @@ impl Jfet2 {
         let dvdt_dvgt =
             (vdt - vdp * dvdt_dvdp) * (1.0 + m.mxi * factor * factor) / (1.0 + factor) / vgt;
         // The current for BETA = 1 without LAMBDA.
-        let rest = (vgt - vdt).powf(m.q - 1.0);
+        // (Below the threshold, rounding can make vdt the larger.)
+        let rest = (vgt - vdt).max(0.0).powf(m.q - 1.0);
         let full = vgt.powf(m.q - 1.0);
         let mut i = vdt * rest + vgt * (full - rest);
         let mut gds = m.q * rest;
@@ -328,6 +329,29 @@ impl Jfet2 {
 mod tests {
     use super::*;
     use crate::temperature::kelvin;
+
+    /// Well below the threshold, where `vgt` and `vdt` are the same but for
+    /// their rounding.
+    #[test]
+    fn a_transistor_far_below_threshold_has_a_current() {
+        let card = "PJF(LEVEL=2 VTO=-1 BETA=1m LAMBDA=0.02 LFGAM=0.03 VST=0.05 MVST=0.1 P=1.8 \
+                    Q=2.2 DELTA=0.4)";
+        let netlist = format!("t\nJ1 d g s x\n.model x {card}\n.op\n.end\n");
+        let netlist = spice_netlist::parse(&netlist).unwrap();
+        let mut p = Params::new(&netlist.models["x"], "JFET");
+        let m = Jfet2Model::read(&mut p).unwrap();
+        let j = m.at(2.0, &Temps::default(), 1e-12).unwrap();
+        for k in 0..2000 {
+            let vgs = -3.0 + 0.001 * f64::from(k);
+            for vds in [0.1, 0.8, 5.0] {
+                let (i, gm, gds) = j.channel(vgs, vgs - vds);
+                assert!(
+                    i >= 0.0 && gm.is_finite() && gds.is_finite(),
+                    "{vgs} {vds}: {i} {gm} {gds}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn matches_ngspice() {

@@ -128,3 +128,87 @@ fn transistors_with_series_resistance_switch() {
         }
     }
 }
+
+/// Without capacitance nothing but the branch current's own bend says how
+/// long the steps after a ramp's start can be, also the first two.
+#[test]
+fn a_current_without_capacitance_is_resolved_from_the_corner_on() {
+    // A square law and an exponential, on a falling ramp.
+    for (device, i) in [
+        (
+            "Vd d 0 5\nM1 d a 0 0 m L=1u W=10u\n.model m NMOS(VTO=1 KP=50u)\n\
+             V1 a 0 PULSE(5 0 1u 1u 1u 5u 20u)",
+            (|t: f64| -2.5e-4 * (4.0 - 5.0 * t).max(0.0).powi(2)) as fn(f64) -> f64,
+        ),
+        (
+            "Vd a x 0\nD1 x 0 d\n.model d D(IS=1e-14)\nV1 a 0 PULSE(0.8 0 1u 1u 1u 5u 20u)",
+            |t: f64| 1e-14 * ((0.8 * (1.0 - t) / 0.025_864_918).exp() - 1.0),
+        ),
+    ] {
+        let body = format!("t\n{device}\n.tran 0.5u 3u\n.end\n");
+        let result = run(&spice_netlist::parse(&body).unwrap()).unwrap();
+        let [AnalysisResult::Tran(r)] = &result[..] else {
+            panic!("not a transient result")
+        };
+        let amps = &r.currents["vd"];
+        let peak = i(0.0).abs();
+        for (t, a) in r.time.windows(2).zip(amps.windows(2)) {
+            let at = 0.5 * (t[0] + t[1]);
+            if (1e-6..1.5e-6).contains(&at) {
+                let (got, want) = (0.5 * (a[0] + a[1]), i(at * 1e6 - 1.0));
+                assert!(
+                    (got - want).abs() < 2e-3 * peak,
+                    "{at:e}: {got:e}, not {want:e}\n{device}"
+                );
+            }
+        }
+    }
+}
+
+/// The gate's current rings (the trapezoidal rule leaves an error in it that
+/// alternates at any step length), and with it the voltages behind the
+/// resistances. And a level 2 JFET's gate charge, below its threshold, is
+/// the difference of much larger terms. Neither may stop the run. The drain
+/// voltages are ngspice-47's, with `reltol` at 1e-5 or less.
+#[test]
+fn single_transistors_switch_as_in_ngspice() {
+    for (body, reference) in [
+        (
+            "M1 d g s 0 x L=2u W=30u AD=80p AS=90p PD=40u PS=40u m=2\n\
+             .model x NMOS(TOX=20n VTO=0.8 KP=80u PHI=0.8 RD=20)\nVdd dd 0 5\nRd dd d 5k\n\
+             Rs s 0 1\nRg gg g 2000\nVg gg 0 PULSE(0 5 2n 1n 1n 10n 30n)\nCl d 0 10f\n\
+             .tran 0.1n 30n",
+            [
+                (2.5, 4.030468),
+                (3.0, 0.279905),
+                (13.5, 0.093174),
+                (14.1, 0.345480),
+                (14.3, 4.457010),
+            ],
+        ),
+        (
+            "J1 d g s x 2\n.model x PJF(LEVEL=2 VTO=-0.5 BETA=3m LFGAM=0.03 LFG2=0.005 VST=0.05 \
+             MXI=0.1 DELTA=0.1 PB=0.9 FC=0.3 CGS=1p CGD=1p)\nVdd dd 0 -5\nRd dd d 1k\n\
+             Rs s 0 1\nRg gg g 10\nVg gg 0 PULSE(2 -0.3 2n 0.1n 1n 10n 30n)\nCl d 0 200f\n\
+             .tran 0.1n 30n",
+            [
+                (2.05, -5.972679),
+                (2.5, -6.151246),
+                (5.0, -2.718227),
+                (13.0, -0.821516),
+                (20.0, -4.820806),
+            ],
+        ),
+    ] {
+        let (time, [d, _]) = tran(body, ["d", "g"]);
+        for (t, want) in reference {
+            let k = time.partition_point(|s| *s < t * 1e-9);
+            let part = (t * 1e-9 - time[k - 1]) / (time[k] - time[k - 1]);
+            let got = d[k - 1] + part * (d[k] - d[k - 1]);
+            assert!(
+                (got - want).abs() < 1e-3,
+                "{t} ns: {got}, not {want}\n{body}"
+            );
+        }
+    }
+}

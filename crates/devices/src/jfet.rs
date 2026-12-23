@@ -1018,6 +1018,16 @@ impl Nonlinear for JfetDevice {
     ) {
         let (vgs, vgd) = self.vgs_vgd(x);
         self.charge_branches(vgs, vgd, step, hist, |b| b.report(x, add));
+        if let Fet::Two(fet) = &self.fet {
+            // The gate's charge is the difference of terms that don't fall
+            // with the capacitances below the threshold. Over a short step,
+            // their rounding is more current than the voltages' accounts for.
+            let (a, _) = step.derivative(&hist[Q_GATE]);
+            let terms = (fet.cgs + fet.cgd) * (vgs.abs() + vgd.abs() + 2.0);
+            for node in [self.gate, self.sp, self.dp] {
+                add(node, 0.0, a.abs() * terms);
+            }
+        }
     }
 }
 

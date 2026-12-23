@@ -203,10 +203,11 @@ mod tests {
             let (model, (sign, eval)) = current.as_ref().unwrap();
             let row: Vec<f64> = line.split(' ').map(|x| x.parse().unwrap()).collect();
             let c = eval([row[0], row[1], row[2]]);
-            // Below the threshold without NFS, this is off; ngspice isn't
-            // quite (see mos2.rs).
+            // Without NFS this is off where vdsat isn't positive; ngspice
+            // keeps a gm there, and with VMAX a current (see mos2.rs).
             let (level, von) = (&model[model.find("LEVEL").unwrap()..], sign * row[7]);
-            if level.starts_with("LEVEL=2") && !level.contains("NFS") && row[0] <= von {
+            let off = sign * row[8] <= 0.0;
+            if level.starts_with("LEVEL=2") && !level.contains("NFS") && row[0] <= von && off {
                 assert_eq!((c.i, c.g[0], c.vdsat), (0.0, 0.0, 0.0), "{model} at {line}");
                 points += 1;
                 continue;
@@ -220,7 +221,7 @@ mod tests {
             }
             points += 1;
         }
-        assert_eq!(points, 8 * 48);
+        assert_eq!(points, 8 * 54);
     }
 
     #[test]
