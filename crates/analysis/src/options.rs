@@ -3,7 +3,12 @@
 //! Every option is in one of three groups, and nothing is dropped silently:
 //! - **Honored**: `gmin` (the conductance across every junction, through
 //!   [`spice_devices::Build::gmin`]), `reltol`, `vntol` and `abstol`
-//!   (tolerances), `itl1` and `itl4` (iteration caps). The tolerances and
+//!   (tolerances), `itl1` and `itl4` (iteration caps), `temp` and `tnom`
+//!   (the circuit's and the model parameters' temperatures, °C, through
+//!   [`spice_devices::Build`]), `method` and `maxord` (the transient's
+//!   integration), and `gminsteps` and `srcsteps`: 0 turns gmin or source
+//!   stepping off, and any other number leaves it on, with this
+//!   simulator's own adaptive steps. The tolerances and
 //!   caps only ever ask for more than the built-in values, which are
 //!   already tighter and larger than ngspice's defaults in most cases: a
 //!   netlist's `reltol=1e-3` doesn't make an answer worse.
@@ -13,7 +18,8 @@
 //! - **Refused**: everything else, by name. An option that changes the
 //!   circuit or its models and isn't supported must not be ignored.
 
-use crate::{Options, SimError};
+use crate::{Integration, Options, SimError};
+use spice_devices::ZERO_CELSIUS;
 use spice_netlist::OptionValue;
 use std::collections::BTreeMap;
 
@@ -73,11 +79,42 @@ pub(crate) fn apply(
                 ".options {name} must be a positive number"
             ))),
         };
+        let whole = |least: f64, most: f64| match value {
+            OptionValue::Number(v) if v.fract() == 0.0 && (least..=most).contains(v) => Ok(*v),
+            _ => Err(SimError::Unsupported(format!(
+                ".options {name} must be a whole number from {least} to {most}"
+            ))),
+        };
         match name.as_str() {
             // Read by the devices; only checked here.
             "gmin" => {
                 positive()?;
             }
+            "temp" | "tnom" => match value {
+                OptionValue::Number(c) if *c > -ZERO_CELSIUS && c.is_finite() => {}
+                _ => {
+                    return Err(SimError::Unsupported(format!(
+                        ".options {name} must be a temperature above {} C",
+                        -ZERO_CELSIUS
+                    )))
+                }
+            },
+            "method" => {
+                out.method = match value {
+                    OptionValue::Word(w) if w == "gear" => Integration::Gear,
+                    OptionValue::Word(w) if w == "trap" || w == "trapezoidal" => {
+                        Integration::Trapezoidal
+                    }
+                    _ => {
+                        return Err(SimError::Unsupported(
+                            ".options method must be trap or gear".into(),
+                        ))
+                    }
+                }
+            }
+            "maxord" => out.max_order = whole(1.0, 6.0)? as usize,
+            "gminsteps" => out.gmin_stepping = whole(0.0, 1e6)? != 0.0,
+            "srcsteps" => out.source_stepping = whole(0.0, 1e6)? != 0.0,
             "reltol" => out.reltol = out.reltol.min(positive()?),
             "vntol" => out.vntol = out.vntol.min(positive()?),
             "abstol" => out.abstol = out.abstol.min(positive()?),
@@ -123,23 +160,43 @@ mod tests {
 
     #[test]
     fn unsupported_options_are_refused_by_name() {
-        for card in [
-            "temp=50",
-            "tnom=50",
-            "method=gear",
-            "gminsteps=0",
-            "scale=1u",
-            "rshunt=1e12",
-            "xyzzy",
-        ] {
+        for card in ["scale=1u", "rshunt=1e12", "xyzzy"] {
             let name = card.split('=').next().unwrap();
             let e = applied(card).unwrap_err().to_string();
             assert!(e.contains(&format!(".options {name} ")), "{card}: {e}");
         }
-        for card in ["gmin=0", "gmin=-1n", "gmin", "gmin=big", "reltol=0"] {
+        for card in [
+            "gmin=0",
+            "gmin=-1n",
+            "gmin",
+            "gmin=big",
+            "reltol=0",
+            "temp=-274",
+            "temp",
+            "tnom=hot",
+            "method=euler",
+            "method=2",
+            "maxord=0",
+            "maxord=2.5",
+            "maxord=7",
+            "gminsteps=-1",
+            "srcsteps",
+        ] {
             assert!(applied(card).is_err(), "{card}");
         }
         assert!(applied("noacct trtol=7 pivtol=1e-13").is_ok());
+    }
+
+    #[test]
+    fn integration_and_stepping_options_are_honored() {
+        let d = Options::default();
+        assert_eq!((d.method, d.max_order), (Integration::Trapezoidal, 2));
+        assert!(d.gmin_stepping && d.source_stepping);
+        let o = applied("method=GEAR maxord=3 gminsteps=0 srcsteps=0").unwrap();
+        assert_eq!((o.method, o.max_order), (Integration::Gear, 3));
+        assert!(!o.gmin_stepping && !o.source_stepping);
+        let o = applied("method=trap gminsteps=10 srcsteps=1 temp=-40 tnom=25").unwrap();
+        assert_eq!(o, d);
     }
 
     #[test]

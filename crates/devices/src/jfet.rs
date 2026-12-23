@@ -4,8 +4,10 @@
 //!
 //! Supported input: three nodes, a model name, an optional area factor
 //! (default 1, positive), which scales `BETA`, `IS` and the conductances of
-//! `RD` and `RS`, and `ic=`, the voltages a transient run with `uic` starts
-//! from (unused otherwise, as in SPICE). No other values, parameters or flags.
+//! `RD` and `RS`, `ic=`, the voltages a transient run with `uic` starts from
+//! (unused otherwise, as in SPICE), and `temp=` or `dtemp=` (the transistor's
+//! temperature, °C, or its difference from the circuit's). No other values,
+//! parameters or flags.
 //!
 //! The model takes, with ngspice's defaults:
 //!
@@ -18,6 +20,13 @@
 //! | `PB`           | gate junction potential, V            | 1       |
 //! | `IS`           | gate junction saturation current, A   | 1e-14   |
 //! | `RD`, `RS`     | drain and source resistance, ohms     | 0       |
+//! | `TNOM`         | the parameters' temperature, °C       | `.options tnom` |
+//! | `EG`           | band gap for `IS`, eV                 | 1.11    |
+//! | `XTI`          | temperature exponent of `IS`          | 0       |
+//! | `TCV`          | fall of `VTO` with temperature, V/K   | 0       |
+//! | `VTOTC`        | rise of `VTO`, V/K, instead of `TCV`  | not set |
+//! | `BEX`          | temperature exponent of `BETA`        | 0       |
+//! | `BETATCE`      | growth of `BETA`, %/K, instead of `BEX` | not set |
 //!
 //! `BETA` must not be negative, `IS` must be positive, `RD` and `RS` must not
 //! be negative, and `PB` must differ from `VTO` (the doping tail divides by
@@ -25,8 +34,13 @@
 //! gate capacitance (`CGS`, `CGD`, `FC`) yet, and ngspice-42's level 1 JFET
 //! has no emission coefficient `N`, so the gate junctions use `vt`.
 //!
-//! The device is evaluated at 27 °C, ngspice's default, with `TNOM` equal to
-//! it, so no temperature adjustment applies. A `PJF` is an `NJF` with every
+//! At temperature `T`, as ngspice's `jfettemp.c` has it, `IS` is multiplied
+//! by `exp((T / TNOM - 1) EG / vt) (T / TNOM)^XTI`, `BETA` by `(T /
+//! TNOM)^BEX` or, with `BETATCE` given, `1.01^(BETATCE (T - TNOM))`, and
+//! `VTO` becomes `VTO - TCV (T - TNOM)` or, with `VTOTC` given, `VTO + VTOTC
+//! (T - TNOM)`. The doping tail's `PB - VTO`, `RD` and `RS` don't change.
+//! (ngspice documents `XTI`'s default as 3 but applies `XTI` only when it is
+//! given.) A `PJF` is an `NJF` with every
 //! voltage and current negated, as in ngspice: `VTO` is the same number for
 //! both (negative for a depletion device).
 //!
@@ -52,7 +66,8 @@
 //! - Transient: as at DC, at each time point, starting from the last
 //!   accepted point. No charge storage yet.
 
-use crate::device::{at_terminal, pnjlim, reject_extras, voltage};
+use crate::device::{at_terminal, pnjlim, voltage, Extras};
+use crate::temperature::{kelvin, Temps};
 use crate::{
     ac, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear,
     Reactive, Step, Tran, Unknowns, GMIN,
@@ -82,6 +97,24 @@ pub struct JfetModel {
     pub rd: f64,
     /// Source resistance, ohms. Default 0. Not negative.
     pub rs: f64,
+    /// The doping tail's `pb - vto`, V, at the temperature the parameters
+    /// were given at. Not zero.
+    pub tail: f64,
+    /// The temperature the parameters were given at, K; `None` for
+    /// `.options tnom`.
+    pub tnom: Option<f64>,
+    /// Band gap for `is`, eV. Default 1.11. Not negative.
+    pub eg: f64,
+    /// Temperature exponent of `is`. Default 0.
+    pub xti: f64,
+    /// Rise of `vto` with temperature, V/K. Default 0.
+    pub vtotc: f64,
+    /// Temperature exponent of `beta`. Default 0.
+    pub bex: f64,
+    /// Growth of `beta` in %/K, which replaces `bex`.
+    pub betatce: Option<f64>,
+    /// Thermal voltage, V, at the temperature the parameters are for.
+    pub vt: f64,
 }
 
 impl JfetModel {
@@ -107,7 +140,16 @@ impl JfetModel {
             is: 1e-14,
             rd: 0.0,
             rs: 0.0,
+            tail: 0.0,
+            tnom: None,
+            eg: 1.11,
+            xti: 0.0,
+            vtotc: 0.0,
+            bex: 0.0,
+            betatce: None,
+            vt: thermal_voltage(),
         };
+        let mut vtotc = None;
         let bad = |msg: String| Err(DeviceError::at(m.line, msg));
         for (p, v) in &m.params {
             let v = *v;
@@ -120,12 +162,21 @@ impl JfetModel {
                 "beta" if v >= 0.0 => j.beta = v,
                 "rd" if v >= 0.0 => j.rd = v,
                 "rs" if v >= 0.0 => j.rs = v,
+                "tnom" if kelvin(v).is_some() => j.tnom = kelvin(v),
+                "eg" if v >= 0.0 => j.eg = v,
+                "xti" => j.xti = v,
+                "tcv" => j.vtotc = -v,
+                "vtotc" => vtotc = Some(v),
+                "bex" => j.bex = v,
+                "betatce" => j.betatce = Some(v),
                 "is" => return bad("is must be positive".into()),
-                "beta" | "rd" | "rs" => return bad(format!("{p} must not be negative")),
+                "tnom" => return bad("tnom must be above absolute zero".into()),
+                "beta" | "rd" | "rs" | "eg" => return bad(format!("{p} must not be negative")),
                 _ => {
                     return bad(format!(
                         "JFET model parameter {p:?} is not supported \
-                         (VTO, BETA, LAMBDA, B, PB, IS, RD, RS)"
+                         (VTO, BETA, LAMBDA, B, PB, IS, RD, RS, TNOM, EG, XTI, TCV, \
+                         VTOTC, BEX, BETATCE)"
                     ))
                 }
             }
@@ -133,7 +184,25 @@ impl JfetModel {
         if j.pb == j.vto {
             return bad("pb must differ from vto (the doping tail divides by pb - vto)".into());
         }
+        j.tail = j.pb - j.vto;
+        j.vtotc = vtotc.unwrap_or(j.vtotc);
         Ok(j)
+    }
+
+    /// The model with its parameters at the device's temperature, or why
+    /// they have no valid value there.
+    pub fn at_temperature(&self, temps: &Temps) -> Result<JfetModel, String> {
+        let growth = match self.betatce {
+            Some(tce) => 1.01f64.powf(tce * temps.rise()),
+            None => temps.ratio().powf(self.bex),
+        };
+        Ok(JfetModel {
+            is: temps.positive("IS", self.is * temps.ln_saturation(self.eg, self.xti).exp())?,
+            beta: self.beta * temps.positive("BETA's growth", growth)?,
+            vto: self.vto + self.vtotc * temps.rise(),
+            vt: temps.vt(),
+            ..*self
+        })
     }
 }
 
@@ -213,6 +282,8 @@ pub struct Jfet {
     pub csat: f64,
     /// ngspice's `vcrit`, from `IS` without the area factor.
     pub vcrit: f64,
+    /// Thermal voltage, V.
+    pub vt: f64,
     /// The conductance across each gate junction, S: [`GMIN`] unless
     /// `.options gmin` changes it.
     pub gmin: f64,
@@ -255,15 +326,16 @@ impl JfetOp {
 impl Jfet {
     /// The instance's intrinsic device from its model and area factor.
     pub fn new(m: &JfetModel, area: f64) -> Jfet {
-        let vt = thermal_voltage();
+        let vt = m.vt;
         Jfet {
             vto: m.vto,
             beta: m.beta * area,
             lambda: m.lambda,
             b: m.b,
-            bfac: (1.0 - m.b) / (m.pb - m.vto),
+            bfac: (1.0 - m.b) / m.tail,
             csat: m.is * area,
             vcrit: vt * (vt / (std::f64::consts::SQRT_2 * m.is)).ln(),
+            vt,
             gmin: GMIN,
         }
     }
@@ -272,7 +344,7 @@ impl Jfet {
     /// junction voltage `v`, as ngspice evaluates it: exponential down to
     /// `-3 vt`, then approaching `-IS` as a cubic in `1 / v`.
     pub fn junction(&self, v: f64) -> (f64, f64) {
-        let vt = thermal_voltage();
+        let vt = self.vt;
         if v < -3.0 * vt {
             let arg = 3.0 * vt / (v * std::f64::consts::E);
             let arg = arg * arg * arg;
@@ -358,7 +430,7 @@ impl Jfet {
     /// Newton iterate's `vnew` and the previous point `vold`: ngspice's
     /// `pnjlim` (monotonic SPICE3 step, ngspice-42 floor), then `fetlim`. Returns whether it differs from `vnew`.
     pub fn limit(&self, vnew: f64, vold: f64) -> (f64, bool) {
-        let (v, _) = pnjlim(vnew, vold, thermal_voltage(), self.vcrit);
+        let (v, _) = pnjlim(vnew, vold, self.vt, self.vcrit);
         let v = fetlim(v, vold, self.vto);
         (v, v != vnew)
     }
@@ -388,7 +460,6 @@ pub struct JfetDevice {
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
-    reject_extras(e, 1)?;
     let (mname, m) = b
         .model(e)
         .ok_or_else(|| DeviceError::at(e.line, format!("{}: no model", e.name)))?;
@@ -402,14 +473,14 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
             ),
         ));
     }
-    let area = e.card.values.first().copied().unwrap_or(1.0);
-    if area.is_nan() || area <= 0.0 {
-        return Err(DeviceError::at(
-            e.line,
-            format!("{}: area must be positive", e.name),
-        ));
-    }
     let jm = JfetModel::from_model(m)?;
+    let mut x = Extras::new(e, 0);
+    let area = x.area()?;
+    let temps = b.temperatures(&mut x, jm.tnom)?;
+    x.finish()?;
+    let jm = jm
+        .at_temperature(&temps)
+        .map_err(|why| DeviceError::at(e.line, format!("{}: {why}", e.name)))?;
     let conductance = |r: f64| if r > 0.0 { area / r } else { 0.0 };
     let drain = b.node(&e.card.nodes[0]);
     let source = b.node(&e.card.nodes[2]);
@@ -807,6 +878,14 @@ mod tests {
                 is: 1e-15,
                 rd: 10.0,
                 rs: 20.0,
+                tail: 2.4,
+                tnom: None,
+                eg: 1.11,
+                xti: 0.0,
+                vtotc: 0.0,
+                bex: 0.0,
+                betatce: None,
+                vt: thermal_voltage(),
             }
         );
         let p = JfetModel::from_model(&parse(".model pm PJF").models["pm"]).unwrap();
@@ -1008,5 +1087,28 @@ mod tests {
         close(start("J1 d g s jm ic=5\n.model jm NJF"), &[-1.5, -6.5]);
         close(start("J1 d g s jm ic=5,-1\n.model jm NJF"), &[-1.0, -6.0]);
         close(start("J1 d g s jm ic=-5,1\n.model jm PJF"), &[-1.0, -6.0]);
+    }
+
+    #[test]
+    fn temperature_scales_the_parameters() {
+        let tnom = 323.15;
+        let temps = Temps { t: 373.15, tnom };
+        let ratio: f64 = 373.15 / 323.15;
+        let m = model("(VTO=-2 BETA=1m IS=1e-14 B=0.7 TNOM=50 TCV=2m BEX=-1.5 EG=1.2 XTI=2)");
+        assert_eq!(m.tnom, Some(tnom));
+        assert_eq!(m.at_temperature(&Temps { t: tnom, tnom }).unwrap().is, m.is);
+        let p = m.at_temperature(&temps).unwrap();
+        assert!((p.vto + 2.1).abs() < 1e-14, "{}", p.vto);
+        let beta = 1e-3 * ratio.powf(-1.5);
+        assert!((p.beta - beta).abs() < 1e-15, "{} {beta}", p.beta);
+        let is = 1e-14 * temps.ln_saturation(1.2, 2.0).exp();
+        assert!((p.is - is).abs() < 1e-12 * is);
+        // The doping tail keeps its nominal potentials.
+        assert_eq!(Jfet::new(&p, 1.0).bfac, (1.0 - 0.7) / 3.0);
+        // VTOTC and BETATCE replace TCV and BEX.
+        let m = model("(VTO=-2 BETA=1m TCV=2m VTOTC=1m BEX=-1.5 BETATCE=-0.5)");
+        let p = m.at_temperature(&temps).unwrap();
+        assert!((p.vto + 1.95).abs() < 1e-14, "{}", p.vto);
+        assert!((p.beta - 1e-3 * 1.01f64.powf(-25.0)).abs() < 1e-15);
     }
 }

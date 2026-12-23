@@ -451,6 +451,7 @@ impl Nonlinear for SwitchDevice {
         hist[0] = History {
             y: 0.0,
             dy: eval[0],
+            ..hist[0]
         };
     }
 
@@ -706,7 +707,7 @@ mod tests {
         let mut hist = [History::default()];
         r.tran_init(&[0.0, 1.2], &mut hist);
         nl.accept(&[HystOff.to_f64(), ReallyOff.to_f64()], &mut hist);
-        assert_eq!(hist[0], History { y: 0.0, dy: 2.0 });
+        assert_eq!((hist[0].y, hist[0].dy), (0.0, 2.0));
         let step = Step {
             tran: Tran {
                 tstep: 1.0,

@@ -24,6 +24,7 @@
 
 pub mod device;
 pub mod registry;
+pub mod temperature;
 
 pub mod capacitor;
 pub mod diode;
@@ -50,6 +51,7 @@ pub use device::{
     Reactive, Step, Tran, Unknowns,
 };
 pub use diode::{thermal_voltage, Diode, BOLTZMANN, CHARGE, GMIN, T_NOMINAL};
+pub use temperature::{Temps, ZERO_CELSIUS};
 
 use spice_mna::System;
 

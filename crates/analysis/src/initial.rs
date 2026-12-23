@@ -27,6 +27,7 @@
 
 use crate::circuit::Circuit;
 use crate::newton::{self, NewtonError};
+use crate::stepping::dc_solve;
 use crate::{dc_newton, dc_start, Options, SimError};
 use spice_devices::{DcMode, History, Lin, Method, Step, Tran};
 
@@ -67,8 +68,8 @@ impl Hold {
     }
 }
 
-/// One DC Newton solve from scratch, following the `.nodeset` voltages: the
-/// solution and the evaluation points. `lin` is the circuit's linear part;
+/// One DC solve from scratch, with the fallbacks of [`dc_solve`], following
+/// the `.nodeset` voltages: the solution and the evaluation points. `lin` is the circuit's linear part;
 /// `context` and `analysis` are as in [`dc_newton`].
 pub(crate) fn dc_from_scratch(
     c: &Circuit,
@@ -85,7 +86,7 @@ pub(crate) fn dc_from_scratch(
         for h in &c.nodesets {
             h.stamp(&mut held);
         }
-        dc_newton(
+        dc_solve(
             c,
             &held,
             &mut x,
@@ -94,8 +95,12 @@ pub(crate) fn dc_from_scratch(
             &format!("{context} with the .nodeset voltages held"),
             &format!("{analysis} with the .nodeset voltages held"),
         )?;
+        // No stepping here: it starts over, so it could end at another
+        // operating point than the hint's.
+        dc_newton(c, lin, &mut x, &mut eval, options, context, analysis)?;
+    } else {
+        dc_solve(c, lin, &mut x, &mut eval, options, context, analysis)?;
     }
-    dc_newton(c, lin, &mut x, &mut eval, options, context, analysis)?;
     Ok((x, eval))
 }
 
@@ -288,6 +293,7 @@ fn restart(c: &Circuit, x: &[f64], hist: &[History], eval: &mut [f64]) {
 
 /// Record an accepted step in the history.
 pub(crate) fn accept(c: &Circuit, step: &Step, x: &[f64], eval: &[f64], hist: &mut [History]) {
+    let before: Vec<f64> = hist.iter().map(|h| h.y).collect();
     for (d, slot) in c.devices.iter().zip(&c.slots) {
         if let Some(r) = d.reactive() {
             r.tran_accept(x, step, &mut hist[slot.states.clone()]);
@@ -295,6 +301,9 @@ pub(crate) fn accept(c: &Circuit, step: &Step, x: &[f64], eval: &[f64], hist: &m
     }
     for (d, slot, states) in c.nonlinear() {
         d.accept(&eval[slot], &mut hist[states]);
+    }
+    for (h, y) in hist.iter_mut().zip(before) {
+        h.y_prev = y;
     }
 }
 

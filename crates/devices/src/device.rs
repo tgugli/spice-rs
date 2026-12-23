@@ -30,7 +30,8 @@
 //! iteration can evaluate the circuit's equations exactly at an iterate
 //! (with each term's own rounding scale), not only assemble the matrix.
 
-use crate::{Lin, Node};
+use crate::temperature::{kelvin, Temps};
+use crate::{Lin, Node, T_NOMINAL};
 use spice_mna::System;
 use spice_netlist::{layout, Element, Model, Netlist, OptionValue};
 use std::fmt;
@@ -240,6 +241,43 @@ impl<'a> Build<'a> {
         }
     }
 
+    /// Temperature option `name` (`temp`, `tnom`) in kelvin, 27 °C without
+    /// one. (The analyses refuse a netlist whose value isn't a temperature
+    /// before building any device.)
+    fn temperature_option(&self, name: &str) -> f64 {
+        match self.netlist.options.get(name) {
+            Some(OptionValue::Number(c)) => kelvin(*c).unwrap_or(T_NOMINAL),
+            _ => T_NOMINAL,
+        }
+    }
+
+    /// The temperatures of the element whose line `x` reads, taking its
+    /// `temp=` (°C) or `dtemp=` (the difference from the circuit's
+    /// temperature, `.options temp`). Its parameters' temperature is
+    /// `model_tnom` (K), its model's own, or else `.options tnom`.
+    pub fn temperatures(
+        &self,
+        x: &mut Extras,
+        model_tnom: Option<f64>,
+    ) -> Result<Temps, DeviceError> {
+        let circuit = self.temperature_option("temp");
+        let refuse = |why: &str| Err(DeviceError::at(x.e.line, format!("{}: {why}", x.e.name)));
+        let given = (x.take("temp"), x.take("dtemp"));
+        let t = match given {
+            (Some(_), Some(_)) => return refuse("temp and dtemp can't both be given"),
+            (Some(c), None) => kelvin(c),
+            (None, Some(d)) => Some(circuit + d).filter(|t| *t > 0.0 && t.is_finite()),
+            (None, None) => Some(circuit),
+        };
+        match t {
+            Some(t) => Ok(Temps {
+                t,
+                tnom: model_tnom.unwrap_or_else(|| self.temperature_option("tnom")),
+            }),
+            None => refuse("its temperature must be above absolute zero"),
+        }
+    }
+
     /// The model `e` names. The parser guarantees it exists.
     pub fn model(&self, e: &Element) -> Option<(&'a str, &'a Model)> {
         let name = e.card.model.as_deref()?;
@@ -321,13 +359,17 @@ pub struct Ac<'a> {
 }
 
 /// The integration formula for a transient step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Method {
     /// Backward Euler: first order, L-stable. Used for the first step
     /// and after every breakpoint, where trapezoidal would ring.
     BackwardEuler,
     /// Trapezoidal: second order, A-stable.
     Trapezoidal,
+    /// Second-order Gear (BDF2) for unequal steps: second order, L-stable,
+    /// so it damps the ringing the trapezoidal rule keeps. `ratio` is this
+    /// step's length over the previous one's.
+    Gear2 { ratio: f64 },
 }
 
 /// The `.tran` card's parameters that source defaults depend on.
@@ -364,27 +406,53 @@ pub struct Step {
 }
 
 impl Step {
+    /// The integration formula for `f = scale dy/dt`, such as a capacitor's
+    /// current from its voltage or an inductor's voltage from its current:
+    /// `(a, c)` with `f = a y + c` at the new time point, from the state's
+    /// history `h` (whose `dy` is `f` at the last accepted point).
+    ///
+    /// - Backward Euler: `f = scale (y - y0) / h`.
+    /// - Trapezoidal: `(f + f0) / 2 = scale (y - y0) / h`.
+    /// - Second-order Gear: `scale` times the slope at the new point of the
+    ///   parabola through it and the last two accepted points. With `r` the
+    ///   step ratio, `f = scale ((1 + 2 r) / (1 + r) y - (1 + r) y0 +
+    ///   r^2 / (1 + r) y1) / h`.
+    pub fn companion(&self, scale: f64, h: &History) -> (f64, f64) {
+        match self.method {
+            Method::BackwardEuler => {
+                let a = scale / self.h;
+                (a, -a * h.y)
+            }
+            Method::Trapezoidal => {
+                let a = 2.0 * scale / self.h;
+                (a, -a * h.y - h.dy)
+            }
+            Method::Gear2 { ratio: r } => {
+                let s = scale / self.h;
+                (
+                    s * (1.0 + 2.0 * r) / (1.0 + r),
+                    s * (r * r / (1.0 + r) * h.y_prev - (1.0 + r) * h.y),
+                )
+            }
+        }
+    }
+
     /// The integration formula, for a quantity `y` with history `h`: its
     /// time derivative at the new time point is `a y + c`, returned as
     /// `(a, c)`. Every charge a device stores is integrated with this.
     pub fn derivative(&self, h: &History) -> (f64, f64) {
-        match self.method {
-            Method::BackwardEuler => {
-                let a = 1.0 / self.h;
-                (a, -a * h.y)
-            }
-            Method::Trapezoidal => {
-                let a = 2.0 / self.h;
-                (a, -a * h.y - h.dy)
-            }
-        }
+        self.companion(1.0, h)
     }
 
     /// The history of a quantity with history `h` once this step is accepted
     /// with value `y`.
     pub fn advance(&self, h: &History, y: f64) -> History {
         let (a, c) = self.derivative(h);
-        History { y, dy: a * y + c }
+        History {
+            y,
+            dy: a * y + c,
+            ..*h
+        }
     }
 }
 
@@ -396,6 +464,9 @@ impl Step {
 pub struct History {
     pub y: f64,
     pub dy: f64,
+    /// `y` at the accepted point before that one. The transient analysis
+    /// keeps it: a device leaves it alone (its own value is overwritten).
+    pub y_prev: f64,
 }
 
 /// What a state variable is, for its absolute error tolerance.
@@ -580,7 +651,7 @@ pub trait Reactive {
         for (j, h) in hist.iter_mut().enumerate() {
             *h = History {
                 y: self.state(j, x_op),
-                dy: 0.0,
+                ..History::default()
             };
         }
     }
@@ -821,28 +892,6 @@ mod tests {
     }
 
     #[test]
-    fn step_derivative_is_exact_for_its_order() {
-        let step = |method| Step {
-            tran: Tran {
-                tstep: 1.0,
-                tstop: 1.0,
-            },
-            t: 1.5,
-            h: 0.5,
-            method,
-        };
-        // y = 2 t: both; y = t^2 from t = 1 to 1.5: trapezoidal only.
-        let ramp = History { y: 2.0, dy: 2.0 };
-        let parabola = History { y: 1.0, dy: 2.0 };
-        for m in [Method::BackwardEuler, Method::Trapezoidal] {
-            assert!((step(m).advance(&ramp, 3.0).dy - 2.0).abs() < 1e-14);
-        }
-        let trap = step(Method::Trapezoidal).advance(&parabola, 2.25);
-        assert_eq!((trap.y, trap.dy), (2.25, 3.0));
-        assert!((step(Method::BackwardEuler).advance(&parabola, 2.25).dy - 3.0).abs() > 0.1);
-    }
-
-    #[test]
     fn branch_stamps_the_tangent() {
         // i = 3 + 2 (v - 1), p-type: the circuit's v(a) = -1 is v = 1.
         let b = Branch {
@@ -859,5 +908,45 @@ mod tests {
         let mut got = Vec::new();
         b.report(&[-1.0], &mut |n, i, r| got.push((n, i, r)));
         assert_eq!(got, [(Some(0), -3.0, 2.0), (None, 3.0, 2.0)]);
+    }
+
+    /// Each formula is exact for the polynomials of its order, at unequal
+    /// steps too, and not for the next one.
+    #[test]
+    fn companions_are_exact_for_their_order() {
+        let (t0, h, scale) = (1.0, 0.5, 3.0);
+        for (method, h_prev, order) in [
+            (Method::BackwardEuler, 0.3, 1),
+            (Method::Trapezoidal, 0.3, 2),
+            (Method::Gear2 { ratio: 1.0 }, 0.5, 2),
+            (Method::Gear2 { ratio: 2.0 }, 0.25, 2),
+            (Method::Gear2 { ratio: 0.1 }, 5.0, 2),
+        ] {
+            for degree in 0..=3 {
+                let y = |t: f64| t.powi(degree);
+                let f = |t: f64| scale * f64::from(degree) * t.powi(degree - 1);
+                let step = Step {
+                    tran: Tran {
+                        tstep: h,
+                        tstop: 10.0,
+                    },
+                    t: t0 + h,
+                    h,
+                    method,
+                };
+                let hist = History {
+                    y: y(t0),
+                    dy: f(t0),
+                    y_prev: y(t0 - h_prev),
+                };
+                let (a, c) = step.companion(scale, &hist);
+                let error = (a * y(t0 + h) + c - f(t0 + h)).abs();
+                if degree <= order {
+                    assert!(error < 1e-12, "{method:?} t^{degree}: {error:e}");
+                } else {
+                    assert!(error > 1e-2, "{method:?} t^{degree}: {error:e}");
+                }
+            }
+        }
     }
 }

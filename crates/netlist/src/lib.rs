@@ -14,13 +14,14 @@
 //! - each `.model name TYPE(k=v ...)` becomes a generic [`Model`] (type,
 //!   parameters, line), for the types [`MODEL_TYPES`] lists;
 //! - the analysis cards are `.op`, `.dc name start stop incr [name2 start2
-//!   stop2 incr2]` (sweeping independent `V` and `I` sources and resistors;
-//!   see [`DcSweep`]), `.tran tstep tstop [tstart [tmax]] [uic]` and `.ac
+//!   stop2 incr2]` (sweeping independent `V` and `I` sources, resistors and
+//!   `temp`; see [`DcSweep`]), `.tran tstep tstop [tstart [tmax]] [uic]` and `.ac
 //!   dec|oct|lin n fstart fstop` (see [`FreqSweep`]), and `.end` ends the
 //!   netlist;
 //! - `.ic v(node)=volts ...` and `.nodeset v(node)=volts ...` become
 //!   [`NodeVoltage`]s; what they do is up to the analyses;
 //! - `.options name[=value] ...` entries are kept in [`Netlist::options`];
+//! - `.temp t` sets the option `temp`, the circuit's temperature in °C;
 //! - `.meas` and `.four` cards say what to compute from an analysis's result
 //!   (see [`measure`]).
 //!
@@ -76,8 +77,9 @@ pub struct Netlist {
     pub fouriers: Vec<Fourier>,
     /// Every `.options` (or `.option`, `.opt`) entry by lowercase name. The
     /// last card to give a name wins; a name repeated on one card is an
-    /// error, because there ngspice takes the first. Which ones are supported
-    /// is up to the analyses, which refuse the rest.
+    /// error, because there ngspice takes the first. `temp`
+    /// is `.temp`'s if there is one (as in ngspice, wherever it stands). Which
+    /// ones are supported is up to the analyses, which refuse the rest.
     pub options: BTreeMap<String, OptionValue>,
 }
 
@@ -265,6 +267,9 @@ pub enum Analysis {
     Ac(FreqSweep),
 }
 
+/// The name `.dc` sweeps the circuit's temperature under.
+pub const SWEEP_TEMPERATURE: &str = "temp";
+
 /// How the frequencies of a [`FreqSweep`] are spaced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Spacing {
@@ -339,13 +344,14 @@ impl FreqSweep {
 
 /// `.dc name start stop incr [name2 start2 stop2 incr2]`: a DC transfer
 /// curve, sweeping the DC value of an independent voltage or current source
-/// or the value of a resistor, and optionally a second one around it.
+/// or the value of a resistor, or the circuit's temperature in °C (`temp`),
+/// and optionally a second one around it.
 ///
 /// After [`parse`], `source` names a `V`, `I` or `R` element of the
-/// netlist and [`DcSweep::points`] succeeds, for the outer sweep too.
+/// netlist or is [`SWEEP_TEMPERATURE`], and [`DcSweep::points`] succeeds, for the outer sweep too.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DcSweep {
-    /// Lowercase name of the swept element.
+    /// Lowercase name of the swept element, or `temp`.
     pub source: String,
     pub start: f64,
     pub stop: f64,
@@ -719,6 +725,7 @@ enum Parsed {
     Element(Box<Element>),
     Model(String, Model),
     Options(Vec<(String, OptionValue)>),
+    Temp(f64),
     Analysis(Analysis),
     InitialVoltages(Vec<NodeVoltage>),
     Nodesets(Vec<NodeVoltage>),
@@ -1176,6 +1183,15 @@ fn parse_card(card: &str, c: &mut Cursor) -> Result<Parsed, ParseError> {
         }
         "meas" | "measure" => measure::parse_measure(c).map(|m| Parsed::Measure(Box::new(m))),
         "four" | "fourier" => measure::parse_four(c).map(Parsed::Fourier),
+        "temp" => {
+            // `.temp = 85` is ngspice's other spelling.
+            if c.peek() == Some(&Tok::Eq) {
+                c.pos += 1;
+            }
+            let t = c.value("temperature")?;
+            c.finish(".temp")?;
+            Ok(Parsed::Temp(t))
+        }
         "model" => {
             let name = c.word("model name")?.to_owned();
             let kind = c.word("model type")?.to_owned();
@@ -1295,6 +1311,7 @@ pub fn parse(src: &str) -> Result<Netlist, ParseError> {
     let mut fouriers = Vec::new();
     let mut names = HashSet::new();
     let mut options = BTreeMap::new();
+    let mut temp = None;
     for st in &stmts {
         match parse_statement(st, &models)? {
             Parsed::Element(e) => {
@@ -1305,6 +1322,11 @@ pub fn parse(src: &str) -> Result<Netlist, ParseError> {
             }
             Parsed::Model(..) => {}
             Parsed::Options(o) => options.extend(o),
+            Parsed::Temp(t) => {
+                if temp.replace(t).is_some() {
+                    return err(st.line, ".temp given twice");
+                }
+            }
             Parsed::Analysis(a) => analyses.push(a),
             Parsed::InitialVoltages(v) => initial_voltages.extend(v),
             Parsed::Nodesets(v) => nodesets.extend(v),
@@ -1347,6 +1369,9 @@ pub fn parse(src: &str) -> Result<Netlist, ParseError> {
         let Analysis::Dc(inner) = a else { continue };
         for sweep in std::iter::once(inner).chain(inner.outer.as_deref()) {
             let name = &sweep.source;
+            if name == SWEEP_TEMPERATURE {
+                continue;
+            }
             match elements.iter().find(|e| &e.name == name) {
                 None => return err(sweep.line, format!(".dc: no element named {name}")),
                 Some(e) if !matches!(e.letter(), 'v' | 'i' | 'r') => {
@@ -1354,7 +1379,7 @@ pub fn parse(src: &str) -> Result<Netlist, ParseError> {
                         sweep.line,
                         format!(
                             ".dc: {name} is not an independent source or a resistor; \
-                             only V, I and R elements can be swept"
+                             only V, I and R elements and temp can be swept"
                         ),
                     )
                 }
@@ -1366,6 +1391,9 @@ pub fn parse(src: &str) -> Result<Netlist, ParseError> {
         check_node_voltages(card, voltages, &elements)?;
     }
     measure::check_analyses(&measures, &fouriers, &analyses)?;
+    if let Some(t) = temp {
+        options.insert("temp".into(), OptionValue::Number(t));
+    }
     Ok(Netlist {
         title,
         elements,
@@ -1752,8 +1780,6 @@ mod tests {
             "PWL(0 0 1u 1) r=0.5u", // not a time point
             "PWL(0 0 1u 1) r=1u",   // the last point
             "PWL(0 0 1u 1) r=0 r=0",
-            "PWL(0 0 1u 1) m=2",
-            "PULSE(0 1) td=1u",
             "EXP(0)",
             "EXP(0 1 1 1 1 1 1)",
             "SFFM(0 1 1k 2 100 0)", // only the standard five
@@ -1830,6 +1856,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn temp_sets_the_option_wherever_it_stands() {
+        for body in [
+            ".temp 85",
+            ".temp = 85",
+            ".options temp=20\n.temp 85",
+            ".temp 85\n.options temp=20",
+        ] {
+            let n = one(body).unwrap();
+            assert_eq!(n.options["temp"], OptionValue::Number(85.0), "{body}");
+        }
+        for body in [".temp", ".temp hot", ".temp 1 2", ".temp 1\n.temp 2"] {
+            assert!(one(body).is_err(), "{body}");
+        }
+        let n = one(".dc TEMP -40 125 15").unwrap();
+        assert!(matches!(&n.analyses[..], [Analysis::Dc(s)] if s.source == "temp"));
+    }
+
     fn sweep(start: f64, stop: f64, incr: f64) -> Result<Vec<f64>, String> {
         DcSweep {
             source: "v1".into(),
@@ -1873,7 +1917,6 @@ mod tests {
         for card in [
             ".dc v9 0 1 0.1",            // no such element
             ".dc c1 0 1 0.1",            // not a source or resistor
-            ".dc temp 0 100 10",         // temperature sweeps aren't supported
             ".dc v1 0 1 0",              // zero incr
             ".dc v1 0 1 -0.1",           // can't reach stop
             ".dc v1 1 0 0.1",            // nor in reverse

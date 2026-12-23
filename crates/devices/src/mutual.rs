@@ -15,7 +15,8 @@
 //! - AC: `-jωM i2` in `L1`'s branch row and `-jωM i1` in `L2`'s.
 //! - Transient: the coupled companion terms. Backward Euler:
 //!   `-(M / h) i2` on the left of `L1`'s row and `-(M / h) i2_prev` on the
-//!   right; trapezoidal doubles both (`2 M / h`). The inductor's own
+//!   right; trapezoidal doubles both (`2 M / h`), and Gear has its own
+//!   weights and one more past current ([`Step::companion`]). The inductor's own
 //!   trapezoidal term already carries its previous voltage, which includes
 //!   the coupled part, so only currents are needed here. The two inductor
 //!   currents are this element's state variables, so they get local
@@ -29,8 +30,8 @@
 
 use crate::device::reject_extras;
 use crate::{
-    Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Method, Nonlinear, Quantity, Reactive,
-    Step, Tran,
+    Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Nonlinear, Quantity, Reactive, Step,
+    Tran,
 };
 use spice_mna::System;
 use spice_netlist::{Element, Netlist};
@@ -252,17 +253,6 @@ fn positive_semidefinite(a: &mut [f64], n: usize) -> bool {
     true
 }
 
-impl Mutual {
-    /// The companion resistance of the coupling for `step`: `M / h` for
-    /// backward Euler, `2 M / h` for trapezoidal (see [`crate::inductor`]).
-    fn ohms(&self, step: &Step) -> f64 {
-        match step.method {
-            Method::BackwardEuler => self.henries / step.h,
-            Method::Trapezoidal => 2.0 * self.henries / step.h,
-        }
-    }
-}
-
 impl Device for Mutual {
     fn bind(&mut self, b: &Bind) -> Result<(), DeviceError> {
         for (name, k) in self.inductors.iter().zip(&mut self.k) {
@@ -301,15 +291,17 @@ impl Device for Mutual {
         hist: &[History],
         out: &mut Vec<Lin>,
     ) -> Result<(), DeviceError> {
-        let r = self.ohms(step);
         let [k1, k2] = self.k;
-        // Row of L1: v1 - ohms1 i1 - r i2 = volts1 - r i2_prev, and the same
-        // for L2 with the roles swapped.
-        for (row, other, prev) in [(k1, k2, hist[1].y), (k2, k1, hist[0].y)] {
+        // Row of L1: v1 - ohms1 i1 - r i2 = volts1 + e, where M di2/dt =
+        // r i2 + e less the part of the voltage history that the inductor's
+        // own companion carries (a state here has dy = 0), and the same for
+        // L2 with the roles swapped.
+        for (row, other, prev) in [(k1, k2, &hist[1]), (k2, k1, &hist[0])] {
+            let (r, e) = step.companion(self.henries, prev);
             out.push(Lin::Terms {
                 row: Some(row),
                 terms: [(Some(other), -r), (None, 0.0)],
-                rhs: -r * prev,
+                rhs: e,
             });
         }
         Ok(())
@@ -334,6 +326,7 @@ impl Reactive for Mutual {
             *h = History {
                 y: self.state(j, x),
                 dy: 0.0,
+                ..*h
             };
         }
     }
@@ -343,7 +336,7 @@ impl Reactive for Mutual {
 mod tests {
     use super::*;
     use crate::testing::bench;
-    use crate::DcMode;
+    use crate::{DcMode, Method};
     use spice_mna::solve;
 
     fn refusal(body: &str) -> String {
@@ -568,7 +561,11 @@ mod tests {
         let (h, t0) = (0.25, 1.0);
         let i = |t: f64| [2.0 * t, -3.0 * t];
         let v = [1e-3 * 2.0 - 1e-3 * 3.0, 1e-3 * 2.0 - 4e-3 * 3.0];
-        for method in [Method::BackwardEuler, Method::Trapezoidal] {
+        for method in [
+            Method::BackwardEuler,
+            Method::Trapezoidal,
+            Method::Gear2 { ratio: 0.5 },
+        ] {
             let step = Step {
                 tran: Tran {
                     tstep: h,
@@ -582,11 +579,13 @@ mod tests {
                 [History {
                     y: i(t0)[j],
                     dy: v[j],
+                    y_prev: i(t0 - 2.0 * h)[j],
                 }]
             };
             let hk = [0, 1].map(|j| History {
                 y: i(t0)[j],
                 dy: 0.0,
+                y_prev: i(t0 - 2.0 * h)[j],
             });
             let mut lin = Vec::new();
             b.devices[0].tran_linear(&step, &hl(0), &mut lin).unwrap();

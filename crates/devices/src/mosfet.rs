@@ -3,9 +3,10 @@
 //!
 //! Supported input: four nodes (drain, gate, source, bulk), a model name,
 //! the instance parameters `L` and `W` (channel length and width, m,
-//! positive, each 100 µm by default as in ngspice), and `ic=`, the voltages
-//! a transient run with `uic` starts from (unused otherwise, as in SPICE).
-//! Any other instance
+//! positive, each 100 µm by default as in ngspice), `ic=`, the voltages a
+//! transient run with `uic` starts from (unused otherwise, as in SPICE), and
+//! `temp` or `dtemp` (the transistor's temperature, °C, or its difference
+//! from the circuit's). Any other instance
 //! parameter, value or flag is refused.
 //!
 //! The model takes `LEVEL` (only 1), `VTO` (zero-bias threshold voltage, V,
@@ -13,11 +14,20 @@
 //! A/V², default 2e-5, positive), `GAMMA` (body effect, √V, default 0, not
 //! negative), `PHI` (surface potential, V, default 0.6, positive), `LAMBDA`
 //! (channel-length modulation, 1/V, default 0, not negative), `RD` and `RS`
-//! (drain and source resistance, ohms, default 0, not negative) and `IS`
-//! (bulk junction saturation current, A, default 1e-14, positive). Any other
+//! (drain and source resistance, ohms, default 0, not negative), `IS`
+//! (bulk junction saturation current, A, default 1e-14, positive) and `TNOM`
+//! (the parameters' temperature, °C, default `.options tnom`). Any other
 //! model parameter is refused, so the model has no capacitance at all (as
-//! ngspice's level 1 has none by default) and no temperature dependence:
-//! everything is at 27 °C, ngspice's default `TNOM`.
+//! ngspice's level 1 has none by default).
+//!
+//! At temperature `T`, as ngspice's `mos1temp.c` has it: `KP` is divided by
+//! `(T / TNOM)^1.5`, `PHI` falls as the intrinsic carrier density rises
+//! ([`Temps::potential`]), `IS` follows silicon's band gap
+//! ([`Temps::band_gap_saturation`]), and `VTO` moves with `PHI` and the band
+//! gap `Eg`: with `s` 1 for an NMOS and -1 for a PMOS, `VTO(T) = VTO + s
+//! GAMMA (sqrt(PHI(T)) - sqrt(PHI)) + s (PHI(T) - PHI) / 2 + (Eg(TNOM) -
+//! Eg(T)) / 2`. (ngspice doesn't give the last term the sign `s`; this
+//! follows it.) `RD` and `RS` don't change.
 //!
 //! The equations are ngspice-42's `mos1load.c`, in a frame where a PMOS's
 //! voltages and currents are negated so that it behaves as an NMOS:
@@ -49,7 +59,8 @@
 //!   and `RD`, `RS`. No capacitances.
 //! - Transient: as at DC, at each time point. No charge storage.
 
-use crate::device::{at_terminal, pnjlim, voltage};
+use crate::device::{at_terminal, pnjlim, voltage, Extras};
+use crate::temperature::{kelvin, Temps};
 use crate::{
     ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step,
     Tran, Unknowns, GMIN,
@@ -103,6 +114,11 @@ pub struct MosModel {
     pub rs: f64,
     /// Bulk junction saturation current, A. Default 1e-14. Positive.
     pub is: f64,
+    /// The temperature the parameters were given at, K; `None` for
+    /// `.options tnom`.
+    pub tnom: Option<f64>,
+    /// Thermal voltage, V, at the temperature the parameters are for.
+    pub vt: f64,
 }
 
 impl MosModel {
@@ -131,6 +147,8 @@ impl MosModel {
             rd: 0.0,
             rs: 0.0,
             is: 1e-14,
+            tnom: None,
+            vt: crate::thermal_voltage(),
         };
         let bad = |msg: String| Err(DeviceError::at(m.line, msg));
         for (k, v) in &m.params {
@@ -146,6 +164,8 @@ impl MosModel {
                 "rd" if v >= 0.0 => p.rd = v,
                 "rs" if v >= 0.0 => p.rs = v,
                 "is" if v > 0.0 => p.is = v,
+                "tnom" if kelvin(v).is_some() => p.tnom = kelvin(v),
+                "tnom" => return bad("tnom must be above absolute zero".into()),
                 "vto" => return bad("vto must be finite".into()),
                 "kp" | "phi" | "is" => return bad(format!("{k} must be positive")),
                 "gamma" | "lambda" | "rd" | "rs" => {
@@ -154,12 +174,30 @@ impl MosModel {
                 _ => {
                     return bad(format!(
                         "MOSFET model parameter {k:?} is not supported \
-                         (LEVEL=1, VTO, KP, GAMMA, PHI, LAMBDA, RD, RS, IS)"
+                         (LEVEL=1, VTO, KP, GAMMA, PHI, LAMBDA, RD, RS, IS, TNOM)"
                     ))
                 }
             }
         }
         Ok(p)
+    }
+
+    /// The model with its parameters at the device's temperature, or why
+    /// they have no valid value there.
+    pub fn at_temperature(&self, temps: &Temps) -> Result<MosModel, String> {
+        let phi = temps.positive("PHI", temps.potential(self.phi))?;
+        let sign = self.polarity.sign();
+        Ok(MosModel {
+            kp: temps.positive("KP", self.kp / temps.ratio().powf(1.5))?,
+            phi,
+            vto: self.vto
+                + sign * self.gamma * (phi.sqrt() - self.phi.sqrt())
+                + sign * 0.5 * (phi - self.phi)
+                + 0.5 * temps.band_gap_narrowing(),
+            is: temps.positive("IS", self.is * temps.band_gap_saturation())?,
+            vt: temps.vt(),
+            ..*self
+        })
     }
 }
 
@@ -225,7 +263,7 @@ impl Mos1 {
             phi: m.phi,
             lambda: m.lambda,
             is: m.is,
-            vt: crate::thermal_voltage(),
+            vt: m.vt,
             gmin: GMIN,
         }
     }
@@ -454,32 +492,9 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
             ),
         ));
     }
-    if let Some(f) = card.flags.first() {
-        return Err(DeviceError::at(
-            e.line,
-            format!("{}: {f:?} is not supported", e.name),
-        ));
-    }
-    let (mut l, mut w) = (DEFAULT_L, DEFAULT_W);
-    for (k, v) in &card.params {
-        let slot = match k.as_str() {
-            "l" => &mut l,
-            "w" => &mut w,
-            _ => {
-                return Err(DeviceError::at(
-                    e.line,
-                    format!("{}: parameter {k} is not supported (L, W)", e.name),
-                ))
-            }
-        };
-        if !(*v > 0.0 && v.is_finite()) {
-            return Err(DeviceError::at(
-                e.line,
-                format!("{}: {k} must be positive", e.name),
-            ));
-        }
-        *slot = *v;
-    }
+    let mut x = Extras::new(e, 0);
+    let l = x.take_positive("l")?.unwrap_or(DEFAULT_L);
+    let w = x.take_positive("w")?.unwrap_or(DEFAULT_W);
     let (mname, m) = b
         .model(e)
         .ok_or_else(|| DeviceError::at(e.line, format!("{}: no model", e.name)))?;
@@ -494,6 +509,11 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         ));
     }
     let p = MosModel::from_model(m)?;
+    let temps = b.temperatures(&mut x, p.tnom)?;
+    x.finish()?;
+    let p = p
+        .at_temperature(&temps)
+        .map_err(|why| DeviceError::at(e.line, format!("{}: {why}", e.name)))?;
     let node = |i: usize| b.node(&card.nodes[i]);
     let (d, s) = (node(0), node(2));
     Ok(Box::new(MosDevice {
@@ -755,6 +775,8 @@ mod tests {
                 rd: 0.0,
                 rs: 0.0,
                 is: 1e-14,
+                tnom: None,
+                vt: crate::thermal_voltage(),
             }
         );
         assert_eq!(model("PMOS", "LEVEL=1 VTO=-1").polarity, Polarity::P);
@@ -1152,5 +1174,32 @@ mod tests {
             start("M1 d g s 0 nm ic=-5,-1,2\n.model nm PMOS"),
             &[1.0, 5.0, -2.0],
         );
+    }
+
+    #[test]
+    fn temperature_scales_the_parameters() {
+        let tnom = 300.15;
+        let temps = Temps { t: 373.15, tnom };
+        let shift = temps.band_gap_narrowing() / 2.0;
+        assert!((0.005..0.02).contains(&shift), "{shift}");
+        for (kind, s) in [("NMOS", 1.0), ("PMOS", -1.0)] {
+            let m = model(kind, &format!("VTO={} KP=100u GAMMA=0.4 PHI=0.7", s * 0.7));
+            assert_eq!(m.at_temperature(&Temps { t: tnom, tnom }), Ok(m));
+            let p = m.at_temperature(&temps).unwrap();
+            let kp = 1e-4 * (tnom / 373.15f64).powf(1.5);
+            assert!((p.kp - kp).abs() < 1e-12 * kp, "{}", p.kp);
+            assert_eq!(p.phi, temps.potential(0.7));
+            // Hotter, the magnitude of the threshold falls: PHI does, and
+            // the gap term adds the same amount to either polarity's VTO.
+            let dphi = p.phi - 0.7;
+            assert!(dphi < 0.0);
+            let from_phi = 0.4 * (p.phi.sqrt() - 0.7f64.sqrt()) + dphi / 2.0;
+            assert!((s * p.vto - 0.7 - from_phi - s * shift).abs() < 1e-14);
+            assert!(p.is > 1e2 * m.is && p.vt == temps.vt());
+        }
+        // PHI falls to zero before this.
+        let m = model("NMOS", "PHI=0.3");
+        let e = m.at_temperature(&Temps { t: 600.0, tnom }).unwrap_err();
+        assert!(e.starts_with("PHI is "), "{e}");
     }
 }
