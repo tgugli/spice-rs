@@ -39,7 +39,9 @@ Comment lines after the title carry directives:
   differently), so its result is not a reference.
 - `* ngspice: skip, <reason>`: ngspice can't give the netlist's answer, so
   Xyce's result is its only reference (`p2_off_bjt_latch`: ngspice-47 drops
-  `off` and settles at the latch's metastable point).
+  `off` and settles at the latch's metastable point). Only `v(c1)` is
+  compared there, which tells the latch's two states apart: Xyce's older
+  physical constants move `v(c2)`, 73 mV, by 3e-5 relative.
 
 A netlist has exactly one main analysis (`.op`, `.dc`, `.tran`, `.ac`,
 `.noise`, `.tf`, `.sens` or `.pz`), plus any `.meas` and `.four` cards.
