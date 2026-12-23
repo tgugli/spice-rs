@@ -257,20 +257,56 @@ fn bsim3_inverters_switch_as_in_ngspice() {
          M5 c in b 0 n L=0.18u W=1u AD=0.6p AS=0.6p PD=3u PS=3u\n\
          C1 c 0 5f\n\
          .tran 2p 2.4n";
-    let (time, [b, c]) = tran(body, ["b", "c"]);
-    for (t, want) in [
+    let points = [
         (0.16, [0.039592, 0.110096]),
         (0.25, [0.120769, 0.043767]),
         (1.0, [1.799346, 1.215141]),
         (1.27, [1.794871, 1.072297]),
         (1.35, [1.701348, 1.007064]),
         (2.2, [0.0, 1.007064]),
-    ] {
+    ];
+    assert_b_and_c(body, &points, 5e-4);
+}
+
+/// The same circuit with BSIM4 transistors, whose capacitances jump there
+/// too. The voltages are ngspice-47's, with `reltol` at 1e-5.
+#[test]
+fn bsim4_inverters_switch_as_in_ngspice() {
+    let body = ".model n nmos level=14 version=4.8 toxp=2.6n dtox=0.4n mobmod=5 uc=-0.02 \
+         ud=1e13 vfb=-0.9 ados=1.1 bdos=0.9 rsh=5\n\
+         .model p pmos level=14 version=4.8 vth0=-0.35 rsh=5\n\
+         Vdd vdd 0 1.2\n\
+         Vin in 0 PULSE(0 1.2 0.05n 0.03n 0.03n 0.4n 1n)\n\
+         M1 a in 0 0 n L=0.1u W=1u min=1 geomod=10\n\
+         M2 a in vdd vdd p L=0.1u W=2u\n\
+         M3 b a 0 0 n L=0.1u W=1u min=1 geomod=10\n\
+         M4 b a vdd vdd p L=0.1u W=2u\n\
+         M5 c in b 0 n L=0.1u W=1u min=1 geomod=10\n\
+         C1 c 0 3f\n\
+         C2 b 0 2f\n\
+         .tran 1p 1n";
+    let points = [
+        (0.07, [0.036191, 0.132646]),
+        (0.09, [-0.054953, -0.04133]),
+        (0.11, [0.246827, 0.169848]),
+        (0.15, [1.160979, 0.681551]),
+        (0.4, [1.199676, 0.791089]),
+        (0.52, [1.312702, 0.524323]),
+        (0.55, [0.469596, 0.524323]),
+        (0.6, [0.000628, 0.524323]),
+    ];
+    assert_b_and_c(body, &points, 1e-3);
+}
+
+/// Checks the voltages of nodes b and c of `body` at some times, ns.
+fn assert_b_and_c(body: &str, points: &[(f64, [f64; 2])], tol: f64) {
+    let (time, [b, c]) = tran(body, ["b", "c"]);
+    for &(t, want) in points {
         let k = time.partition_point(|s| *s < t * 1e-9);
         let part = (t * 1e-9 - time[k - 1]) / (time[k] - time[k - 1]);
         for (v, want) in [&b, &c].into_iter().zip(want) {
             let got = v[k - 1] + part * (v[k] - v[k - 1]);
-            assert!((got - want).abs() < 5e-4, "{t} ns: {got}, not {want}");
+            assert!((got - want).abs() < tol, "{t} ns: {got}, not {want}");
         }
     }
 }

@@ -8,11 +8,11 @@ macro_rules! sized {
         /// The parameters with size terms: for each, itself and its `L`, `W`
         /// and `P` coefficients.
         #[derive(Debug, Clone, Copy, PartialEq)]
-        struct Coefficients { $($field: [f64; 4],)* }
+        pub(crate) struct Coefficients { $(pub(crate) $field: [f64; 4],)* }
 
         /// The same parameters for one channel size.
         #[derive(Debug, Clone, Copy, PartialEq)]
-        struct Sized { $($field: f64,)* }
+        pub(crate) struct Sized { $(pub(crate) $field: f64,)* }
 
         impl Coefficients {
             fn read(p: &mut $crate::Params, $c: &$defaults) -> Result<Coefficients, $crate::DeviceError> {

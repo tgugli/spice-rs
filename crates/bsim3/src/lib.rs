@@ -561,6 +561,7 @@ impl Bsim3Model {
             ((eg0 / vtm0 - gap(t) / vtm + self.xti * ratio.ln()) / self.nj).exp()
         };
         let nvtm = vtm * self.nj;
+        let [ad, as_, pd, ps] = [g.ad, g.as_, g.pd, g.ps].map(|size| size.unwrap_or(0.0));
         let diode = |area: f64, perimeter: f64| {
             let is = if area <= 0.0 && perimeter <= 0.0 {
                 1e-14
@@ -628,10 +629,10 @@ impl Bsim3Model {
             theta0vb0,
             theta_rout,
             nvtm,
-            source: diode(g.as_, g.ps),
-            drain: diode(g.ad, g.pd),
-            source_caps: depletion(g.as_, g.ps),
-            drain_caps: depletion(g.ad, g.pd),
+            source: diode(as_, ps),
+            drain: diode(ad, pd),
+            source_caps: depletion(as_, ps),
+            drain_caps: depletion(ad, pd),
             s,
         })
     }
@@ -1159,8 +1160,8 @@ impl Card for Bsim3Model {
         self.tnom
     }
 
-    fn series(&self, nrd: f64, nrs: f64) -> [f64; 2] {
-        [self.rsh * nrd, self.rsh * nrs]
+    fn series(&self, nrd: Option<f64>, nrs: Option<f64>) -> [f64; 2] {
+        [nrd, nrs].map(|squares| self.rsh * squares.unwrap_or(1.0))
     }
 
     fn at(&self, g: &Geometry, t: f64, tnom: f64, gmin: f64) -> Result<Box<dyn Compact>, String> {

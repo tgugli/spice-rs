@@ -103,3 +103,4 @@ mos3
 jfet2
 # In crates/bsim3, on in tests of the whole workspace only.
 bsim3
+bsim4

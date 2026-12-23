@@ -23,7 +23,14 @@ With `--release` (as in `scripts/check.sh`) it also leaves a
 `target/release/spice-rs` that has BSIM3 in it. To hand out one
 without, run `cargo build --release` again first.
 
+## BSIM4
+
+The BSIM4 4.8.3 transistor model (`LEVEL=14` or `54`) is in every build. It
+was developed by the UC Berkeley BSIM Research Group too. It is in
+`crates/bsim4`, under the Educational Community License, Version 2.0, a
+variant of the Apache License: see [crates/bsim4/LICENSE](crates/bsim4/LICENSE).
+
 ## License
 
-Except for `crates/bsim3` (above), licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+Except for `crates/bsim3` and `crates/bsim4` (above), licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT) at your option.

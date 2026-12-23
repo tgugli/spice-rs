@@ -70,16 +70,41 @@ pub struct Geometry {
     /// Drawn channel length and width, m.
     pub l: f64,
     pub w: f64,
-    /// Areas, m², and perimeters, m, of the drain and the source.
-    pub ad: f64,
-    pub as_: f64,
-    pub pd: f64,
-    pub ps: f64,
+    /// Areas, m², and perimeters, m, of the drain and the source, where the
+    /// line gives them.
+    pub ad: Option<f64>,
+    pub as_: Option<f64>,
+    pub pd: Option<f64>,
+    pub ps: Option<f64>,
+    pub fingers: Fingers,
     /// Shift of the threshold, V, and factor on the mobility.
     pub delvto: f64,
     pub mulu0: f64,
     /// How many of it there are in parallel.
     pub m: f64,
+}
+
+/// How a gate is split into fingers, for the models that know.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fingers {
+    /// How many there are, a whole number of at least 1; each is `w / nf`
+    /// wide.
+    pub nf: f64,
+    /// With an even number, whether the outer two diffusions are drains, for
+    /// as few sources as possible (`MIN=1`), and not sources.
+    pub min: bool,
+    /// The layout of the outer diffusions, if not the model's.
+    pub geomod: Option<u8>,
+}
+
+impl Default for Fingers {
+    fn default() -> Fingers {
+        Fingers {
+            nf: 1.0,
+            min: false,
+            geomod: None,
+        }
+    }
 }
 
 /// The currents or charges of a transistor's gate, drain and bulk; the
@@ -93,8 +118,14 @@ pub trait Card {
     fn tnom(&self) -> Option<f64>;
 
     /// The resistances in series with the drain and the source, ohms (0 for
-    /// none), of a transistor whose ends are `nrd` and `nrs` squares long.
-    fn series(&self, nrd: f64, nrs: f64) -> [f64; 2];
+    /// none), of a transistor whose ends are `nrd` and `nrs` squares long,
+    /// where the line gives that.
+    fn series(&self, nrd: Option<f64>, nrs: Option<f64>) -> [f64; 2];
+
+    /// Whether the model uses [`Geometry::fingers`].
+    fn has_fingers(&self) -> bool {
+        false
+    }
 
     /// The transistor with dimensions `g`, at temperature `t` with its
     /// parameters' at `tnom` (both K), with `gmin` (S) across its junctions;

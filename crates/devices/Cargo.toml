@@ -13,6 +13,7 @@ bsim3 = ["dep:spice-bsim3"]
 [dependencies]
 num-complex = "0.4.6"
 spice-bsim3 = { version = "0.1.0", path = "../bsim3", optional = true }
+spice-bsim4 = { version = "0.1.0", path = "../bsim4" }
 spice-compact = { version = "0.1.0", path = "../compact" }
 spice-mna = { version = "0.1.0", path = "../mna" }
 spice-netlist = { version = "0.1.0", path = "../netlist" }
