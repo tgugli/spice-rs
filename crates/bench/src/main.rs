@@ -134,7 +134,7 @@ fn parse_args(args: &[String]) -> Result<Settings, String> {
     let mut s = Settings {
         sizes: Sizes::Default,
         repeat: 5,
-        budget: 20.0,
+        budget: 1.0,
         timeout: 600.0,
         filter: String::new(),
         spice_rs: None,
@@ -274,8 +274,14 @@ mod driver {
         None
     }
 
+    /// Where [`run_config`] leaves the program's stdout.
+    fn stdout_path(cfg: &Config, case: &Case, work: &Path) -> PathBuf {
+        work.join(format!("{}.{}.out", case.name, cfg.id))
+    }
+
     /// One warm-up run, then up to `repeat` timed runs (fewer when a run is
-    /// long, aiming at `budget` seconds).
+    /// long, aiming at `budget` seconds). A run that takes the whole budget
+    /// is timed as it is: process start-up and cold caches are lost in it.
     pub fn run_config(
         cfg: &Config,
         case: &Case,
@@ -285,7 +291,7 @@ mod driver {
     ) -> Result<Cell, String> {
         let base = work.join(format!("{}.{}", case.name, cfg.id));
         let deck = base.with_extension(format!("{}.cir", cfg.id));
-        let stdout = base.with_extension(format!("{}.out", cfg.id));
+        let stdout = stdout_path(cfg, case, work);
         let argv: Vec<String> = match cfg.ngspice_options {
             None => {
                 write_deck(&deck, &case.deck)?;
@@ -316,7 +322,10 @@ mod driver {
         };
         let repeat = ((s.budget / first.wall.max(1e-3)).ceil() as usize).clamp(1, s.repeat);
         let mut runs = Vec::with_capacity(repeat);
-        for _ in 0..repeat {
+        if first.wall >= s.budget {
+            runs.push(first);
+        }
+        while runs.len() < repeat {
             let m = measure_via_self(&argv, &stdout, timeout)?;
             if let Some(why) = failure(&m, &stdout, ngspice, s.timeout) {
                 return Ok(Cell::Failed(why));
@@ -335,26 +344,19 @@ mod driver {
         }))
     }
 
-    /// Runs both simulators once, untimed, and compares their last points.
+    /// Compares the last point of the timed spice-rs runs with an untimed
+    /// ngspice run at golden tolerances.
     pub fn sanity_check(
         case: &Case,
         work: &Path,
-        spice_rs: &Path,
+        spice_rs: &Cell,
         s: &Settings,
     ) -> Result<CheckResult, String> {
-        let deck = work.join(format!("{}.check.cir", case.name));
-        write_deck(&deck, &case.deck)?;
-        let out = Command::new(spice_rs)
-            .arg(&deck)
-            .output()
-            .map_err(|e| format!("running spice-rs: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "spice-rs failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+        if let Cell::Failed(why) = spice_rs {
+            return Err(format!("spice-rs failed: {why}"));
         }
-        let ours = check::spice_rs_last_point(&String::from_utf8_lossy(&out.stdout))
+        let out = stdout_path(&CONFIGS[0], case, work);
+        let ours = check::spice_rs_last_point(&read_lossy(&out))
             .map_err(|e| format!("reading spice-rs output: {e}"))?;
 
         let raw = work.join(format!("{}.check.raw", case.name));
@@ -488,18 +490,10 @@ mod driver {
         }
         let env = environment(s, &spice_rs, floor);
 
+        let started = std::time::Instant::now();
         let mut results = Vec::new();
         for case in &cases {
             println!("== {}", case.name);
-            let check = sanity_check(case, work, &spice_rs, s);
-            match &check {
-                Err(e) => println!("   sanity check: {e}"),
-                Ok(c) if c.agreement.worst > 1.0 => println!(
-                    "   sanity check: MISMATCH at {}: {} vs {}",
-                    c.agreement.signal, c.agreement.ours, c.agreement.reference
-                ),
-                Ok(_) => {}
-            }
             let mut cells = Vec::new();
             for cfg in CONFIGS {
                 let cell = run_config(cfg, case, work, &spice_rs, s)?;
@@ -513,6 +507,15 @@ mod driver {
                 };
                 println!("   {:32} {shown}", cfg.label);
                 cells.push(cell);
+            }
+            let check = sanity_check(case, work, &cells[0], s);
+            match &check {
+                Err(e) => println!("   sanity check: {e}"),
+                Ok(c) if c.agreement.worst > 1.0 => println!(
+                    "   sanity check: MISMATCH at {}: {} vs {}",
+                    c.agreement.signal, c.agreement.ours, c.agreement.reference
+                ),
+                Ok(_) => {}
             }
             results.push(CaseResult {
                 name: case.name.clone(),
@@ -530,7 +533,12 @@ mod driver {
             .map_err(|e| format!("{}: {e}", md.display()))?;
         std::fs::write(&js, report::json(&env, &results))
             .map_err(|e| format!("{}: {e}", js.display()))?;
-        println!("\nwrote {}", md.display());
+        println!(
+            "\nwrote {} ({} cases in {:.0} s)",
+            md.display(),
+            results.len(),
+            started.elapsed().as_secs_f64()
+        );
         Ok(())
     }
 }

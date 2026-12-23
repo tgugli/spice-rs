@@ -57,8 +57,8 @@ pub fn markdown(env: &Environment, settings: &Settings, results: &[CaseResult]) 
     let _ = writeln!(w, "- {}, {} cores; {}", env.cpu, env.cores, env.os);
     let _ = writeln!(
         w,
-        "- Median of up to {} runs after one warm-up run (fewer for cases over {:.0} s); \
-         every run is a fresh process.",
+        "- Median of up to {} runs after one warm-up run, aiming at {} s per cell; a run longer \
+         than that is timed once, without a warm-up. Every run is a fresh process.",
         settings.repeat, settings.budget
     );
     let _ = writeln!(

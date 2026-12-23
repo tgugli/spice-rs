@@ -7,9 +7,9 @@ nodes.
 ```sh
 tests/golden/build-ngspice.sh                         # ngspice-47, the golden version
 export PATH="$HOME/.local/ngspice-47/bin:$PATH"       # (or: sudo apt install ngspice, an older one)
-cargo run --release -p spice-bench                    # default sizes, a few minutes
-cargo run --release -p spice-bench -- --quick         # small sizes, under a minute
-cargo run --release -p spice-bench -- --large         # adds a larger size per family
+cargo run --release -p spice-bench                    # default sizes, under a minute
+cargo run --release -p spice-bench -- --quick         # small sizes, a few seconds
+cargo run --release -p spice-bench -- --large         # adds a larger size per family, a few minutes
 cargo run --release -p spice-bench -- --filter tran   # only cases whose name contains "tran"
 ```
 
@@ -24,7 +24,9 @@ generators, result parsers, the comparison, the measurement) run in
 
 - **Runtime:** wall clock from spawn to exit, median of up to `--repeat`
   runs (default 5) after one warm-up run. Long cases get fewer runs, aiming
-  at `--budget` seconds (default 20) per cell. Each run is a fresh process,
+  at `--budget` seconds (default 1) per cell, and a run longer than that is
+  timed once with no warm-up. For steadier numbers on the slow cases, raise
+  it (`--budget 20`). Each run is a fresh process,
   so both simulators pay their start-up, parsing and output costs, as a user
   would. The `startup` case (`tests/netlists/dc_divider.cir`) is that fixed
   cost on its own.
@@ -54,18 +56,29 @@ golden data, which ngspice produced at those tolerances.
 | family | what it exercises |
 |---|---|
 | `op_resistor_grid_N` | N×N resistor mesh: one large sparse linear solve |
+| `op_resistor_cube_N` | N×N×N resistor mesh: a linear solve whose factors fill in far more than a flat mesh's |
 | `op_diode_chain_N` | resistor chain with a diode clamp at every node: Newton-Raphson on N coupled nonlinear devices |
 | `tran_rc_ladder_N` | N-section RC ladder driven by a pulse train: linear transient |
 | `tran_rectifiers_N` | N half-wave rectifiers with RC loads on one sine: nonlinear transient with sharp turn-on edges |
+| `tran_supply_grid_N` | N×N on-chip supply mesh with decoupling capacitors and pulsed current loads: linear transient on a grid |
+| `tran_coupled_bus_N` | 32 parallel RC wires of N sections, capacitively coupled to their neighbours, every other one switching: linear transient on an extracted-style layout |
+| `tran_inverters_N` | N chains of 10 CMOS inverters, each stage driving an RC wire: MOSFET transient |
+| `tran_logic_on_grid_N` | the same chains powered from a resistive supply mesh: MOSFETs and a grid in one matrix |
 | `ac_lc_ladder_N` | N-section lossy LC ladder, 1 kHz–1 GHz, 20 points/decade: complex solves |
+
+The default suite is meant to finish in under a minute (it prints its total
+time at the end), so pick a new family's default sizes to fit. A transient
+must end with current still flowing from the sources that drive a load:
+the sanity check below compares the last point, where the source currents of
+an idle circuit are only rounding noise.
 
 ## Sanity check
 
 A time for a wrong answer is worse than no time. So every failed run is
 reported as **FAILED**, never as a number (ngspice can exit 0 after an
-aborted analysis, so its output is checked too), and every case is first run
-once, untimed, through both simulators: the last point of every signal
-spice-rs prints must match ngspice at golden tolerances within 1e-3 relative
+aborted analysis, so its output is checked too), and the last point of every
+signal spice-rs printed in its timed runs must match an untimed ngspice run
+at golden tolerances within 1e-3 relative
 plus 1e-6 of full scale plus 1e-15 absolute. That catches an unsolved or wrong circuit; it is not
 an accuracy test (that is `tests/acceptance`). A mismatch is flagged in the
 report.
