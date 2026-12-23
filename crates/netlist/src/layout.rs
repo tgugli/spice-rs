@@ -90,6 +90,8 @@ pub fn layout(letter: char) -> Option<Layout> {
             refs: &["controlling source"],
             ..simple(TWO, &["transresistance"])
         },
+        // Bxxx n+ n- V = expression | I = expression (see `behavioral`).
+        'b' => simple(TWO, &[]),
         // Kxxx L1 L2 k.
         'k' => Layout {
             refs: &["inductor", "inductor"],

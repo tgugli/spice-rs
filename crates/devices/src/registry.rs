@@ -6,8 +6,8 @@
 //! module.
 
 use crate::{
-    bjt, capacitor, cccs, ccvs, cswitch, diode, inductor, isource, jfet, mosfet, mutual, resistor,
-    vccs, vcvs, vsource, vswitch, Build, Device, DeviceError,
+    behavioral, bjt, capacitor, cccs, ccvs, cswitch, diode, inductor, isource, jfet, mosfet,
+    mutual, resistor, vccs, vcvs, vsource, vswitch, Build, Device, DeviceError,
 };
 use spice_netlist::{Element, Model};
 
@@ -26,6 +26,7 @@ pub fn builder(letter: char) -> Option<Builder> {
         'v' => vsource::build,
         'i' => isource::build,
         'd' => diode::build,
+        'b' => behavioral::build,
         'e' => vcvs::build,
         'g' => vccs::build,
         'f' => cccs::build,
@@ -55,6 +56,10 @@ pub fn model_check(kind: &str) -> Option<ModelCheck> {
 
 /// Build the device for element `e`.
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
+    if e.card.behavior.is_some() {
+        // B, or a controlled source with an expression.
+        return behavioral::build(e, b);
+    }
     match builder(e.letter()) {
         Some(build) => build(e, b),
         None => Err(DeviceError::at(

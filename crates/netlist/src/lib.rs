@@ -9,7 +9,8 @@
 //! - each element line becomes a generic [`Card`] (nodes, referenced element
 //!   names, model name, values, `key=value` parameters, flags, and a source
 //!   specification for `V` and `I`), laid out by its letter's entry in
-//!   [`layout`];
+//!   [`layout`]; one whose output is an expression is read by
+//!   [`behavioral`] instead;
 //! - each `.model name TYPE(k=v ...)` becomes a generic [`Model`] (type,
 //!   parameters, line), for the types [`MODEL_TYPES`] lists;
 //! - the analysis cards are `.op`, `.dc srcname start stop incr` (one swept
@@ -28,6 +29,8 @@
 //! one the netlist describes. The first line is always the title, whatever
 //! it says, as in SPICE.
 
+pub mod behavioral;
+pub mod expr;
 pub mod layout;
 
 use std::collections::{BTreeMap, HashSet};
@@ -101,6 +104,10 @@ pub struct Card {
     pub flags: Vec<String>,
     /// The value specification of an independent source (`V`, `I`).
     pub source: Option<SourceSpec>,
+    /// The output expression of a behavioral source (`B`, or a controlled
+    /// source with `VALUE`, `TABLE` or `POLY`), which then has two nodes and
+    /// nothing else. Every node it names is one an element connects to.
+    pub behavior: Option<behavioral::Behavior>,
 }
 
 /// `.model name TYPE(k=v ...)`, as written: what the parameters mean is up
@@ -544,7 +551,11 @@ fn parse_statement(st: &Statement, models: &BTreeMap<String, Model>) -> Result<P
     let Some(layout) = layout::layout(letter) else {
         return err(st.line, format!("unsupported element type {letter:?}"));
     };
-    let card = parse_element(&mut c, &layout, models)?;
+    let card = if behavioral::is_behavioral(letter, &st.text) {
+        behavioral::parse(letter, &st.text, &mut c)?
+    } else {
+        parse_element(&mut c, &layout, models)?
+    };
     Ok(Parsed::Element(Box::new(Element {
         name,
         line: st.line,
@@ -945,6 +956,24 @@ pub fn parse(src: &str) -> Result<Netlist, ParseError> {
             }
         }
     }
+    let connected: HashSet<&str> = elements
+        .iter()
+        .flat_map(|e| e.card.nodes.iter().map(String::as_str))
+        .collect();
+    for e in &elements {
+        let Some(b) = &e.card.behavior else { continue };
+        let unknown = b
+            .expr
+            .nodes()
+            .into_iter()
+            .find(|n| *n != GROUND && !connected.contains(n));
+        if let Some(n) = unknown {
+            return err(
+                e.line,
+                format!("{}: no element connects to node {n}", e.name),
+            );
+        }
+    }
     for a in &analyses {
         if let Analysis::Dc(sweep) = a {
             let name = &sweep.source;
@@ -1118,10 +1147,10 @@ mod tests {
         assert_eq!(c.params, [("l".to_owned(), 2e-6), ("w".to_owned(), 10e-6)]);
         let c = card("J1 d g s jm 2\n.model jm NJF");
         assert_eq!(c.values, [2.0]);
-        for letter in "rclvidefghkswjmq".chars() {
+        for letter in "rclvibdefghkswjmq".chars() {
             assert!(layout::layout(letter).is_some(), "{letter}");
         }
-        assert!(layout::layout('b').is_none() && layout::layout('t').is_none());
+        assert!(layout::layout('t').is_none());
     }
 
     #[test]
@@ -1164,7 +1193,7 @@ mod tests {
             "R1 a 0 1k tc=1 tc=2",        // parameter twice
             "R1 a 0 1k (",                // stray punctuation
             "R1 a 0 1k\nR1 b 0 1k",       // duplicate name
-            "B1 a 0 v=1",                 // unknown element letter
+            "Y1 a 0 1",                   // unknown element letter
             "V1 a 0 DC 1 DC 2",           // twice
             "V1 a 0 1 2",                 // stray number
             "V1 a 0 PULSE(0)",            // too few params

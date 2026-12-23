@@ -1,8 +1,8 @@
 //! `Exxx n+ n- nc+ nc- gain`: a linear voltage-controlled voltage source.
 //!
 //! Supported input: four nodes and a gain (any real number, including zero
-//! and negative values). No parameters or flags; ngspice's `POLY`, `VALUE=`
-//! and `TABLE` forms are not supported.
+//! and negative values). No parameters or flags; the `POLY`, `VALUE=`
+//! and `TABLE` forms are in [`crate::behavioral`].
 //!
 //! It holds `v(n+) - v(n-) = gain (v(nc+) - v(nc-))`. Its current is a
 //! branch unknown, reported as `i(exxx)`, with the same sign as an

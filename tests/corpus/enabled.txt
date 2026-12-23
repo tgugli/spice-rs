@@ -31,3 +31,7 @@ tran
 vccs
 vcvs
 vsrc
+bsource
+eg_value
+eg_table
+poly
