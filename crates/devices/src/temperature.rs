@@ -29,7 +29,7 @@ pub fn thermal_voltage_at(t: f64) -> f64 {
 }
 
 /// The band gap of silicon at `t` kelvin, eV.
-fn band_gap(t: f64) -> f64 {
+pub(crate) fn band_gap(t: f64) -> f64 {
     1.16 - 7.02e-4 * t * t / (t + 1108.0)
 }
 
@@ -151,7 +151,7 @@ impl Temps {
     /// by 0.04 %/K. Each temperature's capacitance is `1 + m (4e-4 (T - 27
     /// °C) - (v(T) - v0) / v0)` times the one at 27 °C, with `v0` the
     /// potential there.
-    fn capacitance_growth(&self, v: f64, m: f64) -> f64 {
+    pub(crate) fn capacitance_growth(&self, v: f64, m: f64) -> f64 {
         if self.nominal() {
             return 1.0;
         }

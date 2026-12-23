@@ -1,6 +1,8 @@
 //! `Jxxx d g s model [area] [ic=vds[,vgs]]` with `.model name NJF(...)` or `PJF(...)`: a
 //! junction field-effect transistor, ngspice's level 1 JFET (the Shichman
-//! and Hodges model with the Sydney University doping-tail extension).
+//! and Hodges model with the Sydney University doping-tail extension) or,
+//! with `LEVEL=2`, its level 2 (Parker-Skellern; see `jfet2.rs`, which
+//! also gives its parameters). What follows is about level 1.
 //!
 //! Supported input: three nodes, a model name, the area factor (as a value
 //! or `area=`, default 1, positive), which scales `BETA`, `IS`, `CGS`, `CGD`
@@ -77,6 +79,8 @@
 //!   accepted point, with the gate charges as state variables.
 
 use crate::device::{at_terminal, pnjlim, voltage, Branch, Depletion, Extras};
+use crate::jfet2::{Jfet2, Jfet2Model};
+use crate::params::Params;
 use crate::temperature::{kelvin, Temps};
 use crate::{
     ac, noise, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node,
@@ -173,6 +177,8 @@ impl JfetModel {
         for (p, v) in &m.params {
             let v = *v;
             match p.as_str() {
+                // `level` has chosen this one.
+                "level" => {}
                 "vto" | "vt0" => j.vto = v,
                 "lambda" => j.lambda = v,
                 "b" => j.b = v,
@@ -253,7 +259,43 @@ impl JfetModel {
 
 /// Check a `.model ... NJF(...)` or `PJF(...)` card.
 pub fn check_model(_name: &str, m: &Model) -> Result<(), DeviceError> {
-    JfetModel::from_model(m).map(|_| ())
+    match level(m)? {
+        1 => JfetModel::from_model(m).map(|_| ()),
+        _ => Jfet2Card::read(m).map(|_| ()),
+    }
+}
+
+/// The card's `LEVEL`, 1 by default: which equations it is for.
+fn level(m: &Model) -> Result<u8, DeviceError> {
+    match m.params.iter().find(|(k, _)| k == "level") {
+        None => Ok(1),
+        Some((_, 1.0)) => Ok(1),
+        Some((_, 2.0)) => Ok(2),
+        Some((_, v)) => Err(DeviceError::at(
+            m.line,
+            format!("JFET level {v} is not supported (only levels 1 and 2)"),
+        )),
+    }
+}
+
+/// A level 2 card: the model and its `TNOM`, K.
+struct Jfet2Card {
+    model: Jfet2Model,
+    tnom: Option<f64>,
+}
+
+impl Jfet2Card {
+    fn read(m: &Model) -> Result<Jfet2Card, DeviceError> {
+        let mut p = Params::new(m, "JFET level 2");
+        p.given("level")?;
+        let tnom = match p.given("tnom")?.map(kelvin) {
+            Some(None) => return Err(p.error("tnom must be above absolute zero".into())),
+            t => t.flatten(),
+        };
+        let model = Jfet2Model::read(&mut p)?;
+        p.finish()?;
+        Ok(Jfet2Card { model, tnom })
+    }
 }
 
 /// ngspice's FET gate voltage limiting (`DEVfetlim`): a new gate voltage
@@ -481,6 +523,47 @@ impl Jfet {
     }
 }
 
+/// The intrinsic device of one instance.
+enum Fet {
+    /// Level 1, with the gate-source and gate-drain depletion charges.
+    One {
+        fet: Jfet,
+        qgs: Depletion,
+        qgd: Depletion,
+    },
+    Two(Box<Jfet2>),
+}
+
+impl Fet {
+    fn eval(&self, vgs: f64, vgd: f64) -> JfetOp {
+        match self {
+            Fet::One { fet, .. } => fet.eval(vgs, vgd),
+            Fet::Two(fet) => fet.eval(vgs, vgd),
+        }
+    }
+
+    /// See [`Jfet::limit`].
+    fn limit(&self, vnew: f64, vold: f64) -> (f64, bool) {
+        match self {
+            Fet::One { fet, .. } => fet.limit(vnew, vold),
+            Fet::Two(fet) => {
+                let (v, _) = pnjlim(vnew, vold, fet.vt, fet.vcrit);
+                let v = fetlim(v, vold, fet.vto());
+                (v, v != vnew)
+            }
+        }
+    }
+}
+
+/// The states of a level 2 transistor: the voltages `vgs` and `vgd`, the
+/// charge the gate has taken in towards the source and the drain, and the
+/// charge of `CDS`. The gate's charge is one function of both voltages, so
+/// what part of it goes which way depends on the path: only the voltages
+/// have an error control.
+const V_GATE: usize = 0;
+const Q_GATE: usize = 2;
+const Q_DS: usize = 4;
+
 /// A JFET instance: `RD` from `drain` to `dp`, `RS` from `source` to `sp`,
 /// and the intrinsic device between `gate`, `dp` and `sp`.
 pub struct JfetDevice {
@@ -495,16 +578,13 @@ pub struct JfetDevice {
     dp: Node,
     /// `source` itself without `RS`; otherwise the internal node.
     sp: Node,
-    fet: Jfet,
+    fet: Fet,
     /// Conductance of `RD` (times area), S; 0 for none.
     gdpr: f64,
     /// Conductance of `RS` (times area), S; 0 for none.
     gspr: f64,
     /// Thermal voltage at its temperature, V.
     vt: f64,
-    /// The gate-source and gate-drain depletion charges.
-    qgs: Depletion,
-    qgd: Depletion,
     /// Whether a DC solution starts with the gate junctions off.
     off: bool,
     /// `ic=`: vds, vgs, V, as many as are given.
@@ -527,33 +607,44 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
             ),
         ));
     }
-    let jm = JfetModel::from_model(card)?;
-    let temps = b.temperatures(&mut x, jm.tnom)?;
-    x.finish()?;
-    let jm = jm
-        .at_temperature(&temps)
-        .map_err(|why| DeviceError::at(e.line, format!("{}: {why}", e.name)))?;
     let area = area * m;
+    let bad = |why: String| DeviceError::at(e.line, format!("{}: {why}", e.name));
+    let (fet, rd, rs, vt);
+    if level(card)? == 1 {
+        let jm = JfetModel::from_model(card)?;
+        let temps = b.temperatures(&mut x, jm.tnom)?;
+        let jm = jm.at_temperature(&temps).map_err(bad)?;
+        (rd, rs, vt) = (jm.rd, jm.rs, jm.vt);
+        fet = Fet::One {
+            fet: Jfet {
+                gmin: b.gmin(),
+                ..Jfet::new(&jm, area)
+            },
+            qgs: jm.depletion(jm.cgs * area),
+            qgd: jm.depletion(jm.cgd * area),
+        };
+    } else {
+        let Jfet2Card { model, tnom } = Jfet2Card::read(card)?;
+        let temps = b.temperatures(&mut x, tnom)?;
+        (rd, rs, vt) = (model.rd, model.rs, temps.vt());
+        fet = Fet::Two(Box::new(model.at(area, &temps, b.gmin()).map_err(bad)?));
+    }
+    x.finish()?;
     let conductance = |r: f64| if r > 0.0 { area / r } else { 0.0 };
     let drain = b.node(&e.card.nodes[0]);
     let source = b.node(&e.card.nodes[2]);
     Ok(Box::new(JfetDevice {
         name: e.name.clone(),
-        p: jm.polarity,
+        p: if card.kind == "njf" { 1.0 } else { -1.0 },
         drain,
         gate: b.node(&e.card.nodes[1]),
         source,
         dp: drain,
         sp: source,
-        fet: Jfet {
-            gmin: b.gmin(),
-            ..Jfet::new(&jm, area)
-        },
-        gdpr: conductance(jm.rd),
-        gspr: conductance(jm.rs),
-        vt: jm.vt,
-        qgs: jm.depletion(jm.cgs * area),
-        qgd: jm.depletion(jm.cgd * area),
+        fet,
+        gdpr: conductance(rd),
+        gspr: conductance(rs),
+        vt,
         off,
         ic: e.card.ic.clone(),
     }))
@@ -569,13 +660,33 @@ impl JfetDevice {
         )
     }
 
-    /// The gate charges at `vgs`, `vgd`, each as (the node across from the
-    /// gate, its voltage, the charge, its capacitance).
-    fn charges(&self, vgs: f64, vgd: f64) -> [(Node, f64, f64, f64); 2] {
-        [(self.sp, vgs, self.qgs), (self.dp, vgd, self.qgd)].map(|(node, v, d)| {
-            let (q, c) = d.eval(v);
-            (node, v, q, c)
-        })
+    /// The capacitances from the gate to the source and the drain, and from
+    /// the drain to the source, at `vgs`, `vgd`.
+    fn capacitances(&self, vgs: f64, vgd: f64) -> [f64; 3] {
+        match &self.fet {
+            Fet::One { qgs, qgd, .. } => [qgs.eval(vgs).1, qgd.eval(vgd).1, 0.0],
+            Fet::Two(fet) => {
+                let (_, cgs, cgd) = fet.charge(vgs, vgd);
+                [cgs, cgd, fet.cds]
+            }
+        }
+    }
+
+    /// The state variables at `vgs`, `vgd` at the end of a step from `hist`
+    /// (or, with an empty one, at the start).
+    fn states_at(&self, vgs: f64, vgd: f64, hist: &[History]) -> [f64; 5] {
+        match &self.fet {
+            Fet::One { qgs, qgd, .. } => [qgs.eval(vgs).0, qgd.eval(vgd).0, 0.0, 0.0, 0.0],
+            Fet::Two(fet) => {
+                let (qgs, qgd) = if hist.is_empty() {
+                    (0.0, 0.0)
+                } else {
+                    let [(qgs, _), (qgd, _)] = gate_split(fet, vgs, vgd, hist);
+                    (qgs, qgd)
+                };
+                [vgs, vgd, qgs, qgd, fet.cds * (vgs - vgd)]
+            }
+        }
     }
 
     /// Hand the currents of the gate charges over `step`, at `vgs` and
@@ -588,15 +699,48 @@ impl JfetDevice {
         hist: &[History],
         mut f: impl FnMut(Branch),
     ) {
-        for ((node, v, q, cap), h) in self.charges(vgs, vgd).into_iter().zip(hist) {
-            let (a, c) = step.derivative(h);
-            f(Branch {
-                from: self.gate,
-                to: node,
-                sign: self.p,
-                amps: a * q + c,
-                controls: &[(self.gate, node, v, a * cap)],
-            });
+        let across = [(self.sp, vgs), (self.dp, vgd)];
+        match &self.fet {
+            Fet::One { qgs, qgd, .. } => {
+                for (((node, v), d), h) in across.into_iter().zip([qgs, qgd]).zip(hist) {
+                    let (q, cap) = d.eval(v);
+                    let (a, c) = step.derivative(h);
+                    f(Branch {
+                        from: self.gate,
+                        to: node,
+                        sign: self.p,
+                        amps: a * q + c,
+                        controls: &[(self.gate, node, v, a * cap)],
+                    });
+                }
+            }
+            Fet::Two(fet) => {
+                let split = gate_split(fet, vgs, vgd, hist);
+                for (((node, _), (q, [cs, cd])), h) in
+                    across.into_iter().zip(split).zip(&hist[Q_GATE..])
+                {
+                    let (a, c) = step.derivative(h);
+                    f(Branch {
+                        from: self.gate,
+                        to: node,
+                        sign: self.p,
+                        amps: a * q + c,
+                        controls: &[
+                            (self.gate, self.sp, vgs, a * cs),
+                            (self.gate, self.dp, vgd, a * cd),
+                        ],
+                    });
+                }
+                let (a, c) = step.derivative(&hist[Q_DS]);
+                let vds = vgs - vgd;
+                f(Branch {
+                    from: self.dp,
+                    to: self.sp,
+                    sign: self.p,
+                    amps: a * fet.cds * vds + c,
+                    controls: &[(self.dp, self.sp, vds, a * fet.cds)],
+                });
+            }
         }
     }
 
@@ -685,16 +829,21 @@ impl Device for JfetDevice {
         let op = self.fet.eval(vgs, vgd);
         self.stamp_matrix(sys, &op, |k| k);
         self.stamp_matrix(sys, &op, |k| ac::im(ac.n, k));
-        for (node, _, _, cap) in self.charges(vgs, vgd) {
+        let ends = [
+            (self.gate, self.sp),
+            (self.gate, self.dp),
+            (self.dp, self.sp),
+        ];
+        for ((from, to), cap) in ends.into_iter().zip(self.capacitances(vgs, vgd)) {
             if cap != 0.0 {
-                ac::susceptance(sys, ac.n, self.gate, node, ac.omega * cap);
+                ac::susceptance(sys, ac.n, from, to, ac.omega * cap);
             }
         }
     }
 
     fn noise(&self, ac: &Ac) -> Option<Vec<NoiseSource>> {
         let (vgs, vgd) = self.vgs_vgd(ac.x_op);
-        let (_, gm, _) = self.fet.channel(vgs, vgd);
+        let gm = self.fet.eval(vgs, vgd).gm;
         let mut out = vec![noise::thermal(self.dp, self.sp, 2.0 / 3.0 * gm, self.vt)];
         for (a, b, g) in [
             (self.drain, self.dp, self.gdpr),
@@ -717,7 +866,13 @@ impl Device for JfetDevice {
     }
 
     fn reactive(&self) -> Option<&dyn Reactive> {
-        (self.qgs.cj != 0.0 || self.qgd.cj != 0.0).then_some(self as &dyn Reactive)
+        let caps = match &self.fet {
+            Fet::One { qgs, qgd, .. } => [qgs.cj, qgd.cj, 0.0],
+            Fet::Two(fet) => [fet.cgs, fet.cgd, fet.cds],
+        };
+        caps.iter()
+            .any(|&c| c != 0.0)
+            .then_some(self as &dyn Reactive)
     }
 
     fn uic_unknowns(&self, x: &mut [f64]) {
@@ -726,15 +881,44 @@ impl Device for JfetDevice {
     }
 }
 
-/// The states are the gate-source and gate-drain charges.
+/// How a step from `hist` to `vgs` and `vgd` splits the change of the gate's
+/// charge between the source and the drain, as ngspice does: each gets what
+/// changing its own voltage takes, averaged over doing so before and after
+/// the other's. For each, the charge since the start and its derivatives with
+/// respect to `vgs` and `vgd`.
+fn gate_split(fet: &Jfet2, vgs: f64, vgd: f64, hist: &[History]) -> [(f64, [f64; 2]); 2] {
+    let (vgs1, vgd1) = (hist[V_GATE].y, hist[V_GATE + 1].y);
+    let (q, cs, cd) = fet.charge(vgs, vgd);
+    // With one of the voltages still where it was.
+    let (q_s, _, cd_s) = fet.charge(vgs1, vgd);
+    let (q_d, cs_d, _) = fet.charge(vgs, vgd1);
+    let (q1, _, _) = fet.charge(vgs1, vgd1);
+    [
+        (
+            hist[Q_GATE].y + 0.5 * (q - q_s + q_d - q1),
+            [0.5 * (cs + cs_d), 0.5 * (cd - cd_s)],
+        ),
+        (
+            hist[Q_GATE + 1].y + 0.5 * (q - q_d + q_s - q1),
+            [0.5 * (cs - cs_d), 0.5 * (cd + cd_s)],
+        ),
+    ]
+}
+
+/// The states are the gate-source and gate-drain charges, or at level 2 those
+/// from [`V_GATE`] to [`Q_DS`].
 impl Reactive for JfetDevice {
     fn states(&self) -> &'static [Quantity] {
-        &[Quantity::Charge, Quantity::Charge]
+        use Quantity::{Charge, Untracked, Voltage};
+        match &self.fet {
+            Fet::One { .. } => &[Charge, Charge],
+            Fet::Two(_) => &[Voltage, Voltage, Untracked, Untracked, Charge],
+        }
     }
 
     fn state(&self, j: usize, x: &[f64]) -> f64 {
         let (vgs, vgd) = self.vgs_vgd(x);
-        self.charges(vgs, vgd)[j].2
+        self.states_at(vgs, vgd, &[])[j]
     }
 
     /// From the voltages of [`Nonlinear::uic_start`], so that the charges
@@ -742,9 +926,9 @@ impl Reactive for JfetDevice {
     fn uic_init(&self, x: &[f64], hist: &mut [History]) {
         let mut v = [0.0; 2];
         self.uic_start(x, &[], &mut v);
-        for ((_, _, q, _), h) in self.charges(v[0], v[1]).into_iter().zip(hist) {
+        for (y, h) in self.states_at(v[0], v[1], &[]).into_iter().zip(hist) {
             *h = History {
-                y: q,
+                y,
                 ..History::default()
             };
         }
@@ -752,8 +936,8 @@ impl Reactive for JfetDevice {
 
     fn tran_accept(&self, x: &[f64], step: &Step, hist: &mut [History]) {
         let (vgs, vgd) = self.vgs_vgd(x);
-        for ((_, _, q, _), h) in self.charges(vgs, vgd).into_iter().zip(hist) {
-            *h = step.advance(h, q);
+        for (y, h) in self.states_at(vgs, vgd, hist).into_iter().zip(hist) {
+            *h = step.advance(h, y);
         }
     }
 }
@@ -834,6 +1018,16 @@ impl Nonlinear for JfetDevice {
     ) {
         let (vgs, vgd) = self.vgs_vgd(x);
         self.charge_branches(vgs, vgd, step, hist, |b| b.report(x, add));
+        if let Fet::Two(fet) = &self.fet {
+            // The gate's charge is the difference of terms that don't fall
+            // with the capacitances below the threshold. Over a short step,
+            // their rounding is more current than the voltages' accounts for.
+            let (a, _) = step.derivative(&hist[Q_GATE]);
+            let terms = (fet.cgs + fet.cgd) * (vgs.abs() + vgd.abs() + 2.0);
+            for node in [self.gate, self.sp, self.dp] {
+                add(node, 0.0, a.abs() * terms);
+            }
+        }
     }
 }
 
@@ -1288,6 +1482,27 @@ mod tests {
                 crate::testing::assert_charges_consistent(&*b.devices[0], &x);
             }
         }
+    }
+
+    #[test]
+    fn level_2_stamps_its_derivatives_for_both_polarities() {
+        for (kind, p) in [("NJF", 1.0), ("PJF", -1.0)] {
+            let b = bench(&format!(
+                "J1 d g s jm 2 m=3\n.model jm {kind}(LEVEL=2 VST=0.1 CGS=4p CGD=1.5p CDS=1p \
+                 XC=0.1 ACGAM=0.05)"
+            ));
+            for x in [[5.0, -0.5, 0.0], [0.1, 0.6, 0.0], [-3.0, -1.0, 0.2]] {
+                let x = x.map(|v| p * v);
+                crate::testing::assert_charges_consistent(&*b.devices[0], &x);
+            }
+        }
+    }
+
+    #[test]
+    fn a_level_without_a_model_is_refused() {
+        let n = parse("J1 d g s jm\n.model jm NJF(LEVEL=3)");
+        let e = check_model("jm", &n.models["jm"]).unwrap_err().to_string();
+        assert!(e.contains("line 3: JFET level 3 is not supported"), "{e}");
     }
 
     #[test]

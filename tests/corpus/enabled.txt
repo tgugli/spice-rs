@@ -98,3 +98,6 @@ semi_rc
 tline
 ltra
 urc
+mos2
+mos3
+jfet2
