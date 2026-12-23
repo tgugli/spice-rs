@@ -1,7 +1,7 @@
 //! BSIM3 against ngspice's own, and its derivatives against its values.
 
 use spice_bsim3::Bsim3Model;
-use spice_compact::{Card, Compact, Geometry, Polarity};
+use spice_compact::{Card, Compact, Fingers, Geometry, Polarity};
 use spice_netlist::{parse, Model};
 
 /// The reference values, and the cards they are for.
@@ -11,10 +11,15 @@ const DATA: &str = include_str!("../testdata/bsim3.txt");
 const GEOMETRY: Geometry = Geometry {
     l: 0.25e-6,
     w: 1.3e-6,
-    ad: 1e-12,
-    as_: 0.8e-12,
-    pd: 4e-6,
-    ps: 0.7e-6,
+    ad: Some(1e-12),
+    as_: Some(0.8e-12),
+    pd: Some(4e-6),
+    ps: Some(0.7e-6),
+    fingers: Fingers {
+        nf: 1.0,
+        min: false,
+        geomod: None,
+    },
     delvto: 0.05,
     mulu0: 1.1,
     m: 2.0,

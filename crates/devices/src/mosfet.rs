@@ -6,8 +6,9 @@
 //! Their own parameters and equations are described in `mos23.rs`,
 //! `mos2.rs` and `mos3.rs`; they also take the instance parameters `NRD` and
 //! `NRS`. Level 8 or 49 is BSIM3v3.3, in a crate of its own (`spice-bsim3`)
-//! that only a build with the feature `bsim3` has; `compact.rs` places it in
-//! the circuit.
+//! that only a build with the feature `bsim3` has. Level 14 or 54 is BSIM4
+//! 4.8.3, also in its own crate (`spice-bsim4`), which every build has.
+//! `compact.rs` places both in the circuit.
 //!
 //! Supported input: four nodes (drain, gate, source, bulk), a model name,
 //! the instance parameters `L` and `W` (channel length and width, m,
@@ -105,7 +106,7 @@ use crate::{
     Nonlinear, Quantity, Reactive, Step, Tran, Unknowns, GMIN, T_NOMINAL,
 };
 pub use spice_compact::Polarity;
-use spice_compact::{Card, Geometry};
+use spice_compact::{Card, Fingers, Geometry};
 use spice_mna::System;
 use spice_netlist::{Element, Model};
 
@@ -339,7 +340,7 @@ pub fn check_model(_name: &str, m: &Model) -> Result<(), DeviceError> {
     let polarity = polarity(m)?;
     match level(m)? {
         1 => MosModel::from_model(m).map(|_| ()),
-        8 => compact_card(m, polarity).map(|_| ()),
+        level @ (8 | 14) => compact_card(m, level, polarity).map(|_| ()),
         level => mos23::Card::read(m, polarity, level, T_NOMINAL).map(|_| ()),
     }
 }
@@ -367,9 +368,12 @@ fn level(m: &Model) -> Result<u8, DeviceError> {
         Some((_, 2.0)) => Ok(2),
         Some((_, 3.0)) => Ok(3),
         Some((_, 8.0 | 49.0)) => Ok(8),
+        Some((_, 14.0 | 54.0)) => Ok(14),
         Some((_, v)) => Err(DeviceError::at(
             m.line,
-            format!("MOSFET level {v} is not supported (only levels 1, 2, 3 and 8 or 49)"),
+            format!(
+                "MOSFET level {v} is not supported (only levels 1, 2, 3, 8 or 49, and 14 or 54)"
+            ),
         )),
     }
 }
@@ -896,8 +900,8 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         ));
     }
     let (polarity, level) = (polarity(m)?, level(m)?);
-    if level == 8 {
-        return build_compact(e, b, m, polarity);
+    if matches!(level, 8 | 14) {
+        return build_compact(e, b, m, level, polarity);
     }
     let mut x = Extras::new(e, 0);
     let l = x.take_positive("l")?.unwrap_or(DEFAULT_L);
@@ -949,13 +953,17 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
     }))
 }
 
-/// Read the card of a model from a crate of its own (BSIM3), and its `TNOM`,
-/// K.
+/// Read the card of a model from a crate of its own (BSIM3, BSIM4), and its
+/// `TNOM`, K.
 fn compact_card(
     m: &Model,
+    level: u8,
     polarity: Polarity,
 ) -> Result<(Box<dyn Card>, Option<f64>), DeviceError> {
-    let card = bsim3(m, polarity)?;
+    let card: Box<dyn Card> = match level {
+        8 => bsim3(m, polarity)?,
+        _ => Box::new(spice_bsim4::Bsim4Model::read(m, polarity)?),
+    };
     match card.tnom().map(kelvin) {
         Some(None) => Err(DeviceError::at(m.line, "tnom must be above absolute zero")),
         tnom => Ok((card, tnom.flatten())),
@@ -982,20 +990,48 @@ fn build_compact(
     e: &Element,
     b: &Build,
     card: &Model,
+    level: u8,
     polarity: Polarity,
 ) -> Result<Box<dyn Device>, DeviceError> {
-    let (card, tnom) = compact_card(card, polarity)?;
+    let (card, tnom) = compact_card(card, level, polarity)?;
     let mut x = Extras::new(e, 0);
     let l = x.take_positive("l")?.unwrap_or(5e-6);
     let w = x.take_positive("w")?.unwrap_or(5e-6);
-    let mut size = |key: &str, default: f64| Ok(x.take_non_negative(key)?.unwrap_or(default));
-    let (ad, as_, pd, ps) = (
-        size("ad", 0.0)?,
-        size("as", 0.0)?,
-        size("pd", 0.0)?,
-        size("ps", 0.0)?,
-    );
-    let [rd, rs] = card.series(size("nrd", 1.0)?, size("nrs", 1.0)?);
+    let mut size = |key: &str| x.take_non_negative(key);
+    let (ad, as_, pd, ps) = (size("ad")?, size("as")?, size("pd")?, size("ps")?);
+    let [rd, rs] = card.series(size("nrd")?, size("nrs")?);
+    let mut fingers = Fingers::default();
+    if card.has_fingers() {
+        // Effects that spice-bsim4 doesn't have, which 0 turns off.
+        for key in [
+            "sa", "sb", "sd", "sca", "scb", "scc", "sc", "rgatemod", "rbodymod", "rgeomod",
+            "trnqsmod", "acnqsmod",
+        ] {
+            if let Some(v) = x.take(key).filter(|&v| v != 0.0) {
+                return Err(DeviceError::at(
+                    e.line,
+                    format!("{}: {key}={v} is not supported (only 0)", e.name),
+                ));
+            }
+        }
+        let mut whole = |key: &str, range: std::ops::RangeInclusive<f64>| match x.take(key) {
+            Some(v) if v.fract() != 0.0 || !range.contains(&v) => Err(DeviceError::at(
+                e.line,
+                format!(
+                    "{}: {key} must be a whole number from {} to {}, not {v}",
+                    e.name,
+                    range.start(),
+                    range.end()
+                ),
+            )),
+            v => Ok(v),
+        };
+        fingers = Fingers {
+            nf: whole("nf", 1.0..=1e6)?.unwrap_or(1.0),
+            min: whole("min", 0.0..=1.0)? == Some(1.0),
+            geomod: whole("geomod", 0.0..=10.0)?.map(|v| v as u8),
+        };
+    }
     let geometry = Geometry {
         l,
         w,
@@ -1003,6 +1039,7 @@ fn build_compact(
         as_,
         pd,
         ps,
+        fingers,
         delvto: x.take("delvto").unwrap_or(0.0),
         mulu0: x.take_positive("mulu0")?.unwrap_or(1.0),
         m: x.multiplier()?,
@@ -1821,6 +1858,26 @@ mod tests {
             ),
             ("M1 d g s b mm\n.model mm D", 2, "not a MOSFET"),
             ("M1 d g s b mm\n.model mm NMOS(LEVEL=6)", 3, "level 6"),
+            (
+                "M1 d g s b mm nf=1.5\n.model mm NMOS(LEVEL=14)",
+                2,
+                "nf must be a whole number",
+            ),
+            (
+                "M1 d g s b mm geomod=11\n.model mm NMOS(LEVEL=54)",
+                2,
+                "geomod must be",
+            ),
+            (
+                "M1 d g s b mm sa=1u rgatemod=0\n.model mm NMOS(LEVEL=54)",
+                2,
+                "sa=0.000001 is not",
+            ),
+            (
+                "M1 d g s b mm\n.model mm NMOS(LEVEL=54 RGATEMOD=1)",
+                3,
+                "rgatemod=1",
+            ),
             ("M1 d g s b mm\n.model mm NMOS(NSUB=1e16)", 3, "\"nsub\""),
             (
                 "M1 d g s b mm\n.model mm PMOS(CGSO=-1p)",
