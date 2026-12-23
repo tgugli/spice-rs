@@ -1,4 +1,4 @@
-//! `Ixxx n+ n- [DC] i [AC mag [phase]] [PULSE(...) | SIN(...)]`: an
+//! `Ixxx n+ n- [DC] i [AC mag [phase]] [time function]`: an
 //! independent current source.
 //!
 //! Supported input: as for [`crate::vsource`]. It drives its value from

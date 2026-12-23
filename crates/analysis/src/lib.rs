@@ -24,16 +24,18 @@
 //!   Newton-Raphson otherwise (see the `newton` module for damping,
 //!   limiting and the convergence test). Internal nodes that devices add
 //!   are not reported;
-//! - the DC sweep (`.dc`) of one independent source, one operating point
-//!   per sweep value, each started from the previous one (see the `sweep`
-//!   module);
-//! - small-signal AC (`.ac dec`), linearized at the operating point;
-//! - transient (`.tran`, from t = 0), backward Euler after each breakpoint
-//!   and trapezoidal otherwise, under local truncation error and
-//!   interpolation error step control (see the `tran` module).
+//! - the DC sweep (`.dc`) of an independent source or a resistor, or of
+//!   two of them nested, one operating point per sweep value, each started
+//!   from the previous one (see the `sweep` module);
+//! - small-signal AC (`.ac`), linearized at the operating point;
+//! - transient (`.tran`), backward Euler after each breakpoint and
+//!   trapezoidal otherwise, under local truncation error and interpolation
+//!   error step control (see the `tran` module);
+//! - `.nodeset`, `.ic` and `uic` (see the `initial` module).
 
 mod ac;
 mod circuit;
+mod initial;
 mod newton;
 mod sweep;
 mod table;
@@ -43,7 +45,7 @@ pub use table::Table;
 
 use circuit::Circuit;
 use newton::NewtonError;
-use spice_devices::{DcMode, DeviceError};
+use spice_devices::{DcMode, DeviceError, Tran};
 use spice_netlist::{Analysis, Netlist};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -67,12 +69,13 @@ pub struct OpPoint {
 }
 
 /// DC sweep result (`.dc`): one operating point per sweep value. `values`
-/// are the swept source's DC values, exactly as ngspice steps them (see
+/// are the swept element's values, exactly as ngspice steps them (see
 /// [`spice_netlist::DcSweep::points`]), and every signal has one entry per
-/// value.
+/// value. For a nested sweep, `source` and `values` are the inner sweep's,
+/// repeated for each value of the outer one, as ngspice reports them.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DcSweep {
-    /// Lowercase name of the swept source (`v1`, `i1`).
+    /// Lowercase name of the swept element (`v1`, `i1`, `r1`).
     pub source: String,
     pub values: Vec<f64>,
     pub voltages: BTreeMap<String, Vec<f64>>,
@@ -81,14 +84,18 @@ pub struct DcSweep {
 
 impl DcSweep {
     /// The name ngspice gives the sweep's scale: `v-sweep` for a voltage
-    /// source, `i-sweep` for a current source.
+    /// source, `i-sweep` for a current source, `res-sweep` for a resistor.
     pub fn scale_name(&self) -> String {
-        format!("{}-sweep", self.source.chars().next().unwrap_or('v'))
+        match self.source.chars().next() {
+            Some('r') => "res-sweep".into(),
+            letter => format!("{}-sweep", letter.unwrap_or('v')),
+        }
     }
 }
 
 /// Transient result (`.tran`): one sample per accepted time point. `time`
-/// starts at 0, is non-decreasing, and ends at the requested stop time.
+/// starts at the `.tran` card's `tstart` (0 by default), is non-decreasing,
+/// and ends at the requested stop time.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Waveform {
     pub time: Vec<f64>,
@@ -205,24 +212,16 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
                 tstop,
                 tstart,
                 tmax,
+                uic,
             } => {
-                if tstart != 0.0 {
-                    return Err(SimError::Unsupported(format!(
-                        ".tran with tstart = {tstart:e} s: only tstart = 0 is supported"
-                    )));
-                }
-                let (x, eval) = dc_solution(&circuit, options, DcMode::TranOp)?;
-                tran::run(&circuit, &x, &eval, tstep, tstop, tmax, options)
-                    .map(AnalysisResult::Tran)
+                let tran = Tran { tstep, tstop };
+                let h_max = tran::largest_step(&tran, tstart, tmax);
+                let start = initial::start(&circuit, options, tran, h_max, uic)?;
+                tran::run(&circuit, &start, tran, tstart, h_max, options).map(AnalysisResult::Tran)
             }
-            Analysis::AcDec {
-                points_per_decade,
-                fstart,
-                fstop,
-            } => {
+            Analysis::Ac(ref sweep) => {
                 let (x, eval) = dc_solution(&circuit, options, DcMode::Op)?;
-                let freqs = ac::decade_points(points_per_decade, fstart, fstop);
-                ac::sweep(&circuit, &x, &eval, freqs).map(AnalysisResult::Ac)
+                ac::sweep(&circuit, &x, &eval, sweep.frequencies()).map(AnalysisResult::Ac)
             }
         })
         .collect()
@@ -233,7 +232,7 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
 /// mode `mode`. Linear circuits take one linear solve;
 /// circuits with nonlinear devices use Newton-Raphson, starting from each
 /// device's own starting evaluation points (`vcrit` for a pn junction, as
-/// SPICE does).
+/// SPICE does) and following any `.nodeset`.
 pub(crate) fn dc_solution(
     c: &Circuit,
     options: &Options,
@@ -244,18 +243,7 @@ pub(crate) fn dc_solution(
         return Ok((Vec::new(), Vec::new()));
     }
     let lin = c.dc_stamps(mode)?;
-    let mut x = vec![0.0; n];
-    let mut eval = dc_start(c);
-    dc_newton(
-        c,
-        &lin,
-        &mut x,
-        &mut eval,
-        options,
-        "in the DC operating point",
-        "op",
-    )?;
-    Ok((x, eval))
+    initial::dc_from_scratch(c, &lin, options, "in the DC operating point", "op")
 }
 
 /// Every nonlinear device's starting evaluation points for a DC solution
@@ -395,9 +383,6 @@ mod tests {
     #[test]
     fn unsupported_parts_are_errors_not_omissions() {
         let run_src = |src: &str| run(&spice_netlist::parse(src).unwrap());
-        // A transient that would start reporting later than 0.
-        let e = run_src("t\nV1 a 0 1\nR1 a 0 1k\n.tran 1u 1m 0.5m\n.end\n").unwrap_err();
-        assert!(matches!(e, SimError::Unsupported(_)), "{e}");
         // A negative delay.
         let e = run_src("t\nV1 a 0 PULSE(0 1 -1u)\nR1 a 0 1k\n.op\n.end\n").unwrap_err();
         assert!(matches!(e, SimError::Unsupported(_)), "{e}");
@@ -569,6 +554,7 @@ mod tests {
             start: -1.0,
             stop: 1.0,
             incr: 0.1,
+            outer: None,
             line: 1,
         }
         .points()
@@ -738,19 +724,6 @@ mod tests {
         for v in &s.voltages["a"] {
             assert!((v - want).norm() <= 1e-9 * want, "{v} vs {want}");
         }
-    }
-
-    #[test]
-    fn ac_sweep_points() {
-        let p = ac::decade_points(10, 1.0, 1e3);
-        assert_eq!(p.len(), 31);
-        assert_eq!(p[0], 1.0);
-        assert!((p[30] - 1e3).abs() <= 1e-12 * 1e3, "{}", p[30]);
-        // A stop frequency between points ends at the last point below it.
-        let p = ac::decade_points(10, 1.0, 500.0);
-        assert_eq!(p.len(), 27); // 10^(26/10) = 398 Hz is the last
-        assert!(*p.last().unwrap() < 500.0);
-        assert_eq!(ac::decade_points(20, 50.0, 50.0), [50.0]);
     }
 
     #[test]
@@ -953,6 +926,261 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    fn tran_ok(src: &str) -> Waveform {
+        tran(src, &Options::default()).unwrap_or_else(|e| panic!("{src}{e}"))
+    }
+
+    #[test]
+    fn uic_starts_from_element_initial_conditions() {
+        // RC discharge: from 5 V at t = 0, not from the operating point.
+        let w = tran_ok("t\nC1 a 0 1u IC=5\nR1 a 0 1k\n.tran 10u 3m uic\n.end\n");
+        assert_eq!(w.time[0], 0.0);
+        for (t, v) in w.time.iter().zip(&w.voltages["a"]) {
+            assert!((v - 5.0 * (-t / 1e-3).exp()).abs() < 5e-5, "t={t:e}: {v}");
+        }
+        // Without uic, ic= has no effect (as in SPICE).
+        let w = tran_ok("t\nC1 a 0 1u IC=5\nR1 a 0 1k\n.tran 10u 3m\n.end\n");
+        assert!(w.voltages["a"].iter().all(|v| *v == 0.0));
+        // RL decay from 10 mA, flowing through the inductor from a to 0.
+        let w = tran_ok("t\nL1 a 0 1m IC=10m\nR1 a 0 1k\n.tran 10n 3u uic\n.end\n");
+        for (k, t) in w.time.iter().enumerate() {
+            let i = 10e-3 * (-t / 1e-6).exp();
+            assert!((w.currents["l1"][k] - i).abs() < 1e-7, "t={t:e}");
+            assert!((w.voltages["a"][k] + 1e3 * i).abs() < 1e-4, "t={t:e}");
+        }
+    }
+
+    #[test]
+    fn uic_reaches_coupled_inductors() {
+        // Perfectly symmetric pair, each loop 10 ohm: with equal currents the
+        // pair decays as L + M = 1.5 mH.
+        let w = tran_ok(
+            "t\nL1 a 0 1m ic=1\nL2 b 0 1m ic=1\nK1 L1 L2 0.5\nR1 a 0 10\nR2 b 0 10\n\
+             .tran 1u 300u uic\n.end\n",
+        );
+        for (k, t) in w.time.iter().enumerate() {
+            let i = (-t / 150e-6).exp();
+            for l in ["l1", "l2"] {
+                assert!((w.currents[l][k] - i).abs() < 1e-4, "{l} t={t:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn dot_ic_voltages_set_capacitors_with_uic() {
+        // C1's own ic= wins over .ic; C2, between two .ic nodes, starts at
+        // their difference.
+        let w = tran_ok(
+            "t\nC1 a 0 1u ic=1\nR1 a 0 1k\nC2 b c 1u\nR2 b 0 1k\nR3 c 0 1k\n\
+             .ic v(a)=3 v(b)=2 v(c)=0.5\n.tran 10u 1m uic\n.end\n",
+        );
+        assert!((w.voltages["a"][0] - 1.0).abs() < 1e-6, "{w:?}");
+        let v = w.voltages["b"][0] - w.voltages["c"][0];
+        assert!((v - 1.5).abs() < 1e-6, "{v}");
+        // The loop is symmetric, so b and c swing about ground.
+        assert!((w.voltages["b"][0] - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn uic_impulses_are_not_reported() {
+        // A discharged capacitor across a 2 V source is charged at once;
+        // the source's current is then only R1's, from the first sample on.
+        let w = tran_ok("t\nV1 a 0 2\nC1 a 0 1u\nR1 a 0 1k\n.tran 10u 1m uic\n.end\n");
+        for i in &w.currents["v1"] {
+            assert!((i + 2e-3).abs() < 1e-9, "{i:e}");
+        }
+        // Likewise an inductor with no initial current in series with a
+        // current source.
+        let w = tran_ok("t\nI1 0 a 1m\nL1 a b 1m\nR1 b 0 1k\n.tran 10n 1u uic\n.end\n");
+        for v in &w.voltages["a"] {
+            assert!((v - 1.0).abs() < 1e-6, "{v:e}");
+        }
+    }
+
+    #[test]
+    fn dot_ic_holds_the_operating_point_and_lets_go() {
+        // out is held at 3 V, which mid follows; then C1 discharges towards
+        // the divider's 10/12 V.
+        let src = "t\nV1 in 0 1\nR1 in mid 1k\nR2 mid out 1k\nR3 out 0 10k\nC1 out 0 1u\n\
+                   .ic v(out)=3\n";
+        let w = tran_ok(&format!("{src}.tran 5u 5m\n.end\n"));
+        let end = 10.0 / 12.0;
+        let tau = 1e-6 / (1.0 / 2e3 + 1.0 / 10e3);
+        assert!((w.voltages["mid"][0] - 2.0).abs() < 1e-9);
+        for (t, v) in w.time.iter().zip(&w.voltages["out"]) {
+            let want = end + (3.0 - end) * (-t / tau).exp();
+            assert!((v - want).abs() < 1e-4, "t={t:e}: {v} vs {want}");
+        }
+        // Only the transient's own operating point uses .ic.
+        let r = op(&format!("{src}.op\n.end\n")).unwrap();
+        assert!((r.voltages["out"] - end).abs() < 1e-12);
+    }
+
+    #[test]
+    fn dot_ic_on_a_node_without_storage_lasts_only_at_zero() {
+        // Nothing keeps mid at 5 V once it is let go: it is reported there
+        // at t = 0, as in ngspice, and back at 1 V right after.
+        let w =
+            tran_ok("t\nV1 in 0 2\nR1 in mid 1k\nR2 mid 0 1k\n.ic v(mid)=5\n.tran 1u 100u\n.end\n");
+        let v = &w.voltages["mid"];
+        assert!((v[0] - 5.0).abs() < 1e-9);
+        assert!(v[1..].iter().all(|v| (v - 1.0).abs() < 1e-12), "{v:?}");
+    }
+
+    #[test]
+    fn dot_ic_that_cannot_hold_is_an_error() {
+        let body = "V1 a 0 2\nL1 a b 1m\nR1 b 0 1k\nC1 b 0 1u\n";
+        for (ic, ok) in [
+            ("v(a)=2", true),
+            ("v(a)=1", false),
+            ("v(b)=0", false), // through the inductor, a short at DC
+        ] {
+            let r = tran(
+                &format!("t\n{body}.ic {ic}\n.tran 1u 100u\n.end\n"),
+                &Options::default(),
+            );
+            match r {
+                Ok(_) => assert!(ok, "{ic}"),
+                Err(SimError::Netlist { line: 6, message }) => {
+                    assert!(!ok && message.contains("can't hold"), "{ic}: {message}")
+                }
+                Err(e) => panic!("{ic}: {e}"),
+            }
+        }
+    }
+
+    const LATCH: &str = "t\nVcc vcc 0 5\nRc1 vcc c1 1k\nRc2 vcc c2 1k\nRb1 c2 b1 10k\n\
+                         Rb2 c1 b2 10k\nQ1 c1 b1 0 qn\nQ2 c2 b2 0 qn\n\
+                         .model qn NPN(IS=1e-15 BF=100)\n";
+
+    #[test]
+    fn nodeset_picks_a_latch_state_in_every_analysis() {
+        for (hint, high, low) in [
+            ("v(c1)=4.9 v(c2)=0.1", "c1", "c2"),
+            ("v(c1)=0.1 v(c2)=4.9", "c2", "c1"),
+        ] {
+            let n = spice_netlist::parse(&format!(
+                "{LATCH}.nodeset {hint}\n.op\n.tran 1u 10u\n.dc vcc 5 5.2 0.1\n.end\n"
+            ))
+            .unwrap();
+            for r in run(&n).unwrap() {
+                let t = r.table();
+                let v = |n: &str| t.column(&format!("v({n})")).unwrap();
+                assert!(v(high).iter().all(|v| *v > 4.0), "{hint}: {t:?}");
+                assert!(v(low).iter().all(|v| *v < 0.3), "{hint}: {t:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nodeset_does_not_change_a_unique_answer() {
+        let src = "t\nV1 in 0 5\nR1 in a 1k\nD1 a 0 dm\n.model dm D(RS=1)\n";
+        let want = op(&format!("{src}.op\n.end\n")).unwrap();
+        for hint in ["v(a)=0.6", "v(a)=-3", "v(in)=1"] {
+            let got = op(&format!("{src}.nodeset {hint}\n.op\n.end\n")).unwrap();
+            for (k, v) in &want.voltages {
+                assert!((got.voltages[k] - v).abs() < 1e-11, "{hint} {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn device_initial_conditions_pick_a_latch_state_with_uic() {
+        // No capacitors: the state is decided by where Newton-Raphson
+        // starts, which is each transistor's ic=.
+        for (ic1, ic2, high) in [
+            ("ic=0,5", "ic=0.7,0.1", "c1"),
+            ("ic=0.7,0.1", "ic=0,5", "c2"),
+        ] {
+            let src = LATCH
+                .replace("0 qn\nQ2", &format!("0 qn {ic1}\nQ2"))
+                .replace("0 qn\n.model", &format!("0 qn {ic2}\n.model"));
+            let w = tran_ok(&format!("{src}.tran 1u 10u uic\n.end\n"));
+            assert!(w.voltages[high].iter().all(|v| *v > 4.0), "{ic1}: {w:?}");
+        }
+    }
+
+    #[test]
+    fn tstart_drops_what_comes_before_it() {
+        let src = "t\nV1 in 0 SIN(0 1 1k)\nR1 in out 1k\nC1 out 0 100n\n";
+        let w = tran_ok(&format!("{src}.tran 5u 3m 1.1m 5u\n.end\n"));
+        let full = tran_ok(&format!("{src}.tran 5u 3m 0 5u\n.end\n"));
+        assert_eq!(w.time[0], 1.1e-3);
+        assert_eq!(*w.time.last().unwrap(), 3e-3);
+        for (name, v) in w.voltages.iter().chain(&w.currents) {
+            assert_eq!(v.len(), w.time.len(), "{name}");
+        }
+        // The rest of the run is the same, sample for sample.
+        let skip = full.time.len() - w.time.len() + 1;
+        assert_eq!(w.time[1..], full.time[skip..]);
+        assert_eq!(w.voltages["out"][1..], full.voltages["out"][skip..]);
+        let want = (2.0 * std::f64::consts::PI * 1e3 * 1.1e-3).sin();
+        assert!((w.voltages["in"][0] - want).abs() < 1e-4);
+        // A tstart that is a sample already starts there.
+        let w = tran_ok("t\nV1 a 0 PULSE(0 1 0.5m 1u 1u 1)\nR1 a 0 1k\n.tran 10u 1m 0.5m\n.end\n");
+        assert_eq!((w.time[0], w.voltages["a"][0]), (0.5e-3, 0.0));
+    }
+
+    #[test]
+    fn sawtooth_jumps_at_every_repeat() {
+        // The wrap is a jump in the source's value at a breakpoint.
+        let w = tran_ok(
+            "t\nV1 in 0 PWL(0 0 10u 1) r=0\nR1 in out 1k\nC1 out 0 1n\n.tran 0.1u 45u\n.end\n",
+        );
+        for (t, v) in w.time.iter().zip(&w.voltages["in"]) {
+            let phase = (t / 10e-6).fract();
+            if (0.001..0.999).contains(&phase) {
+                assert!((v - phase).abs() < 1e-9, "t={t:e}: {v}");
+            }
+        }
+        assert!(w.time.len() < 3000, "{} points", w.time.len());
+    }
+
+    #[test]
+    fn dc_sweep_of_a_resistor() {
+        let s = dc(
+            "t\nV1 in 0 10\nR1 in mid 1k\nR2 mid 0 1k\n.dc R2 1k 9k 4k\n.end\n",
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            (s.source.as_str(), s.scale_name().as_str()),
+            ("r2", "res-sweep")
+        );
+        for (r, v) in s.values.iter().zip(&s.voltages["mid"]) {
+            assert!((v - 10.0 * r / (r + 1e3)).abs() < 1e-12, "{r}: {v}");
+        }
+        // Through zero: refused at the resistor's line, like any zero.
+        let e = dc(
+            "t\nV1 in 0 10\nR1 in 0 1k\n.dc R1 -1k 1k 1k\n.end\n",
+            &Options::default(),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("zero resistance"), "{e}");
+    }
+
+    #[test]
+    fn nested_dc_sweep_repeats_the_inner_one() {
+        let s = dc(
+            "t\nV1 a 0 7\nR1 a b 1k\nI1 0 b 7m\nR2 b 0 1k\n.dc V1 0 2 1 I1 1m 2m 1m\n.end\n",
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(s.source, "v1");
+        assert_eq!(s.values, [0.0, 1.0, 2.0, 0.0, 1.0, 2.0]);
+        let want = [0.5, 1.0, 1.5, 1.0, 1.5, 2.0];
+        for (v, want) in s.voltages["b"].iter().zip(want) {
+            assert!((v - want).abs() < 1e-12, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn ac_linear_sweep_from_zero() {
+        let s = ac("t\nV1 in 0 AC 1\nR1 in out 1k\nC1 out 0 1u\n.ac lin 3 0 200\n.end\n").unwrap();
+        assert_eq!(s.freq, [0.0, 100.0, 200.0]);
+        assert!((s.voltages["out"][0] - 1.0).norm() < 1e-15);
     }
 
     #[test]

@@ -1,0 +1,272 @@
+//! Node voltages set by the netlist: `.nodeset`, `.ic`, and the start of a
+//! transient run from initial conditions (`uic`).
+//!
+//! - `.nodeset v(n)=x` is a hint for every operating point of a nonlinear
+//!   circuit (`.op`, `.ac`, `.tran`, and each point of `.dc` that is solved
+//!   from scratch). The circuit is first solved with those nodes held at
+//!   their voltages; then the hold is released and Newton-Raphson goes on
+//!   from there. The answer passes the same convergence test as without
+//!   the hint, which only decides where the iteration starts: it matters
+//!   for circuits with several operating points. If the held circuit can't
+//!   be solved, that is an error, rather than an answer that may be another
+//!   operating point than the one the hint asked for.
+//! - `.ic v(n)=x` holds the node during a transient run's own operating
+//!   point, and lets it go at t = 0. Other analyses don't use it, as in
+//!   ngspice. A node that can't be held there (one that a voltage source or
+//!   an inductor ties to another voltage) is an error.
+//! - With `uic` there is no operating point. The run starts from the state
+//!   the initial conditions give: each capacitor's voltage and inductor's
+//!   current is its `ic=`, or else follows from the `.ic` voltages, which
+//!   are 0 where not given. `.nodeset` is not used.
+//!
+//! Releasing held nodes, or starting from given states, makes the rest of
+//! the circuit jump at t = 0. [`release`] finds the solution just after:
+//! the one where every state still has its value and every other unknown
+//! satisfies the circuit's equations.
+
+use crate::circuit::Circuit;
+use crate::newton::{self, NewtonError};
+use crate::{dc_newton, dc_start, Options, SimError};
+use spice_devices::{DcMode, History, Lin, Method, Step, Tran};
+
+/// The conductance that holds a node at its voltage, S (ngspice's).
+const HOLD_G: f64 = 1e10;
+/// How far a held node may be from its voltage, relative (to at least 1 V).
+/// With [`HOLD_G`] that is 10 kA for 1 V: more means that something else
+/// fixes the node's voltage.
+const HOLD_RELTOL: f64 = 1e-6;
+/// The length of the step in [`release`], relative to the run's largest
+/// step: short enough that no state moves by an amount that matters to the
+/// run, long enough that rounding doesn't drown a capacitor's current
+/// (`C / h` times the change of its voltage).
+const RELEASE_STEP_REL: f64 = 1e-6;
+
+/// A node voltage from an `.ic` or `.nodeset` card.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Hold {
+    /// The node's unknown index.
+    pub node: usize,
+    pub volts: f64,
+    /// The card's line.
+    pub line: usize,
+}
+
+impl Hold {
+    fn stamp(&self, out: &mut Vec<Lin>) {
+        out.push(Lin::G {
+            a: Some(self.node),
+            b: None,
+            g: HOLD_G,
+        });
+        out.push(Lin::I {
+            from: None,
+            to: Some(self.node),
+            amps: HOLD_G * self.volts,
+        });
+    }
+}
+
+/// One DC Newton solve from scratch, following the `.nodeset` voltages: the
+/// solution and the evaluation points. `lin` is the circuit's linear part;
+/// `context` and `analysis` are as in [`dc_newton`].
+pub(crate) fn dc_from_scratch(
+    c: &Circuit,
+    lin: &[Lin],
+    options: &Options,
+    context: &str,
+    analysis: &str,
+) -> Result<(Vec<f64>, Vec<f64>), SimError> {
+    let mut x = vec![0.0; c.u.len()];
+    let mut eval = dc_start(c);
+    // A linear circuit has one answer, which takes no guess.
+    if !c.nodesets.is_empty() && !c.nonlinear.is_empty() {
+        let mut held = lin.to_vec();
+        for h in &c.nodesets {
+            h.stamp(&mut held);
+        }
+        dc_newton(
+            c,
+            &held,
+            &mut x,
+            &mut eval,
+            options,
+            &format!("{context} with the .nodeset voltages held"),
+            &format!("{analysis} with the .nodeset voltages held"),
+        )?;
+    }
+    dc_newton(c, lin, &mut x, &mut eval, options, context, analysis)?;
+    Ok((x, eval))
+}
+
+/// Where a transient run starts.
+pub(crate) struct Start {
+    /// The solution at t = 0, and the nonlinear devices' evaluation points.
+    pub x: Vec<f64>,
+    pub eval: Vec<f64>,
+    /// The solution to report at t = 0, where that is another one: with
+    /// `.ic`, the operating point with the nodes still held, as ngspice
+    /// reports it.
+    pub reported: Option<Vec<f64>>,
+}
+
+/// The start of a transient run: its operating point, with any `.ic` nodes
+/// held and then released, or with `uic` the initial conditions. `h_max` is
+/// the run's largest step.
+pub(crate) fn start(
+    c: &Circuit,
+    options: &Options,
+    tran: Tran,
+    h_max: f64,
+    uic: bool,
+) -> Result<Start, SimError> {
+    if uic && c.u.len() > 0 {
+        return from_initial_conditions(c, options, tran, h_max);
+    }
+    if c.ics.is_empty() {
+        let (x, eval) = crate::dc_solution(c, options, DcMode::TranOp)?;
+        return Ok(Start {
+            x,
+            eval,
+            reported: None,
+        });
+    }
+    let mut lin = c.dc_stamps(DcMode::TranOp)?;
+    for h in &c.ics {
+        h.stamp(&mut lin);
+    }
+    let (held, eval) = dc_from_scratch(
+        c,
+        &lin,
+        options,
+        "in the operating point with the .ic voltages held",
+        "op with the .ic voltages held",
+    )?;
+    for h in &c.ics {
+        let v = held[h.node];
+        if (v - h.volts).abs() > HOLD_RELTOL * h.volts.abs().max(1.0) {
+            let name = c.u.describe(h.node);
+            return Err(SimError::Netlist {
+                line: h.line,
+                message: format!(
+                    ".ic can't hold {name} at {:e} V: a voltage source or an inductor ties it \
+                     to another voltage ({v:e} V)",
+                    h.volts
+                ),
+            });
+        }
+    }
+    let mut hist = vec![History::default(); c.states.len()];
+    for (d, slot) in c.devices.iter().zip(&c.slots) {
+        if let Some(r) = d.reactive() {
+            r.tran_init(&held, &mut hist[slot.states.clone()]);
+        }
+    }
+    for (d, slot, states) in c.nonlinear() {
+        d.accept(&eval[slot], &mut hist[states]);
+    }
+    let (x, eval) = release(c, options, tran, h_max, hist, &held, &eval)?;
+    Ok(Start {
+        x,
+        eval,
+        reported: Some(held),
+    })
+}
+
+/// The start of a transient run with `uic`.
+fn from_initial_conditions(
+    c: &Circuit,
+    options: &Options,
+    tran: Tran,
+    h_max: f64,
+) -> Result<Start, SimError> {
+    let mut x = vec![0.0; c.u.len()];
+    for h in &c.ics {
+        x[h.node] = h.volts;
+    }
+    for d in &c.devices {
+        d.uic_unknowns(&mut x);
+    }
+    let mut hist = vec![History::default(); c.states.len()];
+    for (d, slot) in c.devices.iter().zip(&c.slots) {
+        if let Some(r) = d.reactive() {
+            r.uic_init(&x, &mut hist[slot.states.clone()]);
+        }
+    }
+    let mut eval = vec![0.0; c.eval_len];
+    for (d, slot, states) in c.nonlinear() {
+        d.uic_start(&x, &hist[states.clone()], &mut eval[slot.clone()]);
+        d.accept(&eval[slot], &mut hist[states]);
+    }
+    let (x, eval) = release(c, options, tran, h_max, hist, &x, &eval)?;
+    Ok(Start {
+        x,
+        eval,
+        reported: None,
+    })
+}
+
+/// The solution just after t = 0, with every state at its value in `hist`:
+/// a backward Euler step at t = 0 too short for any state to move, in which
+/// a capacitor is a voltage source in all but name, and an inductor a
+/// current source.
+///
+/// Where the states contradict each other or a source, as when a discharged
+/// capacitor sits across a voltage source, they jump in that step, with a
+/// current (or voltage) impulse that has no meaningful height. So a second
+/// step is taken from where the first one ends. It has nothing left to
+/// jump, and gives the values after the impulse.
+///
+/// Newton-Raphson starts from guess `x` and evaluation points `eval`; if
+/// that fails, from scratch.
+fn release(
+    c: &Circuit,
+    options: &Options,
+    tran: Tran,
+    h_max: f64,
+    mut hist: Vec<History>,
+    x: &[f64],
+    eval: &[f64],
+) -> Result<(Vec<f64>, Vec<f64>), SimError> {
+    let step = Step {
+        tran,
+        t: 0.0,
+        h: RELEASE_STEP_REL * h_max,
+        method: Method::BackwardEuler,
+    };
+    let params = newton::Params {
+        max_iterations: options.dc_max_iterations,
+        context: "in the initial solution of the transient analysis",
+        dc_hint: false,
+        damping: true,
+    };
+    let solve = |hist: &[History], x: &[f64], eval: &[f64]| {
+        let mut lin = Vec::with_capacity(c.devices.len() + hist.len());
+        for (d, slot) in c.devices.iter().zip(&c.slots) {
+            d.tran_linear(&step, &hist[slot.states.clone()], &mut lin)?;
+        }
+        let solve_from = |mut x: Vec<f64>, mut eval: Vec<f64>| {
+            newton::solve(c, &lin, &mut x, &mut eval, &params).map(|_| (x, eval))
+        };
+        solve_from(x.to_vec(), eval.to_vec())
+            .or_else(|_| solve_from(vec![0.0; c.u.len()], dc_start(c)))
+            .map_err(|e| match e {
+                NewtonError::Solve(e) => e,
+                NewtonError::NoConvergence { iterations, detail } => SimError::NoConvergence {
+                    analysis: "tran at t=0".into(),
+                    detail: format!(
+                        "Newton-Raphson did not converge in {iterations} iterations; {detail}"
+                    ),
+                },
+            })
+    };
+    let (x, eval) = solve(&hist, x, eval)?;
+    for (d, slot) in c.devices.iter().zip(&c.slots) {
+        if let Some(r) = d.reactive() {
+            r.tran_accept(&x, &step, &mut hist[slot.states.clone()]);
+        }
+    }
+    for (d, slot, states) in c.nonlinear() {
+        d.accept(&eval[slot], &mut hist[states]);
+    }
+    solve(&hist, &x, &eval)
+}

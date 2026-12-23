@@ -1,9 +1,11 @@
-//! `Vxxx n+ n- [DC] v [AC mag [phase]] [PULSE(...) | SIN(...)]`: an
+//! `Vxxx n+ n- [DC] v [AC mag [phase]] [time function]`: an
 //! independent voltage source.
 //!
 //! Supported input: two nodes and a source specification (DC value, AC
-//! magnitude and phase in degrees, and one of `PULSE(v1 v2 [td [tr [tf [pw
-//! [per]]]]])` or `SIN(vo va [freq [td [theta [phase]]]])`). It holds
+//! magnitude and phase in degrees, and a time function: one of `PULSE(v1 v2
+//! [td [tr [tf [pw [per]]]]])`, `SIN(vo va [freq [td [theta [phase]]]])`,
+//! `EXP(v1 v2 [td1 [tau1 [td2 [tau2]]]])`, `SFFM(vo va [fc [mdi [fs]]])` or
+//! `PWL(t1 v1 [t2 v2 ...]) [r=time] [td=delay]`). It holds
 //! `v(n+) - v(n-)` at its value; its current is a branch unknown, reported
 //! as `i(vxxx)` (negative when the source delivers power, as in ngspice).
 //!
@@ -11,7 +13,8 @@
 //!   does), or 0. A transient run's own operating point uses the time
 //!   function at t = 0 even when there is a DC value, also as in ngspice.
 //! - AC: its `AC` phasor (0 without one).
-//! - Transient: its time function, with ngspice's defaults; every corner
+//! - Transient: its time function, with ngspice's defaults (standard
+//!   SPICE's for SFFM; see the `waveform` module); every corner
 //!   is a breakpoint. A negative delay is refused.
 
 use crate::waveform::{dc_mode_value, phasor, Wave};

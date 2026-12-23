@@ -1,7 +1,9 @@
-//! `Cxxx n1 n2 value`: a linear capacitor.
+//! `Cxxx n1 n2 value [ic=volts]`: a linear capacitor.
 //!
-//! Supported input: two nodes and a capacitance. No model, parameters,
-//! flags or initial condition.
+//! Supported input: two nodes, a capacitance and an initial voltage. No
+//! model, other parameters or flags. As in SPICE, `ic=` is used only by a
+//! transient run with `uic`; without it the run starts from the operating
+//! point.
 //!
 //! - DC: an open circuit (no stamps).
 //! - AC: a susceptance `jωC`.
@@ -21,6 +23,8 @@ pub struct Capacitor {
     a: Node,
     b: Node,
     farads: f64,
+    /// `ic=`, V.
+    ic: Option<f64>,
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
@@ -29,6 +33,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         a: b.node(&e.card.nodes[0]),
         b: b.node(&e.card.nodes[1]),
         farads: e.card.values[0],
+        ic: e.card.ic.first().copied(),
     }))
 }
 
@@ -107,6 +112,13 @@ impl Reactive for Capacitor {
 
     fn state(&self, _j: usize, x: &[f64]) -> f64 {
         voltage(x, self.a, self.b)
+    }
+
+    fn uic_init(&self, x: &[f64], hist: &mut [History]) {
+        hist[0] = History {
+            y: self.ic.unwrap_or_else(|| self.state(0, x)),
+            dy: 0.0,
+        };
     }
 
     fn tran_accept(&self, x: &[f64], step: &Step, hist: &mut [History]) {

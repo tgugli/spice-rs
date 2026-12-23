@@ -1,8 +1,9 @@
-//! `Dxxx anode cathode model` with `.model name D(IS= N= RS=)`: a junction
+//! `Dxxx anode cathode model [ic=vd]` with `.model name D(IS= N= RS=)`: a junction
 //! diode.
 //!
-//! Supported input: two nodes and a model name; no area, parameters or
-//! flags. The model takes `IS` (saturation current, A, default 1e-14,
+//! Supported input: two nodes, a model name and `ic=`, the junction voltage
+//! a transient run with `uic` starts from (unused otherwise, as in SPICE);
+//! no area, other parameters or flags. The model takes `IS` (saturation current, A, default 1e-14,
 //! positive), `N` (emission coefficient, default 1, positive) and `RS`
 //! (series resistance, ohms, default 0, not negative); any other model
 //! parameter is refused.
@@ -23,7 +24,7 @@
 //! - Transient: as at DC, at each time point, starting from the last
 //!   accepted point. No charge storage yet.
 
-use crate::device::{pnjlim, reject_extras, voltage};
+use crate::device::{at_terminal, pnjlim, reject_extras, voltage};
 use crate::{
     ac, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Reactive, Step,
     Tran, Unknowns,
@@ -166,6 +167,8 @@ pub struct DiodeDevice {
     model: Diode,
     /// Series resistance, ohms; 0 for none.
     rs: f64,
+    /// `ic=`, V.
+    ic: Option<f64>,
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
@@ -192,6 +195,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         cathode: b.node(&e.card.nodes[1]),
         model: Diode { is: p.is, n: p.n },
         rs: p.rs,
+        ic: e.card.ic.first().copied(),
     }))
 }
 
@@ -261,6 +265,10 @@ impl Device for DiodeDevice {
     fn reactive(&self) -> Option<&dyn Reactive> {
         None
     }
+
+    fn uic_unknowns(&self, x: &mut [f64]) {
+        at_terminal(x, self.junction, self.anode);
+    }
 }
 
 impl Nonlinear for DiodeDevice {
@@ -274,6 +282,13 @@ impl Nonlinear for DiodeDevice {
 
     fn eval_from(&self, x: &[f64], _hist: &[History], eval: &mut [f64]) {
         eval[0] = self.vj(x);
+    }
+
+    fn uic_start(&self, x: &[f64], hist: &[History], eval: &mut [f64]) {
+        self.eval_from(x, hist, eval);
+        if let Some(vd) = self.ic {
+            eval[0] = vd;
+        }
     }
 
     fn limit(&self, x: &[f64], eval: &mut [f64]) -> bool {
@@ -427,5 +442,29 @@ mod tests {
                 "{body}: {e}"
             );
         }
+    }
+
+    #[test]
+    fn uic_starts_from_ic_then_from_the_initial_solution() {
+        // Terminals at va = 0.4, vk = 0.1, internal nodes at their terminals.
+        let start = |line: &str| {
+            let b = crate::testing::bench(line);
+            let mut x = vec![0.0; b.n];
+            x[..3].copy_from_slice(&[0.4, 0.1, 9.0]);
+            b.devices[0].uic_unknowns(&mut x);
+            let nl = b.devices[0].nonlinear().unwrap();
+            let mut eval = vec![0.0; nl.eval_points()];
+            nl.uic_start(&x, &[], &mut eval);
+            eval
+        };
+        let close = |a: Vec<f64>, b: &[f64]| {
+            assert_eq!(a.len(), b.len());
+            assert!(
+                a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-12),
+                "{a:?} {b:?}"
+            );
+        };
+        close(start("D1 a k dm\nR1 z 0 1\n.model dm D(RS=1)"), &[0.3]);
+        close(start("D1 a k dm ic=0.6\nR1 z 0 1\n.model dm D"), &[0.6]);
     }
 }

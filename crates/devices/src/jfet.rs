@@ -1,10 +1,11 @@
-//! `Jxxx d g s model [area]` with `.model name NJF(...)` or `PJF(...)`: a
+//! `Jxxx d g s model [area] [ic=vds[,vgs]]` with `.model name NJF(...)` or `PJF(...)`: a
 //! junction field-effect transistor, ngspice's level 1 JFET (the Shichman
 //! and Hodges model with the Sydney University doping-tail extension).
 //!
-//! Supported input: three nodes, a model name and an optional area factor
+//! Supported input: three nodes, a model name, an optional area factor
 //! (default 1, positive), which scales `BETA`, `IS` and the conductances of
-//! `RD` and `RS`. No other values, parameters or flags.
+//! `RD` and `RS`, and `ic=`, the voltages a transient run with `uic` starts
+//! from (unused otherwise, as in SPICE). No other values, parameters or flags.
 //!
 //! The model takes, with ngspice's defaults:
 //!
@@ -51,7 +52,7 @@
 //! - Transient: as at DC, at each time point, starting from the last
 //!   accepted point. No charge storage yet.
 
-use crate::device::{pnjlim, reject_extras, voltage};
+use crate::device::{at_terminal, pnjlim, reject_extras, voltage};
 use crate::{
     ac, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, Nonlinear,
     Reactive, Step, Tran, Unknowns, GMIN,
@@ -378,6 +379,8 @@ pub struct JfetDevice {
     gdpr: f64,
     /// Conductance of `RS` (times area), S; 0 for none.
     gspr: f64,
+    /// `ic=`: vds, vgs, V, as many as are given.
+    ic: Vec<f64>,
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
@@ -417,6 +420,7 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         fet: Jfet::new(&jm, area),
         gdpr: conductance(jm.rd),
         gspr: conductance(jm.rs),
+        ic: e.card.ic.clone(),
     }))
 }
 
@@ -529,6 +533,11 @@ impl Device for JfetDevice {
     fn reactive(&self) -> Option<&dyn Reactive> {
         None
     }
+
+    fn uic_unknowns(&self, x: &mut [f64]) {
+        at_terminal(x, self.dp, self.drain);
+        at_terminal(x, self.sp, self.source);
+    }
 }
 
 impl Nonlinear for JfetDevice {
@@ -545,6 +554,20 @@ impl Nonlinear for JfetDevice {
 
     fn eval_from(&self, x: &[f64], _hist: &[History], eval: &mut [f64]) {
         (eval[0], eval[1]) = self.vgs_vgd(x);
+    }
+
+    fn uic_start(&self, x: &[f64], hist: &[History], eval: &mut [f64]) {
+        self.eval_from(x, hist, eval);
+        // ic= gives vds and vgs as they are in the circuit; what it leaves
+        // out comes from the initial solution.
+        let mut vds = eval[0] - eval[1];
+        if let Some(v) = self.ic.first() {
+            vds = self.p * v;
+        }
+        if let Some(vgs) = self.ic.get(1) {
+            eval[0] = self.p * vgs;
+        }
+        eval[1] = eval[0] - vds;
     }
 
     fn limit(&self, x: &[f64], eval: &mut [f64]) -> bool {
@@ -949,5 +972,34 @@ mod tests {
         let mut eval = [-1.0, -11.0];
         assert!(!nl.limit(&[10.0, -1.0 + 1e-3], &mut eval));
         assert_eq!(eval, [-1.0 + 1e-3, -11.0 + 1e-3]);
+    }
+
+    #[test]
+    fn uic_starts_from_ic_then_from_the_initial_solution() {
+        // Terminals at vd = 3, vg = -1, vs = 0.5, internal nodes at their terminals.
+        let start = |line: &str| {
+            let b = crate::testing::bench(line);
+            let mut x = vec![0.0; b.n];
+            x[..3].copy_from_slice(&[3.0, -1.0, 0.5]);
+            b.devices[0].uic_unknowns(&mut x);
+            let nl = b.devices[0].nonlinear().unwrap();
+            let mut eval = vec![0.0; nl.eval_points()];
+            nl.uic_start(&x, &[], &mut eval);
+            eval
+        };
+        let close = |a: Vec<f64>, b: &[f64]| {
+            assert_eq!(a.len(), b.len());
+            assert!(
+                a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-12),
+                "{a:?} {b:?}"
+            );
+        };
+        close(
+            start("J1 d g s jm\n.model jm NJF(RD=1 RS=1)"),
+            &[-1.5, -4.0],
+        );
+        close(start("J1 d g s jm ic=5\n.model jm NJF"), &[-1.5, -6.5]);
+        close(start("J1 d g s jm ic=5,-1\n.model jm NJF"), &[-1.0, -6.0]);
+        close(start("J1 d g s jm ic=-5,1\n.model jm PJF"), &[-1.0, -6.0]);
     }
 }

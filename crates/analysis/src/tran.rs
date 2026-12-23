@@ -2,7 +2,9 @@
 //!
 //! The run starts from its own operating point, computed in DC mode
 //! [`spice_devices::DcMode::TranOp`] (ngspice's MODETRANOP: every input at
-//! its value at t = 0), and steps to `tstop`, which it hits exactly. Each
+//! its value at t = 0), or from initial conditions (see the `initial`
+//! module), and steps to `tstop`, which it hits exactly. With `tstart`, the
+//! run still starts at 0, but the result starts at `tstart`. Each
 //! step has every device stamp its companion model for the step
 //! ([`spice_devices::Device::tran_linear`]) and solves the resulting
 //! circuit with Newton-Raphson, as at the operating point but without node
@@ -46,7 +48,8 @@
 //!   the change in time; that step is accepted without the interpolation
 //!   check (a switched signal jumps across it), and its end point starts a
 //!   new segment, as a breakpoint does.
-//! - Steps never exceed `tmax` (default `min(tstep, tstop / 50)`, as ngspice).
+//! - Steps never exceed `tmax` (default `min(tstep, (tstop - tstart) / 50)`,
+//!   as ngspice).
 //! - A time point where Newton-Raphson doesn't converge is retried with an
 //!   eighth of the step. A step that would fall below `1e-11 tmax` (ngspice's
 //!   minimum), for either reason, ends the run with
@@ -54,6 +57,7 @@
 //!   loosened to get past it.
 
 use crate::circuit::Circuit;
+use crate::initial::Start;
 use crate::newton::{self, NewtonError};
 use crate::{Options, SimError, Waveform};
 use spice_devices::{History, Method, Quantity, Step, Tran};
@@ -148,6 +152,29 @@ struct Snapshot {
     len: usize,
 }
 
+/// Drop the samples before `tstart`, which is before the last one, and
+/// start with a sample at `tstart` itself. That one is read off the line
+/// between its neighbours, which is as accurate as the step control keeps
+/// every line between two samples.
+fn start_at(tstart: f64, time: &mut Vec<f64>, columns: &mut [Vec<f64>]) {
+    let first = time.partition_point(|&t| t < tstart);
+    if time[first] == tstart {
+        time.drain(..first);
+        for v in columns {
+            v.drain(..first);
+        }
+        return;
+    }
+    let before = first - 1;
+    let w = (tstart - time[before]) / (time[first] - time[before]);
+    for v in columns {
+        v[before] += w * (v[first] - v[before]);
+        v.drain(..before);
+    }
+    time[before] = tstart;
+    time.drain(..before);
+}
+
 fn tran_error(t: f64, detail: String) -> SimError {
     SimError::NoConvergence {
         analysis: format!("tran at t={t:e}"),
@@ -155,32 +182,36 @@ fn tran_error(t: f64, detail: String) -> SimError {
     }
 }
 
-/// The transient run of `c` from operating point `x_op`, where the
-/// nonlinear devices' evaluation points are `eval_op`.
+/// The largest step of a run: `tmax`, or ngspice's default.
+pub(crate) fn largest_step(tran: &Tran, tstart: f64, tmax: Option<f64>) -> f64 {
+    tmax.unwrap_or(tran.tstep.min((tran.tstop - tstart) / 50.0))
+}
+
+/// The transient run of `c` from `start`, with steps of at most `h_max`,
+/// reported from `tstart` on.
 pub(crate) fn run(
     c: &Circuit,
-    x_op: &[f64],
-    eval_op: &[f64],
-    tstep: f64,
-    tstop: f64,
-    tmax: Option<f64>,
+    start: &Start,
+    tran: Tran,
+    tstart: f64,
+    h_max: f64,
     options: &Options,
 ) -> Result<Waveform, SimError> {
+    let Tran { tstep, tstop } = tran;
+    let (x_op, eval_op) = (&start.x[..], &start.eval[..]);
     if c.u.len() == 0 {
         // Nothing but ground: nothing to report, as for an operating point.
         return Ok(Waveform {
-            time: vec![0.0, tstop],
+            time: vec![tstart, tstop],
             ..Waveform::default()
         });
     }
-    let tran = Tran { tstep, tstop };
     let mut breaks: Vec<f64> = Vec::new();
     for d in &c.devices {
         breaks.extend(d.breakpoints(&tran)?);
     }
     breaks.push(tstop);
     breaks.sort_by(f64::total_cmp);
-    let h_max = tmax.unwrap_or(tstep.min(tstop / 50.0));
     let h_min = MIN_STEP_REL * h_max;
     // Corners too close together to step between are one corner: after a
     // breakpoint the first step is a tenth of the gap to the next, which must
@@ -211,7 +242,8 @@ pub(crate) fn run(
         .chain(c.u.branches.iter().map(|&(_, k)| k))
         .collect();
     let mut time = vec![0.0];
-    let mut columns: Vec<Vec<f64>> = reported_at.iter().map(|&k| vec![x_op[k]]).collect();
+    let x_first = start.reported.as_deref().unwrap_or(x_op);
+    let mut columns: Vec<Vec<f64>> = reported_at.iter().map(|&k| vec![x_first[k]]).collect();
 
     let mut t = 0.0;
     let mut x = x_op.to_vec();
@@ -493,6 +525,9 @@ pub(crate) fn run(
                 seg_x.remove(0);
             }
         }
+    }
+    if tstart > 0.0 {
+        start_at(tstart, &mut time, &mut columns);
     }
     let mut columns = columns.into_iter();
     let voltages: BTreeMap<String, Vec<f64>> =
