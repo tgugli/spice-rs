@@ -165,47 +165,48 @@ fn residual(c: &Circuit, lin: &[Lin], x: &[f64], charges: Charges) -> Residual {
     r
 }
 
-/// How much each unknown moves when every unknown moves by one relative
-/// unit, from the same for the equations (`rounding`, a residual's); only
-/// the branch currents' values mean anything.
+/// The circuit linearized at `eval`, transposed: its solution for an output
+/// at one unknown is how far that unknown moves per unit in each equation.
+fn adjoint(c: &Circuit, lin: &[Lin], eval: &[f64], charges: Charges) -> System {
+    let mut sys = System::new(c.u.len());
+    let mut ends = Vec::new();
+    for l in lin {
+        l.stamp(&mut sys);
+        ends.push(sys.term_count());
+    }
+    for (d, slot, states) in c.nonlinear() {
+        d.load(&mut sys, &eval[slot.clone()]);
+        if let (Some((step, hist)), false) = (charges, states.is_empty()) {
+            d.load_charges(&mut sys, &eval[slot], step, &hist[states]);
+        }
+        ends.push(sys.term_count());
+    }
+    sys.transposed(&ends)
+}
+
+/// Whether rounding explains every one of `updates`, `(unknown, size)`.
 ///
-/// A branch current is what is left of the other currents at its nodes. When
-/// those are large and cancel, as the capacitors' on a driven node do in a
-/// short step, rounding moves it by more than its own size says, and moves
-/// every branch current that flows on from there with it. So branches joined
-/// end to end all move by the most that any of their nodes' equations do.
-/// The residual test still holds each equation to its own rounding.
-fn branch_rounding(lin: &[Lin], rounding: &[f64]) -> Vec<f64> {
-    // Each unknown's parent in its group's tree; a root is its own.
-    let mut parent: Vec<usize> = (0..rounding.len()).collect();
-    fn root(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
-    }
-    // Branch rows' own values are voltages, so only nodes' count.
-    let mut most = rounding.to_vec();
-    let branches = || {
-        lin.iter().filter_map(|l| match *l {
-            Lin::Branch { pos, neg, k, .. } => Some((pos, neg, k)),
-            _ => None,
-        })
-    };
-    for (_, _, k) in branches() {
-        most[k] = 0.0;
-    }
-    for (pos, neg, k) in branches() {
-        for i in [pos, neg].into_iter().flatten() {
-            let (a, b) = (root(&mut parent, i), root(&mut parent, k));
-            parent[b] = a;
-            most[a] = most[a].max(most[b]);
-        }
-    }
-    (0..rounding.len())
-        .map(|i| most[root(&mut parent, i)])
-        .collect()
+/// Rounding leaves each equation off by up to [`ROUNDING`] times its
+/// `rounding` (a residual's), and the inverse of the matrix carries that to
+/// the unknowns. A source's current shows it most: it is what is left of the
+/// other currents at its nodes, and when those are large and cancel, as the
+/// capacitors' on a driven node do in a short step, it moves by more than
+/// its own size says. So does whatever that current controls.
+fn only_rounding(
+    updates: &[(usize, f64)],
+    rounding: &[f64],
+    mut adjoint: System,
+    solver: LinearSolver,
+) -> bool {
+    updates.iter().all(|&(i, size)| {
+        adjoint.clear_rhs();
+        adjoint.add_rhs(Some(i), 1.0);
+        let Ok(row) = spice_mna::solve_unverified_with_solver(&adjoint, solver) else {
+            return false;
+        };
+        let moves: f64 = row.iter().zip(rounding).map(|(w, r)| w.abs() * r).sum();
+        size <= ROUNDING * moves
+    })
 }
 
 /// How to run one Newton solve.
@@ -284,6 +285,7 @@ pub(crate) fn solve(
 
     let nodes = c.u.node_count();
     let mut last = String::from("no iterations were allowed");
+    let mut last_worst = f64::INFINITY;
     // Whether the evaluation points of this iteration's solve were limited.
     let mut limited = false;
     // The evaluation points each iteration's system was linearized at.
@@ -314,30 +316,30 @@ pub(crate) fn solve(
 
         let res = residual(c, lin, &x_new, charges);
 
-        // The largest update, relative to its tolerance.
-        let largest_update = |rounding: Option<&[f64]>| {
-            let (mut worst, mut worst_at) = (0.0, 0);
-            for i in 0..n {
-                let abs = match rounding {
-                    _ if i < nodes => limits.vntol,
-                    None => limits.abstol,
-                    Some(moves) => limits.abstol + ROUNDING * moves[i],
-                };
-                let tol = limits.reltol * x_new[i].abs().max(x[i].abs()) + abs;
-                let r = (x_new[i] - x[i]).abs() / tol;
-                if r.is_nan() || r > worst {
-                    (worst, worst_at) = (r, i);
-                }
+        // The largest update, relative to its tolerance, and every one that
+        // is over it.
+        let (mut worst, mut worst_at) = (0.0, 0);
+        let mut over = Vec::new();
+        for i in 0..n {
+            let abs = if i < nodes {
+                limits.vntol
+            } else {
+                limits.abstol
+            };
+            let tol = limits.reltol * x_new[i].abs().max(x[i].abs()) + abs;
+            let size = (x_new[i] - x[i]).abs();
+            let r = size / tol;
+            if r.is_nan() || r > worst {
+                (worst, worst_at) = (r, i);
             }
-            (worst, worst_at)
-        };
-        let (mut worst, mut worst_at) = largest_update(None);
-        if worst > 1.0 && worst_at >= nodes {
-            let moves = branch_rounding(lin, &res.rounding);
-            (worst, worst_at) = largest_update(Some(&moves));
+            if r.is_nan() || r > 1.0 {
+                over.push((i, size));
+            }
         }
         // (`damping` is on in DC only.)
-        let update_small = worst <= 1.0 && !(damping && iteration == 1);
+        let mut update_small = worst <= 1.0 && !(damping && iteration == 1);
+        let shrinking = worst < last_worst;
+        last_worst = worst;
         let delta = x_new[worst_at] - x[worst_at];
         x.copy_from_slice(&x_new);
 
@@ -356,6 +358,14 @@ pub(crate) fn solve(
             }
         }
         let balanced = worst_res <= 1.0;
+
+        // Updates that stopped shrinking although every equation holds may
+        // be all rounding, which more iterations don't reduce and a shorter
+        // step makes larger.
+        if !update_small && !shrinking && balanced && !damped && !limited {
+            let adjoint = adjoint(c, lin, &used, charges);
+            update_small = only_rounding(&over, &res.rounding, adjoint, solver);
+        }
 
         if update_small && balanced && !damped && !limited {
             // Accept this iterate only as the fully checked solve of its

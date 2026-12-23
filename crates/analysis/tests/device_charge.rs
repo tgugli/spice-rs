@@ -61,25 +61,34 @@ fn a_guess_deep_in_breakdown_cuts_the_step() {
 
 /// Very wide gates on a source take large charge currents in a short step,
 /// which nearly cancel. Their rounding moves the source's current by more
-/// than its tolerance when it passes through zero, which must not be taken
-/// for a solve that isn't converging: that cuts the step, and a shorter step
-/// makes it worse. So the steps stay near the 3,000 that the limit asks for.
+/// than its tolerance when it passes through zero, and whatever that current
+/// controls with it. It must not be taken for a solve that isn't converging:
+/// that cuts the step, and a shorter step makes it worse. So the steps stay
+/// near the 3,000 that the limit asks for.
 #[test]
 fn rounding_in_a_source_current_does_not_cut_the_step() {
-    let (time, [_, out]) = tran(
-        "VDD vdd 0 1.8\nVIN in 0 PULSE(0 1.8 2p 50p 50p 2n 5n)\n\
-         MP o in vdd vdd pm L=.18u W=2u AD=.9p AS=.9p PD=4.9u PS=4.9u m=5000\n\
-         MN o in 0 0 nm L=.18u W=1u AD=.45p AS=.45p PD=2.9u PS=2.9u m=5000\nCL o 0 25p\n\
-         .model nm NMOS(VTO=0.45 KP=300u GAMMA=0.4 PHI=0.8 LAMBDA=0.1 TOX=4n CGSO=0.3n \
-         CGDO=0.3n CGBO=0.1n CJ=1m CJSW=0.2n MJSW=0.3)\n\
-         .model pm PMOS(VTO=-0.45 KP=100u GAMMA=0.4 PHI=0.8 LAMBDA=0.1 TOX=4n CGSO=0.3n \
-         CGDO=0.3n CGBO=0.1n CJ=1.1m CJSW=0.25n MJSW=0.3)\n.tran 5p .15n 0 .05p",
-        ["in", "o"],
-    );
-    assert!(time.len() < 3200, "{} points", time.len());
-    assert!(
-        out[0] > 1.79 && *out.last().unwrap() < 0.1,
-        "{:?}",
-        out.last()
-    );
+    for probe in [
+        "",
+        "H1 s 0 VIN 1k\nRs s 0 1k\n",
+        "F1 0 s VIN 10\nVs s 0 0\n",
+        "B1 s 0 V=1000*i(VIN)\nRs s 0 1k\n",
+    ] {
+        let (time, [_, out]) = tran(
+            &format!(
+                "VDD vdd 0 1.8\nVIN in 0 PULSE(0 1.8 2p 50p 50p 2n 5n)\n{probe}\
+                 MP o in vdd vdd pm L=.18u W=2u AD=.9p AS=.9p PD=4.9u PS=4.9u m=5000\n\
+                 MN o in 0 0 nm L=.18u W=1u AD=.45p AS=.45p PD=2.9u PS=2.9u m=5000\n\
+                 CL o 0 25p\n\
+                 .model nm NMOS(VTO=0.45 KP=300u GAMMA=0.4 PHI=0.8 LAMBDA=0.1 TOX=4n \
+                 CGSO=0.3n CGDO=0.3n CGBO=0.1n CJ=1m CJSW=0.2n MJSW=0.3)\n\
+                 .model pm PMOS(VTO=-0.45 KP=100u GAMMA=0.4 PHI=0.8 LAMBDA=0.1 TOX=4n \
+                 CGSO=0.3n CGDO=0.3n CGBO=0.1n CJ=1.1m CJSW=0.25n MJSW=0.3)\n\
+                 .tran 5p .15n 0 .05p"
+            ),
+            ["in", "o"],
+        );
+        assert!(time.len() < 3200, "{probe}{} points", time.len());
+        let last = *out.last().unwrap();
+        assert!(out[0] > 1.79 && last < 0.1, "{probe}{last}");
+    }
 }
