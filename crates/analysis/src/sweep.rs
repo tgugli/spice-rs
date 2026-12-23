@@ -78,7 +78,13 @@ impl Target {
                     .get_or_insert_with(Default::default)
                     .dc = Some(value)
             }
-            Target::Resistor(i) => netlist.elements[i].card.values[0] = value,
+            Target::Resistor(i) => {
+                // A resistor sized by its model has no value of its own, but
+                // takes one in place of its size.
+                let values = &mut netlist.elements[i].card.values;
+                values.clear();
+                values.push(value);
+            }
             Target::Temperature => {
                 netlist
                     .options

@@ -6,8 +6,8 @@
 //! module.
 
 use crate::{
-    behavioral, bjt, capacitor, cccs, ccvs, cswitch, diode, inductor, isource, jfet, mosfet,
-    mutual, resistor, vccs, vcvs, vsource, vswitch, Build, Device, DeviceError,
+    behavioral, bjt, capacitor, cccs, ccvs, cswitch, diode, inductor, isource, jfet, ltra, mosfet,
+    mutual, resistor, tline, urc, vccs, vcvs, vsource, vswitch, Build, Device, DeviceError,
 };
 use spice_netlist::{Element, Model};
 
@@ -37,6 +37,9 @@ pub fn builder(letter: char) -> Option<Builder> {
         'j' => jfet::build,
         'm' => mosfet::build,
         'q' => bjt::build,
+        't' => tline::build,
+        'o' => ltra::build,
+        'u' => urc::build,
         _ => return None,
     })
 }
@@ -50,6 +53,10 @@ pub fn model_check(kind: &str) -> Option<ModelCheck> {
         "nmos" | "pmos" => mosfet::check_model,
         "sw" => vswitch::check_model,
         "csw" => cswitch::check_model,
+        "r" => resistor::check_model,
+        "c" => capacitor::check_model,
+        "ltra" => ltra::check_model,
+        "urc" => urc::check_model,
         _ => return None,
     })
 }

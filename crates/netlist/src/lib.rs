@@ -52,7 +52,9 @@ pub const GROUND: &str = "0";
 
 /// The `.model` types the parser accepts, in lowercase. Whether a type is
 /// implemented is up to the devices.
-pub const MODEL_TYPES: &[&str] = &["d", "npn", "pnp", "njf", "pjf", "nmos", "pmos", "sw", "csw"];
+pub const MODEL_TYPES: &[&str] = &[
+    "d", "npn", "pnp", "njf", "pjf", "nmos", "pmos", "sw", "csw", "r", "c", "ltra", "urc",
+];
 
 /// A parsed circuit and its analysis cards.
 #[derive(Debug, Clone, PartialEq)]
@@ -144,7 +146,8 @@ pub struct Card {
     /// Lowercase model name, a key of [`Netlist::models`].
     pub model: Option<String>,
     /// Positional values, in netlist order: the required ones, then any of
-    /// the optional ones given.
+    /// the optional ones given. A resistor or capacitor with a model may
+    /// have none.
     pub values: Vec<f64>,
     /// `key=value` parameters after the values, keys lowercase, in netlist
     /// order. Keys are unique.
@@ -792,8 +795,28 @@ fn parse_element(
     if layout.source {
         card.source = Some(parse_source_spec(c)?);
     }
-    for what in layout.values {
-        card.values.push(c.value(what)?);
+    // The next word, if it names a model (and not a parameter: `rmod=`).
+    let model_next = |c: &Cursor| {
+        c.peek_word()
+            .filter(|w| models.contains_key(*w) && c.toks.get(c.pos + 1) != Some(&Tok::Eq))
+            .map(str::to_owned)
+    };
+    if layout.value_or_model {
+        // (A word that is a number is the value, as in ngspice, even if a
+        // model has that name.)
+        if c.peek_word().is_some_and(is_number) || model_next(c).is_none() {
+            for what in layout.values {
+                card.values.push(c.value(what)?);
+            }
+        }
+        if let Some(model) = model_next(c) {
+            c.pos += 1;
+            card.model = Some(model);
+        }
+    } else {
+        for what in layout.values {
+            card.values.push(c.value(what)?);
+        }
     }
     for what in layout.optional_values {
         match c.peek_word() {
@@ -1582,10 +1605,34 @@ mod tests {
         assert_eq!(c.params, [("l".to_owned(), 2e-6), ("w".to_owned(), 10e-6)]);
         let c = card("J1 d g s jm 2\n.model jm NJF");
         assert_eq!(c.values, [2.0]);
-        for letter in "rclvibdefghkswjmq".chars() {
+        let c = card("T1 a 0 b 0 Z0=50 TD=1n");
+        assert_eq!((c.nodes.len(), c.params.len()), (4, 2));
+        let c = card("O1 a 0 b 0 lm\n.model lm LTRA(R=1)");
+        assert_eq!((c.nodes.len(), c.model.as_deref()), (4, Some("lm")));
+        let c = card("U1 a b 0 um L=1u\n.model um URC");
+        assert_eq!((c.nodes.len(), c.model.as_deref()), (3, Some("um")));
+        for letter in "rclvibdefghkswjmqtou".chars() {
             assert!(layout::layout(letter).is_some(), "{letter}");
         }
-        assert!(layout::layout('t').is_none());
+        assert!(layout::layout('z').is_none());
+    }
+
+    #[test]
+    fn a_resistor_or_capacitor_takes_a_value_or_a_model_or_both() {
+        let models = "\n.model rm R(RSH=1)\n.model 10k R(RSH=1)";
+        for (line, values, model) in [
+            ("R1 a 0 2", &[2.0][..], None),
+            ("R1 a 0 rm L=1u", &[], Some("rm")),
+            ("R1 a 0 2 rm L=1u", &[2.0], Some("rm")),
+            // A number is a value even if a model has that name.
+            ("R1 a 0 10k", &[1e4], None),
+            ("C1 a 0 1p rm=3", &[1e-12], None),
+        ] {
+            let c = card(&format!("{line}{models}"));
+            assert_eq!((c.values.as_slice(), c.model.as_deref()), (values, model));
+        }
+        let e = one("R1 a 0 other").unwrap_err();
+        assert!(e.message.contains("resistance"), "{e}");
     }
 
     #[test]

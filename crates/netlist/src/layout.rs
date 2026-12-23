@@ -25,6 +25,10 @@ pub struct Layout {
     pub refs: &'static [&'static str],
     /// Whether a model name follows the nodes and references.
     pub model: bool,
+    /// Whether a model name may follow the required values, and make them
+    /// optional: `R1 a b 1k`, `R1 a b rmod L=20u` or `R1 a b 1k rmod`. The
+    /// word is a model name when a `.model` has it.
+    pub value_or_model: bool,
     /// What the netlist calls each required value, in order.
     pub values: &'static [&'static str],
     /// What the netlist calls each optional value, in order; each may be
@@ -44,6 +48,7 @@ const fn simple(nodes: &'static [&'static str], value: &'static [&'static str]) 
         optional_node: None,
         refs: &[],
         model: false,
+        value_or_model: false,
         values: value,
         optional_values: &[],
         source: false,
@@ -61,6 +66,7 @@ const fn with_model(
         optional_node: None,
         refs,
         model: true,
+        value_or_model: false,
         values: &[],
         optional_values,
         source: false,
@@ -71,14 +77,25 @@ const fn with_model(
 const TWO: &[&str] = &["node", "node"];
 const FOUR: &[&str] = &["node", "node", "controlling node", "controlling node"];
 
+const PORTS: &[&str] = &[
+    "port 1 node",
+    "port 1 return node",
+    "port 2 node",
+    "port 2 return node",
+];
+
 /// The layout of element letter `letter` (lowercase), or `None` for a letter
 /// the parser doesn't know.
 pub fn layout(letter: char) -> Option<Layout> {
     Some(match letter {
-        'r' => simple(TWO, &["resistance"]),
+        'r' => Layout {
+            value_or_model: true,
+            ..simple(TWO, &["resistance"])
+        },
         // ... [ic=volts]; [ic=amps].
         'c' => Layout {
             initial: 1,
+            value_or_model: true,
             ..simple(TWO, &["capacitance"])
         },
         'l' => Layout {
@@ -132,6 +149,11 @@ pub fn layout(letter: char) -> Option<Layout> {
             optional_node: Some("substrate"),
             ..with_model(&["collector", "base", "emitter"], &[], &["area"])
         },
+        // Txxx a+ a- b+ b- Z0= TD= (or F= NL=); Oxxx a+ a- b+ b- model;
+        // Uxxx n1 n2 nref model L= [N=].
+        't' => simple(PORTS, &[]),
+        'o' => with_model(PORTS, &[], &[]),
+        'u' => with_model(&["node", "node", "reference node"], &[], &[]),
         _ => return None,
     })
 }

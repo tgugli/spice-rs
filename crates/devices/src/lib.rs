@@ -10,7 +10,9 @@
 //!   (S, `.model SW`), [`cswitch`] (W, `.model CSW`), [`jfet`] (J,
 //!   `.model NJF/PJF`), [`mosfet`] (M, `.model NMOS/PMOS`), [`bjt`] (Q,
 //!   `.model NPN/PNP`), [`behavioral`] (B, and the expression forms of E, F,
-//!   G and H).
+//!   G and H), [`tline`] (T), [`ltra`] (O, `.model LTRA`), [`urc`] (U,
+//!   `.model URC`). A resistor and a capacitor can have a model too
+//!   (`.model R`, `.model C`).
 //!
 //! Node arguments are unknown indices, with `None` for ground; branch
 //! arguments are the index of a branch-current unknown.
@@ -40,15 +42,19 @@ pub mod cccs;
 pub mod ccvs;
 pub mod cswitch;
 pub mod jfet;
+mod line;
+pub mod ltra;
 pub mod mosfet;
 pub mod mutual;
+pub mod tline;
+pub mod urc;
 pub mod vccs;
 pub mod vcvs;
 pub mod vswitch;
 
 pub use device::{
-    Ac, Bind, Build, Corner, Dc, DcMode, Device, DeviceError, History, Method, Nonlinear, Quantity,
-    Reactive, Step, Tran, Unknowns,
+    Ac, Bind, Build, Corner, Dc, DcMode, Delayed, Device, DeviceError, History, Method, Nonlinear,
+    Past, Quantity, Reactive, Step, Tran, Unknowns,
 };
 pub use diode::{thermal_voltage, Diode, BOLTZMANN, CHARGE, GMIN, T_NOMINAL};
 pub use temperature::{Temps, ZERO_CELSIUS};

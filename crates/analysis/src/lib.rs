@@ -46,6 +46,7 @@ mod initial;
 mod measure;
 mod newton;
 mod options;
+mod past;
 mod stepping;
 mod sweep;
 mod table;
@@ -286,9 +287,9 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
                 uic,
             } => {
                 let tran = Tran { tstep, tstop };
-                let h_max = tran::largest_step(&tran, tstart, tmax);
+                let h_max = tran::largest_step(&circuit, &tran, tstart, tmax);
                 let start = initial::start(&circuit, options, tran, h_max, uic)?;
-                tran::run(&circuit, &start, tran, tstart, h_max, options).map(AnalysisResult::Tran)
+                tran::run(&circuit, start, tran, tstart, h_max, options).map(AnalysisResult::Tran)
             }
             Analysis::Ac(ref sweep) => {
                 let (x, eval) = dc_solution(&circuit, options, DcMode::Op)?;
@@ -1421,6 +1422,23 @@ mod tests {
                 assert!((v - want).abs() < 3e-4, "{t0:e} + {dt:e}: {v} vs {want}");
             }
         }
+    }
+
+    #[test]
+    fn dc_sweep_of_a_resistor_sized_by_its_model() {
+        // Without a value of its own; the swept one replaces it.
+        let n = spice_netlist::parse(
+            "t\nI1 0 a 1m\nR1 a 0 rm l=10u w=1u\n.model rm R(RSH=100)\n.dc R1 100 300 100\n.end\n",
+        )
+        .unwrap();
+        let results = run(&n).unwrap();
+        let [AnalysisResult::Dc(s)] = &results[..] else {
+            panic!("{results:?}")
+        };
+        for (v, want) in s.voltages["a"].iter().zip([0.1, 0.2, 0.3]) {
+            assert!((v - want).abs() < 1e-12, "{v} {want}");
+        }
+        assert_eq!(s.voltages["a"].len(), 3);
     }
 
     #[test]
