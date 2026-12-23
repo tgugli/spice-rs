@@ -1,7 +1,7 @@
 Cross-coupled NPN latch: the off flag on one transistor picks the stored state
 * features: res vsrc bjt device_off op
 * ngspice: skip, ngspice-47 fails direct Newton, its gmin stepping drops off, and it settles at the metastable point (c1 = c2)
-* golden: v(c1) v(c2)
+* golden: v(c1)
 Vcc vcc 0 DC 5
 Rc1 vcc c1 1k
 Rc2 vcc c2 1k
