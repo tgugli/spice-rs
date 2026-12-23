@@ -149,6 +149,8 @@ const JUMP_RES: f64 = 1e-4;
 /// The length of the step that ends a ringing, relative to the last one.
 /// Meyer's gate capacitances are averages over a step, so the longer it is,
 /// the more the voltages behind them change once more at the next.
+/// (But no shorter than `JUMP_RES` asks for: over a very short step, a
+/// charge's rounding is a large current.)
 const HEAL: f64 = 1e-2;
 /// Safety factor on the step predicted from the error estimate.
 const SAFETY: f64 = 0.9;
@@ -253,17 +255,27 @@ fn divided_difference(z: &[f64], f: &[f64]) -> f64 {
 }
 
 /// Whether a signal has gone up and down with every one of its last steps,
-/// about the straight line between them: its last three second differences
-/// have alternating signs. `points` are its times and values, newest first.
+/// about the straight line between them: how far each of its last three inner
+/// points is off the line between its neighbours alternates in sign and is
+/// of a similar size. (Next to a jump, one is much larger.) `points` are its
+/// times and values, newest first.
 fn zigzags(mut points: impl Iterator<Item = (f64, f64)>) -> bool {
     let mut next = || points.next();
     let (Some(a), Some(b), Some(c), Some(d), Some(e)) = (next(), next(), next(), next(), next())
     else {
         return false;
     };
-    let bend = |p: [(f64, f64); 3]| divided_difference(&p.map(|p| p.0), &p.map(|p| p.1));
-    let (x, y, z) = (bend([a, b, c]), bend([b, c, d]), bend([c, d, e]));
-    x * y < 0.0 && y * z < 0.0
+    let off = |p: [(f64, f64); 3]| {
+        let (t, y) = (p.map(|p| p.0), p.map(|p| p.1));
+        divided_difference(&t, &y) * (t[0] - t[1]) * (t[1] - t[2])
+    };
+    let (x, y, z) = (off([a, b, c]), off([b, c, d]), off([c, d, e]));
+    let size = [x, y, z].map(f64::abs);
+    let (least, most) = (
+        size.iter().copied().fold(f64::INFINITY, f64::min),
+        size.iter().copied().fold(0.0, f64::max),
+    );
+    x * y < 0.0 && y * z < 0.0 && least > 0.2 * most
 }
 
 /// State variable `j` (counting every device's states in order) in
@@ -770,7 +782,7 @@ pub(crate) fn run(
                 len: time.len(),
                 logged: logs.len(),
             };
-            h = HEAL * step;
+            h = (HEAL * step).max(step.min(JUMP_RES * h_max));
             continue;
         }
         let jumps =
