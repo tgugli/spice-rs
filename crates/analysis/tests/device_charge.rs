@@ -238,3 +238,39 @@ fn single_transistors_switch_as_in_ngspice() {
         }
     }
 }
+
+/// Two CMOS inverters of BSIM3 transistors and a pass transistor, whose
+/// `vds` changes sign as the outputs overshoot. A capacitance jumps there,
+/// and with it the supplies' currents. The voltages are ngspice-47's, with
+/// `reltol` at 1e-6.
+#[cfg(feature = "bsim3")]
+#[test]
+fn bsim3_inverters_switch_as_in_ngspice() {
+    let body = ".model n nmos level=8 version=3.3 tox=4n vth0=0.4 u0=400 nch=1.7e17 rsh=7\n\
+         .model p pmos level=8 version=3.3 tox=4n vth0=-0.42 u0=120 nch=1.7e17 rsh=7\n\
+         Vdd vdd 0 1.8\n\
+         Vin in 0 PULSE(0 1.8 0.1n 0.1n 0.1n 1n 2.4n)\n\
+         M1 a in 0 0 n L=0.18u W=1u AD=0.6p AS=0.6p PD=3u PS=3u\n\
+         M2 a in vdd vdd p L=0.18u W=2.5u AD=1.5p AS=1.5p PD=5u PS=5u\n\
+         M3 b a 0 0 n L=0.18u W=1u AD=0.6p AS=0.6p PD=3u PS=3u\n\
+         M4 b a vdd vdd p L=0.18u W=2.5u AD=1.5p AS=1.5p PD=5u PS=5u\n\
+         M5 c in b 0 n L=0.18u W=1u AD=0.6p AS=0.6p PD=3u PS=3u\n\
+         C1 c 0 5f\n\
+         .tran 2p 2.4n";
+    let (time, [b, c]) = tran(body, ["b", "c"]);
+    for (t, want) in [
+        (0.16, [0.039592, 0.110096]),
+        (0.25, [0.120769, 0.043767]),
+        (1.0, [1.799346, 1.215141]),
+        (1.27, [1.794871, 1.072297]),
+        (1.35, [1.701348, 1.007064]),
+        (2.2, [0.0, 1.007064]),
+    ] {
+        let k = time.partition_point(|s| *s < t * 1e-9);
+        let part = (t * 1e-9 - time[k - 1]) / (time[k] - time[k - 1]);
+        for (v, want) in [&b, &c].into_iter().zip(want) {
+            let got = v[k - 1] + part * (v[k] - v[k - 1]);
+            assert!((got - want).abs() < 5e-4, "{t} ns: {got}, not {want}");
+        }
+    }
+}

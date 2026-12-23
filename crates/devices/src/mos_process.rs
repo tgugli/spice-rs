@@ -2,10 +2,10 @@
 //! parameters, those that follow from the substrate's doping, and the
 //! result of their equations.
 
-use crate::mosfet::Polarity;
-use crate::params::Params;
 use crate::temperature::Temps;
 use crate::{DeviceError, CHARGE};
+use spice_compact::Params;
+use spice_compact::Polarity;
 
 /// The permittivity of silicon dioxide and of silicon, F/m, with ngspice's
 /// constants.

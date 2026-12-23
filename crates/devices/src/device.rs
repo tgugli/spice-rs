@@ -31,41 +31,9 @@
 //! (with each term's own rounding scale), not only assemble the matrix.
 
 use crate::temperature::{kelvin, thermal_voltage_at, Temps};
-use crate::{Lin, Node, NoiseSource, T_NOMINAL};
+use crate::{DeviceError, Lin, Node, NoiseSource, T_NOMINAL};
 use spice_mna::System;
 use spice_netlist::{layout, Element, Model, Netlist, OptionValue};
-use std::fmt;
-
-/// Why a device can't be built or evaluated.
-#[derive(Debug, Clone, PartialEq)]
-pub enum DeviceError {
-    /// The netlist asks for something the device rejects: an invalid or
-    /// unsupported value, parameter, model or device, at `line`.
-    Netlist { line: usize, message: String },
-    /// Something the simulator doesn't support, not tied to one line.
-    Unsupported(String),
-}
-
-impl DeviceError {
-    /// A [`DeviceError::Netlist`] at `line`.
-    pub fn at(line: usize, message: impl Into<String>) -> DeviceError {
-        DeviceError::Netlist {
-            line,
-            message: message.into(),
-        }
-    }
-}
-
-impl fmt::Display for DeviceError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DeviceError::Netlist { line, message } => write!(f, "line {line}: {message}"),
-            DeviceError::Unsupported(what) => write!(f, "unsupported: {what}"),
-        }
-    }
-}
-
-impl std::error::Error for DeviceError {}
 
 /// The error for an element whose device is registered but not implemented
 /// yet: `what` is the device's name in the plural, such as "BJTs".

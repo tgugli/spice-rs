@@ -5,7 +5,9 @@
 //! What follows is about level 1, and what the other levels share with it.
 //! Their own parameters and equations are described in `mos23.rs`,
 //! `mos2.rs` and `mos3.rs`; they also take the instance parameters `NRD` and
-//! `NRS`.
+//! `NRS`. Level 8 or 49 is BSIM3v3.3, in a crate of its own (`spice-bsim3`)
+//! that only a build with the feature `bsim3` has; `compact.rs` places it in
+//! the circuit.
 //!
 //! Supported input: four nodes (drain, gate, source, bulk), a model name,
 //! the instance parameters `L` and `W` (channel length and width, m,
@@ -95,12 +97,15 @@
 //! - Transient: as at DC, at each time point. The bulk junction charges and
 //!   the gate's three voltages are state variables.
 
+use crate::compact::{CompactDevice, Instance};
 use crate::device::{at_terminal, pnjlim, voltage, Branch, Depletion, Extras};
 use crate::temperature::{kelvin, Temps};
 use crate::{
     ac, mos23, noise, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource,
     Nonlinear, Quantity, Reactive, Step, Tran, Unknowns, GMIN, T_NOMINAL,
 };
+pub use spice_compact::Polarity;
+use spice_compact::{Card, Geometry};
 use spice_mna::System;
 use spice_netlist::{Element, Model};
 
@@ -115,24 +120,6 @@ const EPS_OX: f64 = 3.9 * 8.854214871e-12;
 /// The smallest saturation voltage Meyer's capacitances are split with, V
 /// (ngspice's `MAGIC_VDS`).
 const MEYER_VDSAT_MIN: f64 = 0.025;
-
-/// Channel type: an NMOS, or a PMOS (whose voltages and currents are
-/// negated to evaluate it as an NMOS).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Polarity {
-    N,
-    P,
-}
-
-impl Polarity {
-    /// ngspice's `MOS1type`: 1 for N, -1 for P.
-    pub fn sign(self) -> f64 {
-        match self {
-            Polarity::N => 1.0,
-            Polarity::P => -1.0,
-        }
-    }
-}
 
 /// `.model <name> NMOS(...)` or `PMOS(...)`, with ngspice's level 1
 /// defaults for omitted values.
@@ -352,6 +339,7 @@ pub fn check_model(_name: &str, m: &Model) -> Result<(), DeviceError> {
     let polarity = polarity(m)?;
     match level(m)? {
         1 => MosModel::from_model(m).map(|_| ()),
+        8 => compact_card(m, polarity).map(|_| ()),
         level => mos23::Card::read(m, polarity, level, T_NOMINAL).map(|_| ()),
     }
 }
@@ -378,9 +366,10 @@ fn level(m: &Model) -> Result<u8, DeviceError> {
         Some((_, 1.0)) => Ok(1),
         Some((_, 2.0)) => Ok(2),
         Some((_, 3.0)) => Ok(3),
+        Some((_, 8.0 | 49.0)) => Ok(8),
         Some((_, v)) => Err(DeviceError::at(
             m.line,
-            format!("MOSFET level {v} is not supported (only levels 1, 2 and 3)"),
+            format!("MOSFET level {v} is not supported (only levels 1, 2, 3 and 8 or 49)"),
         )),
     }
 }
@@ -907,6 +896,9 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         ));
     }
     let (polarity, level) = (polarity(m)?, level(m)?);
+    if level == 8 {
+        return build_compact(e, b, m, polarity);
+    }
     let mut x = Extras::new(e, 0);
     let l = x.take_positive("l")?.unwrap_or(DEFAULT_L);
     let w = x.take_positive("w")?.unwrap_or(DEFAULT_W);
@@ -955,6 +947,82 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         off,
         ic: e.card.ic.clone(),
     }))
+}
+
+/// Read the card of a model from a crate of its own (BSIM3), and its `TNOM`,
+/// K.
+fn compact_card(
+    m: &Model,
+    polarity: Polarity,
+) -> Result<(Box<dyn Card>, Option<f64>), DeviceError> {
+    let card = bsim3(m, polarity)?;
+    match card.tnom().map(kelvin) {
+        Some(None) => Err(DeviceError::at(m.line, "tnom must be above absolute zero")),
+        tnom => Ok((card, tnom.flatten())),
+    }
+}
+
+#[cfg(feature = "bsim3")]
+fn bsim3(m: &Model, polarity: Polarity) -> Result<Box<dyn Card>, DeviceError> {
+    Ok(Box::new(spice_bsim3::Bsim3Model::read(m, polarity)?))
+}
+
+#[cfg(not(feature = "bsim3"))]
+fn bsim3(m: &Model, _: Polarity) -> Result<Box<dyn Card>, DeviceError> {
+    Err(DeviceError::at(
+        m.line,
+        "MOSFET level 8 or 49, the BSIM3 model, isn't in this build of spice-rs: it comes under \
+         UC Berkeley's own terms (crates/bsim3/LICENSE), so it has to be asked for with `cargo \
+         build --features bsim3`",
+    ))
+}
+
+/// Build a transistor of such a model.
+fn build_compact(
+    e: &Element,
+    b: &Build,
+    card: &Model,
+    polarity: Polarity,
+) -> Result<Box<dyn Device>, DeviceError> {
+    let (card, tnom) = compact_card(card, polarity)?;
+    let mut x = Extras::new(e, 0);
+    let l = x.take_positive("l")?.unwrap_or(5e-6);
+    let w = x.take_positive("w")?.unwrap_or(5e-6);
+    let mut size = |key: &str, default: f64| Ok(x.take_non_negative(key)?.unwrap_or(default));
+    let (ad, as_, pd, ps) = (
+        size("ad", 0.0)?,
+        size("as", 0.0)?,
+        size("pd", 0.0)?,
+        size("ps", 0.0)?,
+    );
+    let [rd, rs] = card.series(size("nrd", 1.0)?, size("nrs", 1.0)?);
+    let geometry = Geometry {
+        l,
+        w,
+        ad,
+        as_,
+        pd,
+        ps,
+        delvto: x.take("delvto").unwrap_or(0.0),
+        mulu0: x.take_positive("mulu0")?.unwrap_or(1.0),
+        m: x.multiplier()?,
+    };
+    let off = x.flag("off");
+    let temps = b.temperatures(&mut x, tnom)?;
+    x.finish()?;
+    let model = card
+        .at(&geometry, temps.t, temps.tnom, b.gmin())
+        .map_err(|why| DeviceError::at(e.line, format!("{}: {why}", e.name)))?;
+    Ok(Box::new(CompactDevice::new(Instance {
+        name: e.name.clone(),
+        nodes: std::array::from_fn(|i| b.node(&e.card.nodes[i])),
+        polarity,
+        model,
+        rd: rd / geometry.m,
+        rs: rs / geometry.m,
+        off,
+        ic: e.card.ic.clone(),
+    })))
 }
 
 impl MosDevice {
@@ -2006,5 +2074,21 @@ mod tests {
         r.tran_init(&[6.0, 3.0, 1.0], &mut op);
         assert_eq!(uic, op);
         assert!(uic[HALF_CAP].y > 0.0 && uic[Q_BULK].y < 0.0, "{uic:?}");
+    }
+
+    /// A build without BSIM3 says how to get it; one with it reads the card.
+    #[test]
+    fn bsim3_needs_its_feature() {
+        let n = spice_netlist::parse("t\n.model mm NMOS(LEVEL=8 TOX=4n)\n.end\n").unwrap();
+        let read = check_model("mm", &n.models["mm"]);
+        if cfg!(feature = "bsim3") {
+            assert_eq!(read, Ok(()));
+        } else {
+            let e = read.unwrap_err().to_string();
+            assert!(
+                e.contains("line 2") && e.contains("--features bsim3"),
+                "{e}"
+            );
+        }
     }
 }

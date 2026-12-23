@@ -20,11 +20,11 @@ use crate::mos2::{Mos2, Mos2Model};
 use crate::mos3::{Mos3, Mos3Model};
 use crate::mos_process::{Channel, Process};
 use crate::mosfet::{
-    limit, meyer_split, BulkCharge, Intrinsic, Layout, MosEval, Parts, Polarity, MAX_EXP_ARG,
+    limit, meyer_split, BulkCharge, Intrinsic, Layout, MosEval, Parts, MAX_EXP_ARG,
 };
-use crate::params::Params;
 use crate::temperature::{kelvin, Temps};
 use crate::DeviceError;
+use spice_compact::{Params, Polarity};
 use spice_netlist::Model;
 
 /// A `.model` card of level 2 or 3.
@@ -112,11 +112,11 @@ impl Card {
             fc: p.fraction("fc")?.unwrap_or(0.5),
         };
         // ngspice takes RD=0 as given: no resistance, whatever RSH says.
-        let given = |key: &str| m.params.iter().any(|(k, _)| k == key);
+        let (rd, rs) = (p.has("rd"), p.has("rs"));
         p.finish()?;
         Ok(Card {
-            rd: if given("rd") { card.rd } else { f64::NAN },
-            rs: if given("rs") { card.rs } else { f64::NAN },
+            rd: if rd { card.rd } else { f64::NAN },
+            rs: if rs { card.rs } else { f64::NAN },
             ..card
         })
     }

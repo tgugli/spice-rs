@@ -41,6 +41,7 @@ pub mod behavioral;
 pub mod bjt;
 pub mod cccs;
 pub mod ccvs;
+mod compact;
 pub mod cswitch;
 pub mod jfet;
 mod jfet2;
@@ -52,7 +53,6 @@ mod mos3;
 mod mos_process;
 pub mod mosfet;
 pub mod mutual;
-mod params;
 pub mod tline;
 pub mod urc;
 pub mod vccs;
@@ -60,13 +60,14 @@ pub mod vcvs;
 pub mod vswitch;
 
 pub use device::{
-    Ac, Bind, Build, Corner, Dc, DcMode, Delayed, Device, DeviceError, History, Method, Nonlinear,
-    Past, Quantity, Reactive, Step, Tran, Unknowns,
+    Ac, Bind, Build, Corner, Dc, DcMode, Delayed, Device, History, Method, Nonlinear, Past,
+    Quantity, Reactive, Step, Tran, Unknowns,
 };
 pub use diode::{thermal_voltage, Diode, BOLTZMANN, CHARGE, GMIN, T_NOMINAL};
 pub use temperature::{Temps, ZERO_CELSIUS};
 
 pub use noise::NoiseSource;
+pub use spice_compact::DeviceError;
 
 use spice_mna::System;
 

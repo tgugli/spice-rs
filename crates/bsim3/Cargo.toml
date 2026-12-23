@@ -1,0 +1,12 @@
+[package]
+name = "spice-bsim3"
+description = "The BSIM3v3.3 MOSFET model, under the terms of UC Berkeley"
+version.workspace = true
+edition.workspace = true
+# Not the workspace's licence: see LICENSE.
+license-file = "LICENSE"
+publish.workspace = true
+
+[dependencies]
+spice-compact = { version = "0.1.0", path = "../compact" }
+spice-netlist = { version = "0.1.0", path = "../netlist" }

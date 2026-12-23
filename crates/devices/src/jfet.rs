@@ -80,12 +80,12 @@
 
 use crate::device::{at_terminal, pnjlim, voltage, Branch, Depletion, Extras};
 use crate::jfet2::{Jfet2, Jfet2Model};
-use crate::params::Params;
 use crate::temperature::{kelvin, Temps};
 use crate::{
     ac, noise, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node,
     NoiseSource, Nonlinear, Quantity, Reactive, Step, Tran, Unknowns, GMIN,
 };
+use spice_compact::Params;
 use spice_mna::System;
 use spice_netlist::{Element, Model};
 

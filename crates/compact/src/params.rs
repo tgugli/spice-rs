@@ -5,7 +5,7 @@ use spice_netlist::Model;
 
 /// The parameters of a `.model` card. Every one a model reads becomes a
 /// supported one; [`Params::finish`] refuses a card with any other.
-pub(crate) struct Params<'a> {
+pub struct Params<'a> {
     model: &'a Model,
     /// What the model is, for messages: `MOSFET level 2`.
     what: &'static str,
@@ -49,6 +49,33 @@ impl<'a> Params<'a> {
         }
     }
 
+    /// Whether the card has parameter `key`.
+    pub fn has(&self, key: &str) -> bool {
+        self.model.params.iter().any(|(k, _)| k == key)
+    }
+
+    /// A parameter that chooses between the values in `allowed`.
+    pub fn choice(
+        &mut self,
+        key: &'static str,
+        default: u8,
+        allowed: &[u8],
+    ) -> Result<u8, DeviceError> {
+        let Some(v) = self.given(key)? else {
+            return Ok(default);
+        };
+        match allowed.iter().find(|&&a| f64::from(a) == v) {
+            Some(&a) => Ok(a),
+            None => {
+                let list: Vec<_> = allowed.iter().map(u8::to_string).collect();
+                Err(self.error(format!(
+                    "{key}={v} is not supported (only {})",
+                    list.join(", ")
+                )))
+            }
+        }
+    }
+
     pub fn positive(&mut self, key: &'static str) -> Result<Option<f64>, DeviceError> {
         self.checked(key, "be positive", |v| v > 0.0)
     }
@@ -69,11 +96,13 @@ impl<'a> Params<'a> {
         match self.model.params.iter().find(unknown) {
             None => Ok(()),
             Some((k, _)) => {
-                let list: Vec<_> = self.supported.iter().map(|k| k.to_uppercase()).collect();
-                Err(self.error(format!(
-                    "parameter {k:?} is not supported ({})",
-                    list.join(", ")
-                )))
+                let mut why = format!("parameter {k:?} is not supported");
+                // The BSIM models have hundreds; a list of those helps nobody.
+                if self.supported.len() < 100 {
+                    let list: Vec<_> = self.supported.iter().map(|k| k.to_uppercase()).collect();
+                    why += &format!(" ({})", list.join(", "));
+                }
+                Err(self.error(why))
             }
         }
     }
