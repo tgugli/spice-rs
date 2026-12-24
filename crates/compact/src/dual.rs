@@ -14,6 +14,7 @@ pub struct Dual {
 
 impl Dual {
     /// The voltage `k` itself.
+    #[inline]
     pub fn var(v: f64, k: usize) -> Dual {
         let mut d = [0.0; 3];
         d[k] = 1.0;
@@ -21,6 +22,7 @@ impl Dual {
     }
 
     /// `f(self)`, given `f` and its derivative here.
+    #[inline]
     fn chain(self, f: f64, slope: f64) -> Dual {
         Dual {
             v: f,
@@ -28,30 +30,36 @@ impl Dual {
         }
     }
 
+    #[inline]
     pub fn sqrt(self) -> Dual {
         let r = self.v.sqrt();
         self.chain(r, 0.5 / r)
     }
 
+    #[inline]
     pub fn exp(self) -> Dual {
         let e = self.v.exp();
         self.chain(e, e)
     }
 
+    #[inline]
     pub fn ln(self) -> Dual {
         self.chain(self.v.ln(), 1.0 / self.v)
     }
 
     /// `ln(1 + self)`.
+    #[inline]
     pub fn ln_1p(self) -> Dual {
         self.chain(self.v.ln_1p(), 1.0 / (1.0 + self.v))
     }
 
+    #[inline]
     pub fn powf(self, p: f64) -> Dual {
         self.chain(self.v.powf(p), p * self.v.powf(p - 1.0))
     }
 
     /// `1 / self`.
+    #[inline]
     pub fn recip(self) -> Dual {
         let r = 1.0 / self.v;
         self.chain(r, -r * r)
@@ -59,12 +67,14 @@ impl Dual {
 
     /// The same value and derivatives with a slightly different value, for
     /// taking off rounding errors.
+    #[inline]
     pub fn with_value(self, v: f64) -> Dual {
         Dual { v, ..self }
     }
 }
 
 impl From<f64> for Dual {
+    #[inline]
     fn from(v: f64) -> Dual {
         Dual { v, d: [0.0; 3] }
     }
@@ -72,6 +82,7 @@ impl From<f64> for Dual {
 
 impl Neg for Dual {
     type Output = Dual;
+    #[inline]
     fn neg(self) -> Dual {
         self.chain(-self.v, -1.0)
     }
@@ -79,6 +90,7 @@ impl Neg for Dual {
 
 impl Add for Dual {
     type Output = Dual;
+    #[inline]
     fn add(self, o: Dual) -> Dual {
         Dual {
             v: self.v + o.v,
@@ -89,6 +101,7 @@ impl Add for Dual {
 
 impl Sub for Dual {
     type Output = Dual;
+    #[inline]
     fn sub(self, o: Dual) -> Dual {
         Dual {
             v: self.v - o.v,
@@ -99,6 +112,7 @@ impl Sub for Dual {
 
 impl Mul for Dual {
     type Output = Dual;
+    #[inline]
     fn mul(self, o: Dual) -> Dual {
         Dual {
             v: self.v * o.v,
@@ -109,6 +123,7 @@ impl Mul for Dual {
 
 impl Div for Dual {
     type Output = Dual;
+    #[inline]
     fn div(self, o: Dual) -> Dual {
         let v = self.v / o.v;
         Dual {
@@ -120,6 +135,7 @@ impl Div for Dual {
 
 impl Add<f64> for Dual {
     type Output = Dual;
+    #[inline]
     fn add(self, o: f64) -> Dual {
         self.chain(self.v + o, 1.0)
     }
@@ -127,6 +143,7 @@ impl Add<f64> for Dual {
 
 impl Sub<f64> for Dual {
     type Output = Dual;
+    #[inline]
     fn sub(self, o: f64) -> Dual {
         self.chain(self.v - o, 1.0)
     }
@@ -134,6 +151,7 @@ impl Sub<f64> for Dual {
 
 impl Mul<f64> for Dual {
     type Output = Dual;
+    #[inline]
     fn mul(self, o: f64) -> Dual {
         self.chain(self.v * o, o)
     }
@@ -141,6 +159,7 @@ impl Mul<f64> for Dual {
 
 impl Div<f64> for Dual {
     type Output = Dual;
+    #[inline]
     fn div(self, o: f64) -> Dual {
         self.chain(self.v / o, 1.0 / o)
     }
@@ -148,6 +167,7 @@ impl Div<f64> for Dual {
 
 impl Add<Dual> for f64 {
     type Output = Dual;
+    #[inline]
     fn add(self, o: Dual) -> Dual {
         o + self
     }
@@ -155,6 +175,7 @@ impl Add<Dual> for f64 {
 
 impl Sub<Dual> for f64 {
     type Output = Dual;
+    #[inline]
     fn sub(self, o: Dual) -> Dual {
         o.chain(self - o.v, -1.0)
     }
@@ -162,6 +183,7 @@ impl Sub<Dual> for f64 {
 
 impl Mul<Dual> for f64 {
     type Output = Dual;
+    #[inline]
     fn mul(self, o: Dual) -> Dual {
         o * self
     }
@@ -169,18 +191,21 @@ impl Mul<Dual> for f64 {
 
 impl Div<Dual> for f64 {
     type Output = Dual;
+    #[inline]
     fn div(self, o: Dual) -> Dual {
         o.recip() * self
     }
 }
 
 impl AddAssign for Dual {
+    #[inline]
     fn add_assign(&mut self, o: Dual) {
         *self = *self + o;
     }
 }
 
 impl SubAssign for Dual {
+    #[inline]
     fn sub_assign(&mut self, o: Dual) {
         *self = *self - o;
     }
@@ -188,6 +213,7 @@ impl SubAssign for Dual {
 
 /// The upper of two straight lines meeting at 0, with their corner rounded:
 /// `(x + sqrt(x² + c)) / 2`.
+#[inline]
 pub fn smooth(x: Dual, c: Dual) -> Dual {
     let r = (x * x + c).sqrt();
     if x.v < 0.0 {
@@ -199,6 +225,7 @@ pub fn smooth(x: Dual, c: Dual) -> Dual {
 }
 
 /// `sqrt(a² + x) - a`, for `x` not negative.
+#[inline]
 pub fn root_rise(a: f64, x: Dual) -> Dual {
     let r = (a * a + x).sqrt();
     if a > 0.0 {
