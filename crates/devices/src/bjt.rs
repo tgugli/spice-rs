@@ -110,7 +110,7 @@
 //!
 //! - DC: Newton-Raphson on `vbe` and `vbc`, starting at `vbe = vcrit`,
 //!   `vbc = 0`, or both at 0 with `off`, each limited with the shared
-//!   [`pnjlim`](crate::device::pnjlim) (SPICE3's step, ngspice-42's reverse
+//!   [`pnjlim`](crate::limiting::pnjlim) (SPICE3's step, ngspice-42's reverse
 //!   floor), using the plain thermal voltage as ngspice's BJT does.
 //!   `off` only chooses where the iteration starts, and so which solution a
 //!   circuit with several settles in.
@@ -128,31 +128,17 @@
 //!   forward transport current `ibe1 / qb` through ngspice's second-order
 //!   filter (Weil's approximation), integrated with backward Euler.
 
-use crate::device::{at_terminal, pnjlim, voltage, Branch, Depletion, Extras};
+use crate::device::{voltage, Branch, Depletion, Extras};
+use crate::limiting::pnjlim;
+use crate::series::{self, siemens, Lead};
 use crate::temperature::{kelvin, Temps};
 use crate::{
     ac, noise, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node,
     NoiseSource, Nonlinear, Quantity, Reactive, Step, Tran, Unknowns, GMIN,
 };
+use spice_compact::Polarity;
 use spice_mna::System;
 use spice_netlist::{Element, Model};
-
-/// NPN or PNP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Polarity {
-    Npn,
-    Pnp,
-}
-
-impl Polarity {
-    /// +1 for NPN, -1 for PNP: ngspice's `BJTtype`.
-    pub fn sign(self) -> f64 {
-        match self {
-            Polarity::Npn => 1.0,
-            Polarity::Pnp => -1.0,
-        }
-    }
-}
 
 /// `.model <name> NPN(...)` or `PNP(...)`, with ngspice's defaults for
 /// omitted values. Infinite `VAF`, `VAR`, `IKF` and `IKR` are stored as
@@ -239,8 +225,8 @@ impl BjtModel {
     /// The model's parameters, each checked, with defaults for the rest.
     pub fn from_model(m: &Model) -> Result<BjtModel, DeviceError> {
         let polarity = match m.kind.as_str() {
-            "npn" => Polarity::Npn,
-            "pnp" => Polarity::Pnp,
+            "npn" => Polarity::N,
+            "pnp" => Polarity::P,
             other => {
                 return Err(DeviceError::at(
                     m.line,
@@ -462,8 +448,8 @@ impl BjtModel {
         let all = area * m;
         // The B-C junction's area and the substrate junction's.
         let (bc, sub) = match self.polarity {
-            Polarity::Npn => (areab * m, areac * m),
-            Polarity::Pnp => (areac * m, areab * m),
+            Polarity::N => (areab * m, areac * m),
+            Polarity::P => (areac * m, areab * m),
         };
         let mut s = *self;
         for current in [&mut s.is, &mut s.ise, &mut s.itf, &mut s.depl_be.cj] {
@@ -730,7 +716,7 @@ pub struct Charges {
 /// voltage `vte = n vt`: `is (exp(v / vte) - 1)` down to `-3 vte`, and
 /// ngspice's `-is (1 + (3 vte / (e v))^3)` below, which meets it there in
 /// value and slope. Either is infinite if `exp` overflows; callers keep `v`
-/// bounded with [`pnjlim`](crate::device::pnjlim).
+/// bounded with [`pnjlim`](crate::limiting::pnjlim).
 pub fn junction(is: f64, vte: f64, v: f64) -> (f64, f64) {
     if v >= -3.0 * vte {
         let e = (v / vte).exp();
@@ -797,15 +783,10 @@ pub fn check_model(_name: &str, m: &Model) -> Result<(), DeviceError> {
 /// themselves when there is no resistance), and the transistor between the
 /// internal nodes.
 pub struct BjtDevice {
-    name: String,
-    c: Node,
-    b: Node,
-    e: Node,
+    /// The collector's, the base's and the emitter's.
+    leads: [Lead; 3],
     /// The substrate node; ground if not given.
     s: Node,
-    ci: Node,
-    bi: Node,
-    ei: Node,
     /// Scaled for the area factors and the multiplier.
     model: BjtModel,
     vcrit: f64,
@@ -852,16 +833,24 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
             .scaled(area, areab, areac, m)
     };
     let nodes = &e.card.nodes;
-    let (c, base, em) = (b.node(&nodes[0]), b.node(&nodes[1]), b.node(&nodes[2]));
+    let node = |which: &str| {
+        let between = format!("between its {which} resistance and the transistor");
+        format!("the internal {which} node of {} ({between})", e.name)
+    };
+    let lead =
+        |i: usize, ohms: f64, which: &str| Lead::new(b.node(&nodes[i]), siemens(ohms), node(which));
+    let base = if model.base_resistance_varies() {
+        Lead::varying(b.node(&nodes[1]), node("base"))
+    } else {
+        lead(1, model.rb, "base")
+    };
     Ok(Box::new(BjtDevice {
-        name: e.name.clone(),
-        c,
-        b: base,
-        e: em,
+        leads: [
+            lead(0, model.rc, "collector"),
+            base,
+            lead(2, model.re, "emitter"),
+        ],
         s: nodes.get(3).and_then(|n| b.node(n)),
-        ci: c,
-        bi: base,
-        ei: em,
         vcrit: model.vcrit(),
         model,
         off,
@@ -870,6 +859,23 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
 }
 
 impl BjtDevice {
+    /// The base terminal.
+    fn b(&self) -> Node {
+        self.leads[1].terminal()
+    }
+
+    fn ci(&self) -> Node {
+        self.leads[0].inner()
+    }
+
+    fn bi(&self) -> Node {
+        self.leads[1].inner()
+    }
+
+    fn ei(&self) -> Node {
+        self.leads[2].inner()
+    }
+
     fn sign(&self) -> f64 {
         self.model.polarity.sign()
     }
@@ -879,8 +885,8 @@ impl BjtDevice {
     fn junctions(&self, x: &[f64]) -> (f64, f64) {
         let t = self.sign();
         (
-            t * voltage(x, self.bi, self.ei),
-            t * voltage(x, self.bi, self.ci),
+            t * voltage(x, self.bi(), self.ei()),
+            t * voltage(x, self.bi(), self.ci()),
         )
     }
 
@@ -889,8 +895,8 @@ impl BjtDevice {
     /// one, as ngspice lays them out by default.
     fn substrate_contact(&self) -> Node {
         match self.model.polarity {
-            Polarity::Npn => self.ci,
-            Polarity::Pnp => self.bi,
+            Polarity::N => self.ci(),
+            Polarity::P => self.bi(),
         }
     }
 
@@ -900,7 +906,7 @@ impl BjtDevice {
         [
             vbe,
             vbc,
-            self.sign() * voltage(x, self.b, self.bi),
+            self.sign() * voltage(x, self.b(), self.bi()),
             voltage(x, self.s, self.substrate_contact()),
         ]
     }
@@ -915,14 +921,14 @@ impl BjtDevice {
         let g = 1.0 / r;
         let i = v[VBB] * g;
         f(Branch {
-            from: self.b,
-            to: self.bi,
+            from: self.b(),
+            to: self.bi(),
             sign: self.sign(),
             amps: i,
             controls: &[
-                (self.b, self.bi, v[VBB], g),
-                (self.bi, self.ei, v[VBE], -i * g * dre),
-                (self.bi, self.ci, v[VBC], -i * g * drc),
+                (self.b(), self.bi(), v[VBB], g),
+                (self.bi(), self.ei(), v[VBE], -i * g * dre),
+                (self.bi(), self.ci(), v[VBC], -i * g * drc),
             ],
         });
     }
@@ -939,7 +945,7 @@ impl BjtDevice {
     fn charge_branches(&self, v: &[f64], f: &mut dyn FnMut(usize, &Branch)) {
         let q = self.charges(v);
         let sign = self.sign();
-        let (b, bi, ci, ei, s) = (self.b, self.bi, self.ci, self.ei, self.s);
+        let (b, bi, ci, ei, s) = (self.b(), self.bi(), self.ci(), self.ei(), self.s);
         let contact = self.substrate_contact();
         let put = |from, to, sign, amps, controls: &[_], j, f: &mut dyn FnMut(usize, &Branch)| {
             f(
@@ -995,13 +1001,13 @@ impl BjtDevice {
             let (i, ge, gc) = self.model.forward_transport(v[VBE], v[VBC]);
             let (out, share) = self.delayed(i, step, &hist[DELAY]);
             f(&Branch {
-                from: self.ci,
-                to: self.ei,
+                from: self.ci(),
+                to: self.ei(),
                 sign: self.sign(),
                 amps: out - i,
                 controls: &[
-                    (self.bi, self.ei, v[VBE], (share - 1.0) * ge),
-                    (self.bi, self.ci, v[VBC], (share - 1.0) * gc),
+                    (self.bi(), self.ei(), v[VBE], (share - 1.0) * ge),
+                    (self.bi(), self.ci(), v[VBC], (share - 1.0) * gc),
                 ],
             });
         }
@@ -1021,29 +1027,10 @@ impl BjtDevice {
         )
     }
 
-    /// The constant series resistances, as (terminal, internal node, conductance).
-    fn resistances(&self) -> impl Iterator<Item = (Node, Node, f64)> + '_ {
-        let constant_rb = if self.model.base_resistance_varies() {
-            0.0
-        } else {
-            self.model.rb
-        };
-        [
-            (self.c, self.ci, self.model.rc),
-            (self.b, self.bi, constant_rb),
-            (self.e, self.ei, self.model.re),
-        ]
-        .into_iter()
-        .filter(|&(_, _, r)| r > 0.0)
-        .map(|(a, b, r)| (a, b, 1.0 / r))
-    }
-
     /// The linear stamps at DC and in transient: the series resistances
     /// and the substrate junction's GMIN.
     fn linear(&self, out: &mut Vec<Lin>) {
-        for (a, b, g) in self.resistances() {
-            out.push(Lin::G { a, b, g });
-        }
+        series::linear(&self.leads, out);
         out.push(Lin::G {
             a: self.s,
             b: self.substrate_contact(),
@@ -1052,40 +1039,17 @@ impl BjtDevice {
     }
 
     fn internal(&self) -> [Node; 3] {
-        [self.ci, self.bi, self.ei]
+        self.leads.each_ref().map(Lead::inner)
     }
 }
 
 impl Device for BjtDevice {
     fn unknowns(&self) -> Unknowns {
-        let mut u = Unknowns::default();
-        // ngspice's order: collector, base, emitter.
-        for (r, which, between) in [
-            (self.model.rc, "collector", "collector resistance"),
-            (self.model.rb, "base", "base resistance"),
-            (self.model.re, "emitter", "emitter resistance"),
-        ] {
-            if r > 0.0 {
-                u.internal.push(format!(
-                    "the internal {which} node of {} (between its {between} and the transistor)",
-                    self.name
-                ));
-            }
-        }
-        u
+        series::unknowns(&self.leads)
     }
 
     fn bind(&mut self, b: &Bind) -> Result<(), DeviceError> {
-        let mut next = b.internal.iter().copied();
-        if self.model.rc > 0.0 {
-            self.ci = next.next();
-        }
-        if self.model.rb > 0.0 {
-            self.bi = next.next();
-        }
-        if self.model.re > 0.0 {
-            self.ei = next.next();
-        }
+        series::bind(&mut self.leads, b.internal);
         Ok(())
     }
 
@@ -1099,9 +1063,7 @@ impl Device for BjtDevice {
     }
 
     fn load_ac(&self, sys: &mut System, ac: &Ac) {
-        for (a, b, g) in self.resistances() {
-            ac::conductance(sys, ac.n, a, b, g);
-        }
+        series::load_ac(&self.leads, sys, ac);
         // The substrate GMIN too, which ngspice's bjtacld.c leaves out:
         // without it a substrate node connected to nothing else has an empty
         // row, and ngspice-42 stops with a singular matrix. 1e-12 S changes
@@ -1144,8 +1106,8 @@ impl Device for BjtDevice {
             ac::transadmittance(
                 sys,
                 ac.n,
-                (self.ci, self.ei),
-                (self.bi, self.ei),
+                (self.ci(), self.ei()),
+                (self.bi(), self.ei()),
                 g * (cos - 1.0),
                 -g * sin,
             );
@@ -1155,16 +1117,13 @@ impl Device for BjtDevice {
     fn noise(&self, ac: &Ac) -> Option<Vec<NoiseSource>> {
         let (vbe, vbc) = self.junctions(ac.x_op);
         let op = self.model.eval(vbe, vbc);
-        let mut out: Vec<NoiseSource> = self
-            .resistances()
-            .map(|(a, b, g)| noise::thermal(a, b, g, self.model.vt))
-            .collect();
+        let mut out: Vec<NoiseSource> = series::noise(&self.leads, self.model.vt).collect();
         if self.model.base_resistance_varies() {
             let g = 1.0 / self.model.base_resistance(vbe, vbc).0;
-            out.push(noise::thermal(self.b, self.bi, g, self.model.vt));
+            out.push(noise::thermal(self.b(), self.bi(), g, self.model.vt));
         }
-        out.push(noise::shot(self.ci, self.ei, op.ic()));
-        out.push(noise::shot(self.bi, self.ei, op.ib()));
+        out.push(noise::shot(self.ci(), self.ei(), op.ic()));
+        out.push(noise::shot(self.bi(), self.ei(), op.ib()));
         Some(out)
     }
 
@@ -1182,9 +1141,7 @@ impl Device for BjtDevice {
     }
 
     fn uic_unknowns(&self, x: &mut [f64]) {
-        at_terminal(x, self.ci, self.c);
-        at_terminal(x, self.bi, self.b);
-        at_terminal(x, self.ei, self.e);
+        series::at_terminals(&self.leads, x);
     }
 }
 
@@ -1320,9 +1277,9 @@ impl Nonlinear for BjtDevice {
                 ],
             );
         }
-        sys.add_rhs(self.ci, ceqbc);
-        sys.add_rhs(self.bi, -ceqbe - ceqbc);
-        sys.add_rhs(self.ei, ceqbe);
+        sys.add_rhs(self.ci(), ceqbc);
+        sys.add_rhs(self.bi(), -ceqbe - ceqbc);
+        sys.add_rhs(self.ei(), ceqbe);
         self.base_branch(eval, |b| b.stamp(sys));
     }
 
@@ -1338,12 +1295,12 @@ impl Nonlinear for BjtDevice {
         let [rc, rb, re] = rounding;
         // Each branch's current, leaving the node it flows out of into the
         // transistor, so each part is on the residual's scale.
-        add(self.ci, t * op.transport, rc);
-        add(self.ei, -t * op.transport, re);
-        add(self.bi, t * op.ibe, rb);
-        add(self.ei, -t * op.ibe, 0.0);
-        add(self.bi, t * op.ibc, 0.0);
-        add(self.ci, -t * op.ibc, 0.0);
+        add(self.ci(), t * op.transport, rc);
+        add(self.ei(), -t * op.transport, re);
+        add(self.bi(), t * op.ibe, rb);
+        add(self.ei(), -t * op.ibe, 0.0);
+        add(self.bi(), t * op.ibc, 0.0);
+        add(self.ci(), -t * op.ibc, 0.0);
         self.base_branch(&self.points(x), |b| b.report(x, add));
     }
 
@@ -1500,7 +1457,7 @@ mod tests {
     fn model_parameters_are_checked() {
         let n = |p: &str| parse(&format!(".model qm PNP{p}")).models["qm"].clone();
         let m = BjtModel::from_model(&n("(IS=1f BF=50 VA=40 IK=10m C2=1e-14 RB=100)")).unwrap();
-        assert_eq!(m.polarity, Polarity::Pnp);
+        assert_eq!(m.polarity, Polarity::P);
         assert_eq!(
             (m.is, m.bf, m.inv_vaf, m.rb),
             (1e-15, 50.0, 1.0 / 40.0, 100.0)
@@ -1809,7 +1766,7 @@ mod tests {
         close(s.depl_bc.cj, 30.0 * m.depl_bc.cj);
         close(s.depl_sub.cj, 50.0 * m.depl_sub.cj);
         let pnp = BjtModel {
-            polarity: Polarity::Pnp,
+            polarity: Polarity::P,
             ..m
         };
         let s = pnp.scaled(2.0, 3.0, 5.0, 10.0);

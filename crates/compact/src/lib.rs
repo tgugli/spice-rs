@@ -46,8 +46,8 @@ impl fmt::Display for DeviceError {
 
 impl std::error::Error for DeviceError {}
 
-/// Channel type: an NMOS, or a PMOS (whose voltages and currents are
-/// negated to evaluate it as an NMOS).
+/// The type of a transistor: `N` for an NMOS or NPN, or `P` for a PMOS or
+/// PNP, whose voltages and currents are negated to evaluate it as an `N`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Polarity {
     N,
@@ -55,7 +55,7 @@ pub enum Polarity {
 }
 
 impl Polarity {
-    /// ngspice's `MOS1type`: 1 for N, -1 for P.
+    /// ngspice's `MOS1type` and `BJTtype`: 1 for N, -1 for P.
     pub fn sign(self) -> f64 {
         match self {
             Polarity::N => 1.0,
