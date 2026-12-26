@@ -57,6 +57,7 @@ mod mos_process;
 pub mod mosfet;
 pub mod mutual;
 pub mod tline;
+mod transistor;
 pub mod urc;
 pub mod vccs;
 pub mod vcvs;

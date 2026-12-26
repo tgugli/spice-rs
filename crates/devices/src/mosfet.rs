@@ -98,11 +98,12 @@
 //! - Transient: as at DC, at each time point. The bulk junction charges and
 //!   the gate's three voltages are state variables.
 
-use crate::compact::{CompactDevice, Instance};
+use crate::compact::CompactModel;
 use crate::device::{voltage, Branch, Depletion, Extras};
 use crate::limiting::{fetlim, limvds, pnjlim};
 use crate::series::{self, channel_leads, siemens, Lead};
 use crate::temperature::{kelvin, Temps};
+use crate::transistor::{Instance, Place, Transistor};
 use crate::{
     ac, mos23, noise, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource,
     Nonlinear, Quantity, Reactive, Step, Tran, Unknowns, GMIN, T_NOMINAL,
@@ -982,15 +983,23 @@ fn build_compact(
         .map_err(|why| DeviceError::at(e.line, format!("{}: {why}", e.name)))?;
     let node = |i: usize| b.node(&e.card.nodes[i]);
     let resistances = [rd, rs].map(|r| siemens(r / geometry.m));
-    Ok(Box::new(CompactDevice::new(Instance {
-        leads: channel_leads(&e.name, [node(0), node(2)], resistances),
-        gate: node(1),
-        bulk: node(3),
+    let instance = Instance {
+        leads: channel_leads(&e.name, [node(0), node(2)], resistances).into(),
+        // Gate, drain, bulk and source.
+        places: vec![
+            Place::Node(node(1)),
+            Place::Inner(0),
+            Place::Node(node(3)),
+            Place::Inner(1),
+        ],
         polarity,
-        model,
         off,
         ic: e.card.ic.clone(),
-    })))
+    };
+    Ok(Box::new(Transistor::new(
+        instance,
+        CompactModel::new(model),
+    )))
 }
 
 impl MosDevice {
