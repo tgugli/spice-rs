@@ -1119,7 +1119,7 @@ impl TransistorModel for Parts {
                     value: q,
                     controls: &[control(0), control(1), control(2)],
                 };
-                f(Q_GATE + k, &flow, 0.0);
+                f(Q_GATE + k, &flow, q.abs());
             }
         }
         if self.states().is_empty() {

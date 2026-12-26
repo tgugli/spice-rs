@@ -327,7 +327,12 @@ fn a_bsim4_charge_keeps_its_digits() {
 
 /// Checks the voltages of nodes b and c of `body` at some times, ns.
 fn assert_b_and_c(body: &str, points: &[(f64, [f64; 2])], tol: f64) {
-    let (time, [b, c]) = tran(body, ["b", "c"]);
+    assert_voltages(body, ["b", "c"], points, tol);
+}
+
+/// The same for any two nodes.
+fn assert_voltages(body: &str, nodes: [&str; 2], points: &[(f64, [f64; 2])], tol: f64) {
+    let (time, [b, c]) = tran(body, nodes);
     for &(t, want) in points {
         let k = time.partition_point(|s| *s < t * 1e-9);
         let part = (t * 1e-9 - time[k - 1]) / (time[k] - time[k - 1]);
@@ -335,5 +340,55 @@ fn assert_b_and_c(body: &str, points: &[(f64, [f64; 2])], tol: f64) {
             let got = v[k - 1] + part * (v[k] - v[k - 1]);
             assert!((got - want).abs() < tol, "{t} ns: {got}, not {want}");
         }
+    }
+}
+
+/// A transistor whose gate turns off lets go of its source, whose voltage a
+/// charging current held: Meyer's gate-source capacitance falls to zero, and
+/// the source jumps. No step is short enough to follow that, and these runs
+/// used to stop there. The voltages are ngspice-47's with `method=gear` and
+/// `reltol` at 1e-6. (With the trapezoidal rule, its source's voltage rings
+/// from step to step after the jump.)
+#[test]
+fn a_source_jumps_when_the_gate_capacitance_vanishes() {
+    let circuit = |model: &str, supply: f64, rd: &str, rg: &str, rise: &str| {
+        format!(
+            "M1 d g s 0 x L=2u W=30u AD=80p AS=90p PD=40u PS=40u m=2\n\
+             .model x {model}\n\
+             Vdd dd 0 {supply}\n\
+             Rd dd d {rd}\n\
+             Rs s 0 200\n\
+             Rg gg g {rg}\n\
+             Vg gg 0 PULSE(0 {supply} 2n {rise} 1n 10n 30n)\n\
+             Cl d 0 10f\n\
+             .tran 0.1n 30n"
+        )
+    };
+    let level1 = "NMOS(TOX=10n VTO=0.8 KP=80u PHI=0.5 RD=20 LAMBDA=0)";
+    let level2 = "PMOS(LEVEL=2 TOX=20n VTO=-0.4 XJ=1u LD=0.05u NFS=3e11 UO=700 RSH=50 \
+                  JS=1e-6 UCRIT=6e4 UEXP=0.3 NEFF=3)";
+    for (body, points) in [
+        (
+            circuit(level1, 5.0, "1k", "10", "0.1n"),
+            [
+                (12.5, [1.122932, 0.332343]),
+                (12.64, [2.758209, 0.208846]),
+                (13.0, [4.997714, -0.250523]),
+                (13.06, [4.999995, 0.0]),
+                (13.12, [5.0, 0.0]),
+            ],
+        ),
+        (
+            circuit(level2, -5.0, "1k", "2k", "3n"),
+            [
+                (15.5, [-1.384078, -0.585610]),
+                (15.86, [-1.789914, -0.459025]),
+                (15.9, [-2.482766, -0.302491]),
+                (16.0, [-3.928677, -0.066162]),
+                (16.3, [-4.998479, 0.033569]),
+            ],
+        ),
+    ] {
+        assert_voltages(&body, ["d", "s"], &points, 5e-4);
     }
 }
