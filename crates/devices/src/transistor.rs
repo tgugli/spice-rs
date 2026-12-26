@@ -74,13 +74,32 @@ pub(crate) trait Model {
     fn charges(&self, v: &[f64], hist: &[History], f: impl FnMut(usize, &Flow, f64));
 
     /// Set the state variables that aren't charges, if there are any, in
-    /// `hist` once the voltages `v` are accepted.
-    fn remember(&self, _v: &[f64], _hist: &mut [History]) {}
+    /// `hist` once the voltages `v` are accepted at the end of `step`, or for
+    /// `v` at rest without one.
+    fn remember(&self, _v: &[f64], _step: Option<&Step>, _hist: &mut [History]) {}
+
+    /// Hand to `f` what a delay in the currents changes about them at the end
+    /// of `step`, if the model has any.
+    fn delay(&self, _v: &[f64], _step: &Step, _hist: &[History], _f: impl FnMut(&Flow)) {}
+
+    /// The same for a small signal of angular frequency `omega`, rad/s.
+    fn delay_ac(&self, _v: &[f64], _omega: f64) -> Option<Transadmittance> {
+        None
+    }
 
     /// Its noise at `v`, or `None` if that isn't implemented.
     fn noise(&self, _v: &[f64]) -> Option<Noise> {
         None
     }
+}
+
+/// A small-signal current between the ends `current` that follows the voltage
+/// between the ends `voltage`: `g + j b` times it, S.
+pub(crate) struct Transadmittance {
+    pub current: (End, End),
+    pub voltage: (End, End),
+    pub g: f64,
+    pub b: f64,
 }
 
 /// A model's noise.
@@ -192,7 +211,7 @@ impl<M: Model> Transistor<M> {
     }
 
     /// Hand the current of every charge over `step`, at `v`, to `f`, with
-    /// the rounding of the charge as a current.
+    /// the rounding of the charge as a current, and what a delay changes.
     fn charge_currents_at(
         &self,
         v: &[f64],
@@ -204,6 +223,9 @@ impl<M: Model> Transistor<M> {
             let (a, c) = step.derivative(&hist[j]);
             self.branch(flow, (a, c), |b| f(b, rounding * a.abs()));
         });
+        self.model.delay(v, step, hist, |flow| {
+            self.branch(flow, (1.0, 0.0), |b| f(b, 0.0));
+        });
     }
 
     /// The state history at rest at `v`.
@@ -214,7 +236,7 @@ impl<M: Model> Transistor<M> {
                 ..History::default()
             };
         }
-        self.model.remember(v, hist);
+        self.model.remember(v, None, hist);
     }
 }
 
@@ -256,6 +278,10 @@ impl<M: Model> Device for Transistor<M> {
             self.rest(v, hist);
             self.model.charges(v, hist, |_, flow, _| stamp(flow, true));
         });
+        if let Some(d) = self.at(a.x_op, |v| self.model.delay_ac(v, a.omega)) {
+            let at = |(p, n): (End, End)| (self.ends[p], self.ends[n]);
+            ac::transadmittance(sys, a.n, at(d.current), at(d.voltage), d.g, d.b);
+        }
     }
 
     fn noise(&self, a: &Ac) -> Option<Vec<NoiseSource>> {
@@ -321,7 +347,7 @@ impl<M: Model> Reactive for Transistor<M> {
                     *h = step.advance(h, q);
                 }
             }
-            self.model.remember(v, hist);
+            self.model.remember(v, Some(step), hist);
         });
     }
 }

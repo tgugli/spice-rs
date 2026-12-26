@@ -41,10 +41,6 @@ impl Lead {
         }
     }
 
-    pub fn terminal(&self) -> Node {
-        self.terminal
-    }
-
     pub fn inner(&self) -> Node {
         self.inner
     }

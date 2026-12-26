@@ -84,7 +84,7 @@ use crate::limiting::{fetlim, pnjlim};
 use crate::series::channel_leads;
 use crate::temperature::{kelvin, Temps};
 use crate::transistor::{End, Flow, Instance, Model as TransistorModel, Noise, Place, Transistor};
-use crate::{thermal_voltage, Build, Device, DeviceError, History, Quantity, GMIN};
+use crate::{thermal_voltage, Build, Device, DeviceError, History, Quantity, Step, GMIN};
 use spice_compact::{Params, Polarity};
 use spice_netlist::{Element, Model};
 
@@ -701,7 +701,7 @@ impl TransistorModel for Fet {
         }
     }
 
-    fn remember(&self, v: &[f64], hist: &mut [History]) {
+    fn remember(&self, v: &[f64], _: Option<&Step>, hist: &mut [History]) {
         if let (Fet::Two(_), [vgs, vgd, ..]) = (self, hist) {
             (vgs.y, vgd.y) = (v[0], v[1]);
         }
