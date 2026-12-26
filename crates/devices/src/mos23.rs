@@ -250,10 +250,6 @@ fn in_mode([vgs, vds, vbs]: [f64; 3]) -> [f64; 3] {
 }
 
 impl Intrinsic for Mos23 {
-    fn polarity(&self) -> Polarity {
-        self.polarity
-    }
-
     fn eval(&self, v: [f64; 3]) -> MosEval {
         let [_, vds, vbs] = v;
         let c = self.channel(in_mode(v));

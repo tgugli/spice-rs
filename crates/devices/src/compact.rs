@@ -1,9 +1,9 @@
 //! MOSFETs whose model gives a current and a charge for every terminal (the
 //! BSIM models), as [`Model`]s of the shared transistor.
 
-use crate::mosfet::limit;
+use crate::mosfet::{self, bias, limit, VOLTAGES};
 use crate::transistor::{End, Flow, Model};
-use crate::Quantity;
+use crate::{History, Quantity};
 use spice_compact::{Compact, Terminals};
 use std::cell::Cell;
 
@@ -42,17 +42,6 @@ impl Recent {
     }
 }
 
-/// The gate, drain, source and bulk, in the order of [`Terminals`] with the
-/// source last.
-const GATE: End = 0;
-const DRAIN: End = 1;
-const BULK: End = 2;
-const SOURCE: End = 3;
-
-/// `vgs`, `vds` and `vbs`. Every current and charge is from the positive end
-/// of one of them to the source, and depends on all three.
-const VOLTAGES: [(End, End); 3] = [(GATE, SOURCE), (DRAIN, SOURCE), (BULK, SOURCE)];
-
 /// Such a model, which remembers what it was last asked.
 pub(crate) struct CompactModel {
     model: Box<dyn Compact>,
@@ -74,11 +63,9 @@ impl CompactModel {
     }
 }
 
-fn bias(v: &[f64]) -> [f64; 3] {
-    [v[0], v[1], v[2]]
-}
-
-/// Hand each of `terminals`, evaluated at `v`, to `f` with its index.
+/// Hand each of `terminals`, evaluated at `v`, to `f` with its index. Each
+/// is from the positive end of one of the [`VOLTAGES`] to the source, and
+/// depends on all three.
 fn flows(v: &[f64], terminals: Terminals, f: &mut dyn FnMut(usize, &Flow)) {
     for (k, i) in terminals.into_iter().enumerate() {
         let (from, to) = VOLTAGES[k];
@@ -102,11 +89,8 @@ impl Model for CompactModel {
         v.copy_from_slice(&self.model.dc_start());
     }
 
-    /// `ic=` gives `vds`, `vgs` and `vbs`.
     fn initial(&self, ic: &[f64], v: &mut [f64]) {
-        for (given, k) in ic.iter().zip([1, 0, 2]) {
-            v[k] = *given;
-        }
+        mosfet::initial(ic, v);
     }
 
     fn limit(&self, old: &[f64], v: &mut [f64]) -> bool {
@@ -119,7 +103,7 @@ impl Model for CompactModel {
         limited
     }
 
-    fn currents(&self, v: &[f64], f: &mut dyn FnMut(&Flow)) {
+    fn currents(&self, v: &[f64], mut f: impl FnMut(&Flow)) {
         let i = self.currents.at(bias(v), |v| self.model.currents(v));
         flows(v, i, &mut |_, flow| f(flow));
     }
@@ -136,7 +120,7 @@ impl Model for CompactModel {
     /// Some charges are large at no bias at all (the bulk's under the gate),
     /// and are only known to their own rounding. Over a short step that is
     /// more current than the voltages' rounding accounts for.
-    fn charges(&self, v: &[f64], f: &mut dyn FnMut(usize, &Flow, f64)) {
+    fn charges(&self, v: &[f64], _: &[History], mut f: impl FnMut(usize, &Flow, f64)) {
         let q = self.charges_at(v);
         let size = q.iter().map(|q| q.v.abs()).sum();
         flows(v, q, &mut |k, flow| f(k, flow, size));

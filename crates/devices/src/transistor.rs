@@ -11,8 +11,8 @@
 use crate::device::{voltage, Branch};
 use crate::series::{self, Lead};
 use crate::{
-    ac, Ac, Bind, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Quantity, Reactive, Step,
-    Tran, Unknowns,
+    ac, noise, Ac, Bind, Dc, Device, DeviceError, History, Lin, Node, NoiseSource, Nonlinear,
+    Quantity, Reactive, Step, Tran, Unknowns,
 };
 use spice_compact::Polarity;
 use spice_mna::System;
@@ -20,10 +20,12 @@ use spice_mna::System;
 /// One of a transistor's ends, as its model numbers them.
 pub(crate) type End = usize;
 
+/// The most ends a model numbers.
+const MOST_ENDS: usize = 5;
 /// The most voltages a model is evaluated at, or that control one flow.
 const MOST_VOLTAGES: usize = 4;
 /// The most state variables a model has.
-const MOST_STATES: usize = 3;
+const MOST_STATES: usize = 11;
 
 /// What flows from one end through the transistor to another at one bias: a
 /// current, A, or a charge, C, that is positive at `from`.
@@ -56,7 +58,7 @@ pub(crate) trait Model {
     fn limit(&self, old: &[f64], v: &mut [f64]) -> bool;
 
     /// Hand every static current at `v` to `f`.
-    fn currents(&self, v: &[f64], f: &mut dyn FnMut(&Flow));
+    fn currents(&self, v: &[f64], f: impl FnMut(&Flow));
 
     /// Its state variables: at least one if it stores any charge.
     fn states(&self) -> &'static [Quantity];
@@ -67,8 +69,28 @@ pub(crate) trait Model {
     /// Hand every charge at `v` to `f`, as `f(j, charge, rounding)`: `j` is
     /// the charge's state variable, and `rounding` the size of the terms it
     /// is made of, C, where they are larger than its derivatives times the
-    /// voltages show.
-    fn charges(&self, v: &[f64], f: &mut dyn FnMut(usize, &Flow, f64));
+    /// voltages show. `hist` is the history of the state variables, for a
+    /// charge that depends on the path the voltages took.
+    fn charges(&self, v: &[f64], hist: &[History], f: impl FnMut(usize, &Flow, f64));
+
+    /// Set the state variables that aren't charges, if there are any, in
+    /// `hist` once the voltages `v` are accepted.
+    fn remember(&self, _v: &[f64], _hist: &mut [History]) {}
+
+    /// Its noise at `v`, or `None` if that isn't implemented.
+    fn noise(&self, _v: &[f64]) -> Option<Noise> {
+        None
+    }
+}
+
+/// A model's noise.
+pub(crate) struct Noise {
+    /// Thermal voltage at the transistor's temperature, V.
+    pub vt: f64,
+    /// Conductances with thermal noise: their ends, and S.
+    pub thermal: Vec<(End, End, f64)>,
+    /// Currents with shot noise: their ends, and A.
+    pub shot: Vec<(End, End, f64)>,
 }
 
 /// Where an end of the transistor is in the circuit.
@@ -95,17 +117,18 @@ pub(crate) struct Instance {
 pub(crate) struct Transistor<M> {
     i: Instance,
     /// The node of each end, up to date after `bind`.
-    ends: Vec<Node>,
+    ends: [Node; MOST_ENDS],
     model: M,
 }
 
 impl<M: Model> Transistor<M> {
     pub fn new(i: Instance, model: M) -> Transistor<M> {
+        assert!(i.places.len() <= MOST_ENDS);
         assert!(model.voltages().len() <= MOST_VOLTAGES);
         assert!(model.states().len() <= MOST_STATES);
         let mut new = Transistor {
             i,
-            ends: Vec::new(),
+            ends: [None; MOST_ENDS],
             model,
         };
         new.find_ends();
@@ -118,7 +141,9 @@ impl<M: Model> Transistor<M> {
             Place::Inner(k) => leads[k].inner(),
             Place::Node(n) => n,
         };
-        self.ends = self.i.places.iter().map(node).collect();
+        for (end, place) in self.ends.iter_mut().zip(&self.i.places) {
+            *end = node(place);
+        }
     }
 
     fn sign(&self) -> f64 {
@@ -126,13 +151,16 @@ impl<M: Model> Transistor<M> {
     }
 
     /// Put the model's voltages in solution `x` into `v`.
+    #[inline(always)]
     fn bias(&self, x: &[f64], v: &mut [f64]) {
+        let sign = self.sign();
         for (v, &(p, n)) in v.iter_mut().zip(self.model.voltages()) {
-            *v = self.sign() * voltage(x, self.ends[p], self.ends[n]);
+            *v = sign * voltage(x, self.ends[p], self.ends[n]);
         }
     }
 
     /// Call `f` with the model's voltages in solution `x`.
+    #[inline]
     fn at<T>(&self, x: &[f64], f: impl FnOnce(&[f64]) -> T) -> T {
         let mut v = [0.0; MOST_VOLTAGES];
         let v = &mut v[..self.model.voltages().len()];
@@ -141,7 +169,8 @@ impl<M: Model> Transistor<M> {
     }
 
     /// Hand `a` times `flow` plus `c` to `f`, as a current of the circuit.
-    fn branch(&self, flow: &Flow, (a, c): (f64, f64), f: &mut dyn FnMut(&Branch)) {
+    #[inline]
+    fn branch(&self, flow: &Flow, (a, c): (f64, f64), f: impl FnOnce(&Branch)) {
         let mut controls = [(None, None, 0.0, 0.0); MOST_VOLTAGES];
         let controls = &mut controls[..flow.controls.len()];
         for (to, &(p, n, v, d)) in controls.iter_mut().zip(flow.controls) {
@@ -157,9 +186,9 @@ impl<M: Model> Transistor<M> {
     }
 
     /// Hand every static current at `v` to `f`.
-    fn currents_at(&self, v: &[f64], f: &mut dyn FnMut(&Branch)) {
+    fn currents_at(&self, v: &[f64], mut f: impl FnMut(&Branch)) {
         self.model
-            .currents(v, &mut |flow| self.branch(flow, (1.0, 0.0), f));
+            .currents(v, |flow| self.branch(flow, (1.0, 0.0), &mut f));
     }
 
     /// Hand the current of every charge over `step`, at `v`, to `f`, with
@@ -169,11 +198,11 @@ impl<M: Model> Transistor<M> {
         v: &[f64],
         step: &Step,
         hist: &[History],
-        f: &mut dyn FnMut(&Branch, f64),
+        mut f: impl FnMut(&Branch, f64),
     ) {
-        self.model.charges(v, &mut |j, flow, rounding| {
+        self.model.charges(v, hist, |j, flow, rounding| {
             let (a, c) = step.derivative(&hist[j]);
-            self.branch(flow, (a, c), &mut |b| f(b, rounding * a.abs()));
+            self.branch(flow, (a, c), |b| f(b, rounding * a.abs()));
         });
     }
 
@@ -185,6 +214,7 @@ impl<M: Model> Transistor<M> {
                 ..History::default()
             };
         }
+        self.model.remember(v, hist);
     }
 }
 
@@ -220,9 +250,25 @@ impl<M: Model> Device for Transistor<M> {
             }
         };
         self.at(a.x_op, |v| {
-            self.model.currents(v, &mut |flow| stamp(flow, false));
-            self.model.charges(v, &mut |_, flow, _| stamp(flow, true));
+            self.model.currents(v, |flow| stamp(flow, false));
+            let mut hist = [History::default(); MOST_STATES];
+            let hist = &mut hist[..self.model.states().len()];
+            self.rest(v, hist);
+            self.model.charges(v, hist, |_, flow, _| stamp(flow, true));
         });
+    }
+
+    fn noise(&self, a: &Ac) -> Option<Vec<NoiseSource>> {
+        let Noise { vt, thermal, shot } = self.at(a.x_op, |v| self.model.noise(v))?;
+        let end = |k: End| self.ends[k];
+        let thermal = thermal
+            .into_iter()
+            .map(|(p, n, g)| noise::thermal(end(p), end(n), g, vt));
+        let shot = shot
+            .into_iter()
+            .map(|(p, n, i)| noise::shot(end(p), end(n), i));
+        let leads = series::noise(&self.i.leads, vt);
+        Some(thermal.chain(shot).chain(leads).collect())
     }
 
     fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {
@@ -269,12 +315,13 @@ impl<M: Model> Reactive for Transistor<M> {
         self.at(x, |v| {
             let mut next = [None; MOST_STATES];
             self.model
-                .charges(v, &mut |j, flow, _| next[j] = Some(flow.value));
+                .charges(v, hist, |j, flow, _| next[j] = Some(flow.value));
             for (h, q) in hist.iter_mut().zip(next) {
                 if let Some(q) = q {
                     *h = step.advance(h, q);
                 }
             }
+            self.model.remember(v, hist);
         });
     }
 }
@@ -311,15 +358,15 @@ impl<M: Model> Nonlinear for Transistor<M> {
     }
 
     fn load(&self, sys: &mut System, eval: &[f64]) {
-        self.currents_at(eval, &mut |b| b.stamp(sys));
+        self.currents_at(eval, |b| b.stamp(sys));
     }
 
     fn currents(&self, x: &[f64], add: &mut dyn FnMut(Node, f64, f64)) {
-        self.at(x, |v| self.currents_at(v, &mut |b| b.report(x, add)));
+        self.at(x, |v| self.currents_at(v, |b| b.report(x, add)));
     }
 
     fn load_charges(&self, sys: &mut System, eval: &[f64], step: &Step, hist: &[History]) {
-        self.charge_currents_at(eval, step, hist, &mut |b, _| b.stamp(sys));
+        self.charge_currents_at(eval, step, hist, |b, _| b.stamp(sys));
     }
 
     fn charge_currents(
@@ -330,7 +377,7 @@ impl<M: Model> Nonlinear for Transistor<M> {
         add: &mut dyn FnMut(Node, f64, f64),
     ) {
         self.at(x, |v| {
-            self.charge_currents_at(v, step, hist, &mut |b, rounding| {
+            self.charge_currents_at(v, step, hist, |b, rounding| {
                 b.report(x, add);
                 if rounding > 0.0 {
                     add(b.from, 0.0, rounding);
