@@ -20,6 +20,7 @@
 //!   jump, switch and repair of the integration starts a new segment, in one
 //!   place ([`Stepper::restart`]).
 //! - `control`: whether a step is accurate enough, and the next one's length.
+//! - `cross`: jumps that no step is short enough to follow.
 //! - `breaks`: the times that steps must end at.
 //! - `output`: the reported samples.
 //!
@@ -59,13 +60,16 @@
 //!   something it records did change slope there (by more than
 //!   [`crate::past`]'s tolerance), that later time becomes a breakpoint too.
 //! - A time point where Newton-Raphson doesn't converge is retried with an
-//!   eighth of the step. A step that would fall below `1e-11 tmax` (ngspice's
+//!   eighth of the step. Where that, or the error checks, leave next to
+//!   nothing of the step because a voltage jumps, the run crosses the jump
+//!   (see `cross`). Otherwise a step that would fall below `1e-11 tmax` (ngspice's
 //!   minimum), for either reason, ends the run with
 //!   [`SimError::NoConvergence`] naming the time: the tolerance is never
 //!   loosened to get past it.
 
 mod breaks;
 mod control;
+mod cross;
 mod output;
 mod segment;
 
@@ -170,8 +174,12 @@ struct Stepper<'a> {
     samples: Samples,
     /// The length of the next step, before it is fitted to the breakpoints.
     h: f64,
-    /// Whether the next step ends a ringing of the trapezoidal rule.
+    /// Whether the next step ends a ringing of the trapezoidal rule, or
+    /// crosses a jump: the next segment starts after it.
     healing: bool,
+    /// How many jumps of a voltage it has crossed since its last step of an
+    /// ordinary length.
+    crossings: usize,
 }
 
 /// The transient run of `c` from `start`, with steps of at most `h_max`,
@@ -227,12 +235,16 @@ impl<'a> Stepper<'a> {
             logs,
             samples,
             healing: false,
+            crossings: 0,
         })
     }
 
     /// Try one step towards the breakpoint `next`: accept it, or set the
     /// length of the next try.
     fn step(&mut self, next: f64) -> Result<(), SimError> {
+        if self.cross(next)? {
+            return Ok(());
+        }
         let (step, hits) = self.plan(next)?;
         let Some(trial) = self.solve(step, hits)? else {
             return Ok(());
@@ -241,7 +253,7 @@ impl<'a> Stepper<'a> {
             self.h = step.h / 2.0;
             return Ok(());
         }
-        let resolution = JUMP_RES * self.h_max.min(self.breaks.gap(next));
+        let resolution = JUMP_RES * self.scale(next);
         let verdict =
             self.control
                 .judge(&trial, &self.now, &mut self.segment, &self.logs, resolution);
@@ -258,9 +270,21 @@ impl<'a> Stepper<'a> {
                 self.h = (HEAL * step.h).max(step.h.min(resolution));
             }
             Verdict::Retry { h } => self.h = h,
-            Verdict::Accept { h, jumps } => self.accept(trial, h, jumps)?,
+            Verdict::Accept { h, jumps } => {
+                if step.h > resolution {
+                    self.crossings = 0;
+                }
+                self.accept(trial, h, jumps)?;
+            }
         }
         Ok(())
+    }
+
+    /// What the step control's time resolutions are relative to: the gap
+    /// between the breakpoints around the run, or the largest step if that is
+    /// shorter.
+    fn scale(&self, next: f64) -> f64 {
+        self.h_max.min(self.breaks.gap(next))
     }
 
     /// The next step, and whether it ends at the breakpoint `next`.
@@ -323,21 +347,10 @@ impl<'a> Stepper<'a> {
                 *p = b + r * (b - a);
             }
         }
-        let mut eval = vec![0.0; c.eval_len];
-        for (d, slot, states) in c.nonlinear() {
-            d.eval_from(&x, &hist[states], &mut eval[slot]);
-        }
+        let mut eval = self.eval_at(&x);
         let eval_start = eval.clone();
         let context = format!("in the transient analysis at t={:e}", step.t);
-        let params = newton::Params {
-            max_iterations: self.options.tran_max_iterations,
-            context: &context,
-            dc_hint: false,
-            tol: self.options.newton_tolerances(),
-            damping: false,
-            charges: Some((&step, hist)),
-            solver: self.options.solver,
-        };
+        let params = self.newton_params(&step, &context);
         if let Err(e) = newton::solve(c, &lin, &mut x, &mut eval, &params) {
             self.h = step.h / NEWTON_CUT;
             if self.h >= self.h_min {
@@ -366,6 +379,29 @@ impl<'a> Stepper<'a> {
             eval,
             event,
         }))
+    }
+
+    /// The nonlinear devices' evaluation points at `x`, after the last
+    /// accepted point.
+    fn eval_at(&self, x: &[f64]) -> Vec<f64> {
+        let mut eval = vec![0.0; self.c.eval_len];
+        for (d, slot, states) in self.c.nonlinear() {
+            d.eval_from(x, &self.now.hist[states], &mut eval[slot]);
+        }
+        eval
+    }
+
+    /// How to solve `step` from the last accepted point.
+    fn newton_params<'p>(&'p self, step: &'p Step, context: &'p str) -> newton::Params<'p> {
+        newton::Params {
+            max_iterations: self.options.tran_max_iterations,
+            context,
+            dc_hint: false,
+            tol: self.options.newton_tolerances(),
+            damping: false,
+            charges: Some((step, &self.now.hist)),
+            solver: self.options.solver,
+        }
     }
 
     /// Accept `trial`. The next step is `h` long unless a new segment starts
