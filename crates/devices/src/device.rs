@@ -788,27 +788,21 @@ pub struct Branch<'a> {
 impl Branch<'_> {
     /// Stamp the current so that it is exact at the bias point and tangent
     /// there.
+    #[inline]
     pub fn stamp(&self, sys: &mut System) {
-        const MOST: usize = 4;
-        assert!(self.controls.len() <= MOST);
-        let n = 2 * self.controls.len();
-        let mut out: [(Node, f64); 2 * MOST] = [(None, 0.0); 2 * MOST];
-        let mut constant = self.amps;
-        for (pair, &(p, q, v, g)) in out.as_chunks_mut::<2>().0.iter_mut().zip(self.controls) {
-            // A p-type device's sign appears in the voltage and in the
-            // current, so it cancels here.
-            pair[0] = (p, g);
-            pair[1] = (q, -g);
-            constant -= g * v;
-        }
-        sys.add_group(self.from, &out[..n]);
-        let into = out.map(|(k, g)| (k, -g));
-        sys.add_group(self.to, &into[..n]);
+        // A p-type device's sign appears in the voltage and in the current,
+        // so it cancels in the derivatives.
+        let controls = self.controls.iter();
+        let constant = controls
+            .clone()
+            .fold(self.amps, |rest, &(_, _, v, g)| rest - g * v);
+        sys.controlled(self.from, self.to, controls.map(|&(p, q, _, g)| (p, q, g)));
         sys.current(self.from, self.to, self.sign * constant);
     }
 
     /// Report the current at solution `x` to `add` (see
     /// [`Nonlinear::currents`]).
+    #[inline]
     pub fn report(&self, x: &[f64], add: &mut dyn FnMut(Node, f64, f64)) {
         let v = |n: Node| n.map_or(0.0, |i| x[i].abs());
         let rounding = self

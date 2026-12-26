@@ -89,7 +89,7 @@
 //!   does (`vgs = VTO`, `vds = 0`, `vbs = -1`; all 0 with `off`, which only
 //!   chooses where the iteration starts) and limited as ngspice does:
 //!   `fetlim` on `vgs` (or `vgd` in inverse mode), `limvds` on `vds`, and
-//!   and the crate's shared `pnjlim` (see [`crate::device::pnjlim`]) on
+//!   the crate's shared `pnjlim` (see [`crate::limiting::pnjlim`]) on
 //!   the forward bulk junction.
 //! - AC: the conductances, transconductances and capacitances at the
 //!   operating point, and `RD`, `RS`.
@@ -99,18 +99,14 @@
 //!   the gate's three voltages are state variables.
 
 use crate::compact::CompactModel;
-use crate::device::{voltage, Branch, Depletion, Extras};
+use crate::device::{Depletion, Extras};
 use crate::limiting::{fetlim, limvds, pnjlim};
-use crate::series::{self, channel_leads, siemens, Lead};
+use crate::series::{channel_leads, siemens};
 use crate::temperature::{kelvin, Temps};
-use crate::transistor::{Instance, Place, Transistor};
-use crate::{
-    ac, mos23, noise, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource,
-    Nonlinear, Quantity, Reactive, Step, Tran, Unknowns, GMIN, T_NOMINAL,
-};
+use crate::transistor::{End, Flow, Instance, Model as TransistorModel, Noise, Place, Transistor};
+use crate::{mos23, Build, Device, DeviceError, History, Quantity, GMIN, T_NOMINAL};
 pub use spice_compact::Polarity;
 use spice_compact::{Card, Fingers, Geometry};
-use spice_mna::System;
 use spice_netlist::{Element, Model};
 
 /// ngspice's default channel length and width, m (`CKTdefaultMosL` and
@@ -632,8 +628,6 @@ pub(crate) fn limit(
 /// any level. Every bias is `[vgs, vds, vbs]`, in the NMOS frame (see
 /// [`Mos1`]).
 pub(crate) trait Intrinsic {
-    fn polarity(&self) -> Polarity;
-
     /// The channel and junctions at bias `v`.
     fn eval(&self, v: [f64; 3]) -> MosEval;
 
@@ -648,10 +642,6 @@ pub(crate) trait Intrinsic {
 }
 
 impl Intrinsic for Mos1 {
-    fn polarity(&self) -> Polarity {
-        self.polarity
-    }
-
     fn eval(&self, v: [f64; 3]) -> MosEval {
         Mos1::eval(self, v)
     }
@@ -795,18 +785,44 @@ pub(crate) fn meyer_split(
     ]
 }
 
-/// A MOSFET instance: optional `RD` from `d` to `dp` and `RS` from `s` to
-/// `sp`, and the intrinsic device between `dp`, `g`, `sp` and `b`.
-pub struct MosDevice {
-    /// The drain's and the source's.
-    leads: [Lead; 2],
-    g: Node,
-    b: Node,
-    parts: Parts,
-    /// Whether a DC solution starts with the transistor off.
-    off: bool,
-    /// `ic=`: vds, vgs, vbs, V, as many as are given.
-    ic: Vec<f64>,
+/// The ends of a MOSFET, as every MOSFET model numbers them.
+const GATE: End = 0;
+const DRAIN: End = 1;
+const BULK: End = 2;
+const SOURCE: End = 3;
+
+/// The voltages every MOSFET is evaluated at: `vgs`, `vds` and `vbs`.
+pub(crate) const VOLTAGES: [(End, End); 3] = [(GATE, SOURCE), (DRAIN, SOURCE), (BULK, SOURCE)];
+
+/// The [`VOLTAGES`] in `v`.
+pub(crate) fn bias(v: &[f64]) -> [f64; 3] {
+    [v[0], v[1], v[2]]
+}
+
+/// Put the voltages of `ic=`, `vds`, `vgs` and `vbs`, into `v`.
+pub(crate) fn initial(ic: &[f64], v: &mut [f64]) {
+    for (given, k) in ic.iter().zip([1, 0, 2]) {
+        v[k] = *given;
+    }
+}
+
+/// The MOSFET on element line `e`, with drain and source resistances of
+/// `ohms`.
+fn instance(e: &Element, b: &Build, ohms: [f64; 2], polarity: Polarity, off: bool) -> Instance {
+    let [d, g, s, bulk] = std::array::from_fn(|i| b.node(&e.card.nodes[i]));
+    Instance {
+        leads: channel_leads(&e.name, [d, s], ohms.map(siemens)).into(),
+        // Gate, drain, bulk and source.
+        places: vec![
+            Place::Node(g),
+            Place::Inner(0),
+            Place::Node(bulk),
+            Place::Inner(1),
+        ],
+        polarity,
+        off,
+        ic: e.card.ic.clone(),
+    }
 }
 
 /// The states: the voltages from the gate to source, drain and bulk; half of
@@ -869,19 +885,9 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
     };
     x.finish()?;
     let parts = parts.map_err(|why| DeviceError::at(e.line, format!("{}: {why}", e.name)))?;
-    let node = |i: usize| b.node(&e.card.nodes[i]);
-    Ok(Box::new(MosDevice {
-        leads: channel_leads(
-            &e.name,
-            [node(0), node(2)],
-            [parts.rd, parts.rs].map(siemens),
-        ),
-        g: node(1),
-        b: node(3),
-        parts,
-        off,
-        ic: e.card.ic.clone(),
-    }))
+    let ohms = [parts.rd, parts.rs];
+    let instance = instance(e, b, ohms, polarity, off);
+    Ok(Box::new(Transistor::new(instance, parts)))
 }
 
 /// Read the card of a model from a crate of its own (BSIM3, BSIM4), and its
@@ -981,52 +987,17 @@ fn build_compact(
     let model = card
         .at(&geometry, temps.t, temps.tnom, b.gmin())
         .map_err(|why| DeviceError::at(e.line, format!("{}: {why}", e.name)))?;
-    let node = |i: usize| b.node(&e.card.nodes[i]);
-    let resistances = [rd, rs].map(|r| siemens(r / geometry.m));
-    let instance = Instance {
-        leads: channel_leads(&e.name, [node(0), node(2)], resistances).into(),
-        // Gate, drain, bulk and source.
-        places: vec![
-            Place::Node(node(1)),
-            Place::Inner(0),
-            Place::Node(node(3)),
-            Place::Inner(1),
-        ],
-        polarity,
-        off,
-        ic: e.card.ic.clone(),
-    };
+    let ohms = [rd, rs].map(|r| r / geometry.m);
+    let instance = instance(e, b, ohms, polarity, off);
     Ok(Box::new(Transistor::new(
         instance,
         CompactModel::new(model),
     )))
 }
 
-impl MosDevice {
-    fn dp(&self) -> Node {
-        self.leads[0].inner()
-    }
-
-    fn sp(&self) -> Node {
-        self.leads[1].inner()
-    }
-
-    fn sign(&self) -> f64 {
-        self.parts.model.polarity().sign()
-    }
-
-    /// `[vgs, vds, vbs]` in solution `x`, in the NMOS frame.
-    fn bias(&self, x: &[f64]) -> [f64; 3] {
-        let s = self.sign();
-        [
-            s * voltage(x, self.g, self.sp()),
-            s * voltage(x, self.dp(), self.sp()),
-            s * voltage(x, self.b, self.sp()),
-        ]
-    }
-
+impl Parts {
     fn has_gate_capacitance(&self) -> bool {
-        self.parts.cox != 0.0 || self.parts.overlap.iter().any(|&c| c != 0.0)
+        self.cox != 0.0 || self.overlap.iter().any(|&c| c != 0.0)
     }
 
     /// The voltages from the gate to source, drain and bulk at bias `v`.
@@ -1036,16 +1007,12 @@ impl MosDevice {
     }
 
     /// The bulk junctions' charges at bias `v`: for source then drain, the
-    /// node, the junction voltage, the charge and the capacitance.
-    fn bulk_charges(&self, v: [f64; 3]) -> [(Node, f64, f64, f64); 2] {
+    /// end, the junction voltage, the charge and the capacitance.
+    fn bulk_charges(&self, v: [f64; 3]) -> [(End, f64, f64, f64); 2] {
         let [_, vds, vbs] = v;
-        [
-            (self.sp(), vbs, &self.parts.qbs),
-            (self.dp(), vbs - vds, &self.parts.qbd),
-        ]
-        .map(|(node, v, charge)| {
+        [(SOURCE, vbs, &self.qbs), (DRAIN, vbs - vds, &self.qbd)].map(|(end, v, charge)| {
             let (q, c) = charge.eval(v);
-            (node, v, q, c)
+            (end, v, q, c)
         })
     }
 
@@ -1055,11 +1022,11 @@ impl MosDevice {
     fn gate_charges(&self, v: [f64; 3], hist: &[History]) -> [(f64, [f64; 3]); 3] {
         // Each voltage's own derivatives.
         const ALONG: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [1.0, -1.0, 0.0], [1.0, 0.0, -1.0]];
-        let half = self.parts.model.meyer(v, self.parts.cox);
+        let half = self.model.meyer(v, self.cox);
         let volts = Self::gate_voltages(v);
         std::array::from_fn(|k| {
             let (h, dh) = half[k];
-            let cap = h + hist[HALF_CAP + k].y + self.parts.overlap[k];
+            let cap = h + hist[HALF_CAP + k].y + self.overlap[k];
             let dv = volts[k] - hist[V_GATE + k].y;
             (
                 hist[Q_GATE + k].y + dv * cap,
@@ -1067,187 +1034,63 @@ impl MosDevice {
             )
         })
     }
+}
 
-    /// Hand the currents of every charge over `step`, at bias `v`, to `f`.
-    fn charge_branches(
-        &self,
-        v: [f64; 3],
-        step: &Step,
-        hist: &[History],
-        f: &mut dyn FnMut(&Branch),
-    ) {
-        let sign = self.sign();
-        let (g, dp, sp, b) = (self.g, self.dp(), self.sp(), self.b);
-        if self.has_gate_capacitance() {
-            for (k, (q, dq)) in self.gate_charges(v, hist).into_iter().enumerate() {
-                let (a, c) = step.derivative(&hist[Q_GATE + k]);
-                f(&Branch {
-                    from: g,
-                    to: [sp, dp, b][k],
-                    sign,
-                    amps: a * q + c,
-                    controls: &[
-                        (g, sp, v[0], a * dq[0]),
-                        (dp, sp, v[1], a * dq[1]),
-                        (b, sp, v[2], a * dq[2]),
-                    ],
-                });
-            }
-        }
-        for ((node, v, q, cap), h) in self.bulk_charges(v).into_iter().zip(&hist[Q_BULK..]) {
-            let (a, c) = step.derivative(h);
-            f(&Branch {
-                from: b,
-                to: node,
-                sign,
-                amps: a * q + c,
-                controls: &[(b, node, v, a * cap)],
+impl TransistorModel for Parts {
+    fn voltages(&self) -> &'static [(End, End)] {
+        &VOLTAGES
+    }
+
+    fn dc_start(&self, v: &mut [f64]) {
+        v.copy_from_slice(&self.model.dc_start());
+    }
+
+    fn initial(&self, ic: &[f64], v: &mut [f64]) {
+        initial(ic, v);
+    }
+
+    fn limit(&self, old: &[f64], v: &mut [f64]) -> bool {
+        let (next, limited) = self.model.limit(bias(v), bias(old));
+        v.copy_from_slice(&next);
+        limited
+    }
+
+    /// The channel's, from the mode's drain to its source, and the bulk
+    /// junctions'.
+    fn currents(&self, v: &[f64], mut f: impl FnMut(&Flow)) {
+        let [vgs, vds, vbs] = bias(v);
+        let (vgd, vbd) = (vgs - vds, vbs - vds);
+        let e = self.model.eval([vgs, vds, vbs]);
+        let (from, to, [vgx, vdx, vbx]) = if e.mode > 0.0 {
+            (DRAIN, SOURCE, [vgs, vds, vbs])
+        } else {
+            (SOURCE, DRAIN, [vgd, -vds, vbd])
+        };
+        f(&Flow {
+            from,
+            to,
+            value: e.cdrain,
+            controls: &[
+                (GATE, to, vgx, e.gm),
+                (from, to, vdx, e.gds),
+                (BULK, to, vbx, e.gmbs),
+            ],
+        });
+        for (to, v, i, g) in [(SOURCE, vbs, e.cbs, e.gbs), (DRAIN, vbd, e.cbd, e.gbd)] {
+            f(&Flow {
+                from: BULK,
+                to,
+                value: i,
+                controls: &[(BULK, to, v, g)],
             });
         }
     }
 
-    /// The intrinsic device's Jacobian at `e`, as ngspice stamps it: the
-    /// rows of the bulk, drain and source (the gate draws no current).
-    fn jacobian(&self, e: &MosEval) -> [(Node, [(Node, f64); 4]); 3] {
-        let (xnrm, xrev) = if e.mode > 0.0 { (1.0, 0.0) } else { (0.0, 1.0) };
-        let (g, dp, sp, b) = (self.g, self.dp(), self.sp(), self.b);
-        let gmm = e.gm + e.gmbs;
-        [
-            (
-                b,
-                [(b, e.gbd + e.gbs), (dp, -e.gbd), (sp, -e.gbs), (g, 0.0)],
-            ),
-            (
-                dp,
-                [
-                    (dp, e.gds + e.gbd + xrev * gmm),
-                    (g, (xnrm - xrev) * e.gm),
-                    (b, -e.gbd + (xnrm - xrev) * e.gmbs),
-                    (sp, -e.gds - xnrm * gmm),
-                ],
-            ),
-            (
-                sp,
-                [
-                    (sp, e.gds + e.gbs + xnrm * gmm),
-                    (g, -(xnrm - xrev) * e.gm),
-                    (b, -e.gbs - (xnrm - xrev) * e.gmbs),
-                    (dp, -e.gds - xrev * gmm),
-                ],
-            ),
-        ]
-    }
-
-    /// The currents leaving the drain, source and bulk (in that order) into
-    /// the intrinsic device at `e`, real polarity.
-    fn terminal_currents(&self, e: &MosEval) -> [f64; 3] {
-        let s = self.sign();
-        let ch = e.mode * e.cdrain;
-        [s * (ch - e.cbd), s * (-ch - e.cbs), s * (e.cbs + e.cbd)]
-    }
-}
-
-impl Device for MosDevice {
-    fn unknowns(&self) -> Unknowns {
-        series::unknowns(&self.leads)
-    }
-
-    fn bind(&mut self, b: &Bind) -> Result<(), DeviceError> {
-        series::bind(&mut self.leads, b.internal);
-        Ok(())
-    }
-
-    fn dc_linear(&self, _dc: &Dc, out: &mut Vec<Lin>) -> Result<(), DeviceError> {
-        series::linear(&self.leads, out);
-        Ok(())
-    }
-
-    fn nonlinear(&self) -> Option<&dyn Nonlinear> {
-        Some(self)
-    }
-
-    fn load_ac(&self, sys: &mut System, a: &Ac) {
-        series::load_ac(&self.leads, sys, a);
-        let v = self.bias(a.x_op);
-        if self.has_gate_capacitance() {
-            let half = self.parts.model.meyer(v, self.parts.cox);
-            for (k, node) in [self.sp(), self.dp(), self.b].into_iter().enumerate() {
-                let cap = 2.0 * half[k].0 + self.parts.overlap[k];
-                ac::susceptance(sys, a.n, self.g, node, a.omega * cap);
-            }
-        }
-        for (node, _, _, cap) in self.bulk_charges(v) {
-            if cap != 0.0 {
-                ac::susceptance(sys, a.n, self.b, node, a.omega * cap);
-            }
-        }
-        let e = self.parts.model.eval(v);
-        for (row, terms) in self.jacobian(&e) {
-            sys.add_group(row, &terms);
-            sys.add_group(ac::im(a.n, row), &terms.map(|(c, v)| (ac::im(a.n, c), v)));
-        }
-    }
-
-    fn noise(&self, ac: &Ac) -> Option<Vec<NoiseSource>> {
-        let e = self.parts.model.eval(self.bias(ac.x_op));
-        let mut out = vec![noise::thermal(
-            self.dp(),
-            self.sp(),
-            2.0 / 3.0 * e.gm,
-            self.parts.vt,
-        )];
-        out.extend(series::noise(&self.leads, self.parts.vt));
-        Some(out)
-    }
-
-    fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {
-        series::linear(&self.leads, out);
-        Ok(())
-    }
-
-    fn breakpoints(&self, _tran: &Tran) -> Result<Vec<f64>, DeviceError> {
-        Ok(Vec::new())
-    }
-
-    fn reactive(&self) -> Option<&dyn Reactive> {
-        (self.has_gate_capacitance() || !self.parts.qbs.is_zero() || !self.parts.qbd.is_zero())
-            .then_some(self as &dyn Reactive)
-    }
-
-    fn uic_unknowns(&self, x: &mut [f64]) {
-        series::at_terminals(&self.leads, x);
-    }
-}
-
-impl MosDevice {
-    /// State variable `j` at bias `v`.
-    fn state_at(&self, j: usize, v: [f64; 3]) -> f64 {
-        match j {
-            // Without gate capacitances these hold nothing.
-            V_GATE..HALF_CAP if self.has_gate_capacitance() => Self::gate_voltages(v)[j],
-            Q_BULK.. => self.bulk_charges(v)[j - Q_BULK].2,
-            _ => 0.0,
-        }
-    }
-
-    /// Start the history from rest at bias `v`.
-    fn history_at(&self, v: [f64; 3], hist: &mut [History]) {
-        for (j, h) in hist.iter_mut().enumerate() {
-            *h = History {
-                y: self.state_at(j, v),
-                ..History::default()
-            };
-        }
-        let half = self.parts.model.meyer(v, self.parts.cox);
-        for (h, (c, _)) in hist[HALF_CAP..Q_GATE].iter_mut().zip(half) {
-            h.y = c;
-        }
-    }
-}
-
-impl Reactive for MosDevice {
     fn states(&self) -> &'static [Quantity] {
         use Quantity::{Charge, Untracked, Voltage};
+        if !self.has_gate_capacitance() && self.qbs.is_zero() && self.qbd.is_zero() {
+            return &[];
+        }
         &[
             Voltage, Voltage, Voltage, // V_GATE
             Untracked, Untracked, Untracked, // HALF_CAP
@@ -1256,119 +1099,62 @@ impl Reactive for MosDevice {
         ]
     }
 
-    fn state(&self, j: usize, x: &[f64]) -> f64 {
-        self.state_at(j, self.bias(x))
+    fn state(&self, j: usize, v: &[f64]) -> f64 {
+        match j {
+            // Without gate capacitances these hold nothing.
+            V_GATE..HALF_CAP if self.has_gate_capacitance() => Self::gate_voltages(bias(v))[j],
+            Q_BULK.. => self.bulk_charges(bias(v))[j - Q_BULK].2,
+            _ => 0.0,
+        }
     }
 
-    fn tran_init(&self, x_op: &[f64], hist: &mut [History]) {
-        self.history_at(self.bias(x_op), hist);
-    }
-
-    /// From the voltages of [`Nonlinear::uic_start`], so that the charges
-    /// start from `ic=`.
-    fn uic_init(&self, x: &[f64], hist: &mut [History]) {
-        let mut v = [0.0; 3];
-        self.uic_start(x, &[], &mut v);
-        self.history_at(v, hist);
-    }
-
-    fn tran_accept(&self, x: &[f64], step: &Step, hist: &mut [History]) {
-        let v = self.bias(x);
+    fn charges(&self, v: &[f64], hist: &[History], mut f: impl FnMut(usize, &Flow, f64)) {
         if self.has_gate_capacitance() {
-            let charges = self.gate_charges(v, hist);
-            let half = self.parts.model.meyer(v, self.parts.cox);
-            let volts = Self::gate_voltages(v);
-            for k in 0..3 {
-                hist[Q_GATE + k] = step.advance(&hist[Q_GATE + k], charges[k].0);
-                hist[HALF_CAP + k].y = half[k].0;
-                hist[V_GATE + k].y = volts[k];
+            let charges = self.gate_charges(bias(v), hist);
+            for (k, (q, dq)) in charges.into_iter().enumerate() {
+                let control = |j: usize| (VOLTAGES[j].0, VOLTAGES[j].1, v[j], dq[j]);
+                let flow = Flow {
+                    from: GATE,
+                    to: [SOURCE, DRAIN, BULK][k],
+                    value: q,
+                    controls: &[control(0), control(1), control(2)],
+                };
+                f(Q_GATE + k, &flow, 0.0);
             }
         }
-        for ((_, _, q, _), h) in self.bulk_charges(v).into_iter().zip(&mut hist[Q_BULK..]) {
-            *h = step.advance(h, q);
+        if self.states().is_empty() {
+            return;
         }
-    }
-}
-
-impl Nonlinear for MosDevice {
-    fn eval_points(&self) -> usize {
-        3
-    }
-
-    fn dc_start(&self, eval: &mut [f64]) {
-        if self.off {
-            eval.fill(0.0);
-        } else {
-            eval.copy_from_slice(&self.parts.model.dc_start());
+        for (k, (to, v, q, cap)) in self.bulk_charges(bias(v)).into_iter().enumerate() {
+            let flow = Flow {
+                from: BULK,
+                to,
+                value: q,
+                controls: &[(BULK, to, v, cap)],
+            };
+            f(Q_BULK + k, &flow, 0.0);
         }
     }
 
-    fn eval_from(&self, x: &[f64], _hist: &[History], eval: &mut [f64]) {
-        eval.copy_from_slice(&self.bias(x));
-    }
-
-    fn uic_start(&self, x: &[f64], hist: &[History], eval: &mut [f64]) {
-        self.eval_from(x, hist, eval);
-        // ic= gives vds, vgs and vbs as they are in the circuit; what it
-        // leaves out comes from the initial solution.
-        for (v, k) in self.ic.iter().zip([1, 0, 2]) {
-            eval[k] = self.sign() * v;
+    fn remember(&self, v: &[f64], hist: &mut [History]) {
+        if !self.has_gate_capacitance() {
+            return;
+        }
+        let half = self.model.meyer(bias(v), self.cox);
+        let volts = Self::gate_voltages(bias(v));
+        for k in 0..3 {
+            hist[HALF_CAP + k].y = half[k].0;
+            hist[V_GATE + k].y = volts[k];
         }
     }
 
-    fn limit(&self, x: &[f64], eval: &mut [f64]) -> bool {
-        let old = [eval[0], eval[1], eval[2]];
-        let (next, limited) = self.parts.model.limit(self.bias(x), old);
-        eval.copy_from_slice(&next);
-        limited
-    }
-
-    fn load(&self, sys: &mut System, eval: &[f64]) {
-        let v = [eval[0], eval[1], eval[2]];
-        let [vgs, vds, vbs] = v;
-        let (vgd, vbd) = (vgs - vds, vbs - vds);
-        let e = self.parts.model.eval(v);
-        for (row, terms) in self.jacobian(&e) {
-            sys.add_group(row, &terms);
-        }
-        // ngspice's equivalent currents (`ceqbs`, `ceqbd`, `cdreq`).
-        let s = self.sign();
-        let ceqbs = s * (e.cbs - e.gbs * vbs);
-        let ceqbd = s * (e.cbd - e.gbd * vbd);
-        let cdreq = if e.mode > 0.0 {
-            s * (e.cdrain - e.gds * vds - e.gm * vgs - e.gmbs * vbs)
-        } else {
-            -s * (e.cdrain + e.gds * vds - e.gm * vgd - e.gmbs * vbd)
-        };
-        sys.add_rhs(self.b, -(ceqbs + ceqbd));
-        sys.add_rhs(self.dp(), ceqbd - cdreq);
-        sys.add_rhs(self.sp(), cdreq + ceqbs);
-    }
-
-    fn currents(&self, x: &[f64], add: &mut dyn FnMut(Node, f64, f64)) {
-        let v = |n: Node| n.map_or(0.0, |i| x[i]).abs();
-        let e = self.parts.model.eval(self.bias(x));
-        let g = e.gm + e.gds + e.gmbs + e.gbd + e.gbs;
-        let rounding = g * (v(self.dp()) + v(self.g) + v(self.sp()) + v(self.b));
-        let [id, is, ib] = self.terminal_currents(&e);
-        add(self.dp(), id, rounding);
-        add(self.sp(), is, rounding);
-        add(self.b, ib, rounding);
-    }
-
-    fn load_charges(&self, sys: &mut System, eval: &[f64], step: &Step, hist: &[History]) {
-        let v = [eval[0], eval[1], eval[2]];
-        self.charge_branches(v, step, hist, &mut |b| b.stamp(sys));
-    }
-
-    fn charge_currents(
-        &self,
-        x: &[f64],
-        step: &Step,
-        hist: &[History],
-        add: &mut dyn FnMut(Node, f64, f64),
-    ) {
-        self.charge_branches(self.bias(x), step, hist, &mut |b| b.report(x, add));
+    fn noise(&self, v: &[f64]) -> Option<Noise> {
+        let e = self.model.eval(bias(v));
+        Some(Noise {
+            vt: self.vt,
+            thermal: vec![(DRAIN, SOURCE, 2.0 / 3.0 * e.gm)],
+            shot: Vec::new(),
+        })
     }
 }
 
@@ -1376,6 +1162,8 @@ impl Nonlinear for MosDevice {
 mod tests {
     use super::*;
     use crate::testing::bench;
+    use crate::{Dc, Lin, Nonlinear};
+    use spice_mna::System;
 
     fn model(kind: &str, params: &str) -> MosModel {
         let n = spice_netlist::parse(&format!("t\n.model mm {kind}({params})\n.end\n")).unwrap();

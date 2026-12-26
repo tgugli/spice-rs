@@ -289,15 +289,55 @@ impl System {
     /// in a ground column, or a ground row, are dropped.
     pub fn add_group(&mut self, r: Option<usize>, terms: &[(Option<usize>, f64)]) {
         let Some(row) = r else { return };
-        if let Some(c) = terms.iter().filter_map(|&(c, _)| c).find(|&c| c >= self.n) {
-            panic!("index out of bounds: column {c} in a system of {}", self.n);
-        }
         let start = self.terms.len();
-        self.terms.extend(
-            terms
-                .iter()
-                .filter_map(|&(c, val)| c.map(|col| Term { row, col, val })),
-        );
+        for &(c, val) in terms {
+            let Some(col) = c else { continue };
+            self.check_column(col);
+            self.terms.push(Term { row, col, val });
+        }
+        self.end_group(row, start);
+    }
+
+    /// The matrix terms of a current from node `from` to node `to` that
+    /// depends on voltages: for each, its two nodes (positive first) and the
+    /// current's derivative with respect to it. One group in each node's
+    /// equation (see [`System::add_group`]).
+    #[inline]
+    pub fn controlled(
+        &mut self,
+        from: Option<usize>,
+        to: Option<usize>,
+        controls: impl Iterator<Item = (Option<usize>, Option<usize>, f64)> + Clone,
+    ) {
+        for (row, sign) in [(from, 1.0), (to, -1.0)] {
+            let Some(row) = row else { continue };
+            let start = self.terms.len();
+            for (pos, neg, g) in controls.clone() {
+                for (col, val) in [(pos, sign * g), (neg, -sign * g)] {
+                    let Some(col) = col else { continue };
+                    self.check_column(col);
+                    self.terms.push(Term { row, col, val });
+                }
+            }
+            self.end_group(row, start);
+        }
+    }
+
+    /// Panics if `col` isn't a column. A row that isn't one fails later.
+    #[inline]
+    fn check_column(&self, col: usize) {
+        if col >= self.n {
+            panic!(
+                "index out of bounds: column {col} in a system of {}",
+                self.n
+            );
+        }
+    }
+
+    /// Make the terms from index `start` on, if there are any, a group of row
+    /// `row`.
+    #[inline]
+    fn end_group(&mut self, row: usize, start: usize) {
         if self.terms.len() > start {
             self.dense.take();
             self.groups.push((row, self.terms.len()));
@@ -305,6 +345,7 @@ impl System {
     }
 
     /// Add `v` to the right-hand side of equation `r`; nothing for ground.
+    #[inline]
     pub fn add_rhs(&mut self, r: Option<usize>, v: f64) {
         if let Some(r) = r {
             self.rhs[r] += v;
@@ -362,6 +403,7 @@ impl System {
 
     /// A fixed current `i` flowing from node `from`, through the element, to
     /// node `to`: it leaves `from` and enters `to`.
+    #[inline]
     pub fn current(&mut self, from: Option<usize>, to: Option<usize>, i: f64) {
         self.add_rhs(from, -i);
         self.add_rhs(to, i);
@@ -439,6 +481,24 @@ impl System {
     /// row adds its right-hand-side terms, then its matrix terms, each in
     /// stamping order.
     fn residual(&self, x: &[f64]) -> Vec<f64> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            /// The same with `mul_add` as one instruction instead of a call,
+            /// which a build for any x86-64 can't assume.
+            #[target_feature(enable = "fma")]
+            fn with_fma(sys: &System, x: &[f64]) -> Vec<f64> {
+                sys.residual_terms(x)
+            }
+            if std::arch::is_x86_feature_detected!("fma") {
+                // SAFETY: the processor has the feature that this needs.
+                return unsafe { with_fma(self, x) };
+            }
+        }
+        self.residual_terms(x)
+    }
+
+    #[inline(always)]
+    fn residual_terms(&self, x: &[f64]) -> Vec<f64> {
         let mut acc: Vec<TwoSum> = (0..self.n).map(|_| TwoSum::default()).collect();
         for &(r, v) in &self.rhs_terms {
             acc[r].add(v, 0.0);
