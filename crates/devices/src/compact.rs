@@ -1,40 +1,11 @@
 //! MOSFETs whose model gives a current and a charge for every terminal (the
-//! BSIM models): how such a model is placed in a circuit.
-//!
-//! The model works in the NMOS frame (a PMOS's voltages and currents are
-//! negated around it) on `vgs`, `vds` and `vbs` between the internal drain
-//! and source nodes that series resistances add.
+//! BSIM models), as [`Model`]s of the shared transistor.
 
-use crate::device::{voltage, Branch};
 use crate::mosfet::limit;
-use crate::series::{self, Lead};
-use crate::{
-    ac, Ac, Bind, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Quantity, Reactive, Step,
-    Tran, Unknowns,
-};
-use spice_compact::{Compact, Polarity, Terminals};
-use spice_mna::System;
+use crate::transistor::{End, Flow, Model};
+use crate::Quantity;
+use spice_compact::{Compact, Terminals};
 use std::cell::Cell;
-
-/// The nodes of an element line and what the model makes of it.
-pub(crate) struct Instance {
-    /// The drain's and the source's.
-    pub leads: [Lead; 2],
-    pub gate: Node,
-    pub bulk: Node,
-    pub polarity: Polarity,
-    pub model: Box<dyn Compact>,
-    pub off: bool,
-    /// `ic=`: vds, vgs, vbs, V, as many as are given.
-    pub ic: Vec<f64>,
-}
-
-/// A transistor in a circuit.
-pub(crate) struct CompactDevice {
-    i: Instance,
-    currents: Recent,
-    charges: Recent,
-}
 
 /// The bits of `vgs`, `vds` and `vbs`, and what the model gave there.
 type Evaluated = ([u64; 3], Terminals);
@@ -71,233 +42,104 @@ impl Recent {
     }
 }
 
-impl CompactDevice {
-    pub fn new(i: Instance) -> CompactDevice {
-        CompactDevice {
-            i,
+/// The gate, drain, source and bulk, in the order of [`Terminals`] with the
+/// source last.
+const GATE: End = 0;
+const DRAIN: End = 1;
+const BULK: End = 2;
+const SOURCE: End = 3;
+
+/// `vgs`, `vds` and `vbs`. Every current and charge is from the positive end
+/// of one of them to the source, and depends on all three.
+const VOLTAGES: [(End, End); 3] = [(GATE, SOURCE), (DRAIN, SOURCE), (BULK, SOURCE)];
+
+/// Such a model, which remembers what it was last asked.
+pub(crate) struct CompactModel {
+    model: Box<dyn Compact>,
+    currents: Recent,
+    charges: Recent,
+}
+
+impl CompactModel {
+    pub fn new(model: Box<dyn Compact>) -> CompactModel {
+        CompactModel {
+            model,
             currents: Recent::default(),
             charges: Recent::default(),
         }
     }
 
-    fn sp(&self) -> Node {
-        self.i.leads[1].inner()
-    }
-
-    fn sign(&self) -> f64 {
-        self.i.polarity.sign()
-    }
-
-    /// `[vgs, vds, vbs]` in solution `x`, in the NMOS frame.
-    fn bias(&self, x: &[f64]) -> [f64; 3] {
-        self.controls().map(|(p, n)| self.sign() * voltage(x, p, n))
-    }
-
-    /// The model's currents at `v`.
-    fn currents_at(&self, v: [f64; 3]) -> Terminals {
-        self.currents.at(v, |v| self.i.model.currents(v))
-    }
-
-    /// The model's charges at `v`.
-    fn charges_at(&self, v: [f64; 3]) -> Terminals {
-        self.charges.at(v, |v| self.i.model.charges(v))
-    }
-
-    /// The nodes of the currents and charges of [`Terminals`].
-    fn ends(&self) -> [Node; 3] {
-        [self.i.gate, self.i.leads[0].inner(), self.i.bulk]
-    }
-
-    /// The nodes that `vgs`, `vds` and `vbs` are between.
-    fn controls(&self) -> [(Node, Node); 3] {
-        self.ends().map(|n| (n, self.sp()))
-    }
-
-    /// Hand each terminal's current `amps`, linearized at `v`, to `f`.
-    fn branches(&self, v: [f64; 3], amps: Terminals, f: &mut dyn FnMut(&Branch)) {
-        let c = self.controls();
-        for (from, i) in self.ends().into_iter().zip(amps) {
-            f(&Branch {
-                from,
-                to: self.sp(),
-                sign: self.sign(),
-                amps: i.v,
-                controls: &std::array::from_fn::<_, 3, _>(|k| (c[k].0, c[k].1, v[k], i.d[k])),
-            });
-        }
-    }
-
-    /// The charges' currents over `step` at `v`.
-    fn charge_currents_at(&self, v: [f64; 3], step: &Step, hist: &[History]) -> Terminals {
-        let q = self.charges_at(v);
-        std::array::from_fn(|k| {
-            let (a, c) = step.derivative(&hist[k]);
-            q[k] * a + c
-        })
+    fn charges_at(&self, v: &[f64]) -> Terminals {
+        self.charges.at(bias(v), |v| self.model.charges(v))
     }
 }
 
-impl Device for CompactDevice {
-    fn unknowns(&self) -> Unknowns {
-        series::unknowns(&self.i.leads)
-    }
+fn bias(v: &[f64]) -> [f64; 3] {
+    [v[0], v[1], v[2]]
+}
 
-    fn bind(&mut self, b: &Bind) -> Result<(), DeviceError> {
-        series::bind(&mut self.i.leads, b.internal);
-        Ok(())
-    }
-
-    fn dc_linear(&self, _dc: &Dc, out: &mut Vec<Lin>) -> Result<(), DeviceError> {
-        series::linear(&self.i.leads, out);
-        Ok(())
-    }
-
-    fn nonlinear(&self) -> Option<&dyn Nonlinear> {
-        Some(self)
-    }
-
-    fn load_ac(&self, sys: &mut System, a: &Ac) {
-        series::load_ac(&self.i.leads, sys, a);
-        let v = self.bias(a.x_op);
-        let (i, q) = (self.currents_at(v), self.charges_at(v));
-        for (k, from) in self.ends().into_iter().enumerate() {
-            for (j, control) in self.controls().into_iter().enumerate() {
-                let (g, b) = (i[k].d[j], a.omega * q[k].d[j]);
-                ac::transadmittance(sys, a.n, (from, self.sp()), control, g, b);
-            }
-        }
-    }
-
-    fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {
-        series::linear(&self.i.leads, out);
-        Ok(())
-    }
-
-    fn breakpoints(&self, _tran: &Tran) -> Result<Vec<f64>, DeviceError> {
-        Ok(Vec::new())
-    }
-
-    fn reactive(&self) -> Option<&dyn Reactive> {
-        Some(self)
-    }
-
-    fn uic_unknowns(&self, x: &mut [f64]) {
-        series::at_terminals(&self.i.leads, x);
+/// Hand each of `terminals`, evaluated at `v`, to `f` with its index.
+fn flows(v: &[f64], terminals: Terminals, f: &mut dyn FnMut(usize, &Flow)) {
+    for (k, i) in terminals.into_iter().enumerate() {
+        let (from, to) = VOLTAGES[k];
+        let control = |j: usize| (VOLTAGES[j].0, VOLTAGES[j].1, v[j], i.d[j]);
+        let flow = Flow {
+            from,
+            to,
+            value: i.v,
+            controls: &[control(0), control(1), control(2)],
+        };
+        f(k, &flow);
     }
 }
 
-/// The states are the gate's, the drain's and the bulk's charge.
-impl Reactive for CompactDevice {
+impl Model for CompactModel {
+    fn voltages(&self) -> &'static [(End, End)] {
+        &VOLTAGES
+    }
+
+    fn dc_start(&self, v: &mut [f64]) {
+        v.copy_from_slice(&self.model.dc_start());
+    }
+
+    /// `ic=` gives `vds`, `vgs` and `vbs`.
+    fn initial(&self, ic: &[f64], v: &mut [f64]) {
+        for (given, k) in ic.iter().zip([1, 0, 2]) {
+            v[k] = *given;
+        }
+    }
+
+    fn limit(&self, old: &[f64], v: &mut [f64]) -> bool {
+        // For 27 °C and 1e-14 A, whatever the junctions' own, as in ngspice.
+        let vt = crate::thermal_voltage();
+        let vcrit = vt * (vt / (std::f64::consts::SQRT_2 * 1e-14)).ln();
+        let old = bias(old);
+        let (next, limited) = limit(bias(v), old, self.model.von(old), vt, [vcrit; 2]);
+        v.copy_from_slice(&next);
+        limited
+    }
+
+    fn currents(&self, v: &[f64], f: &mut dyn FnMut(&Flow)) {
+        let i = self.currents.at(bias(v), |v| self.model.currents(v));
+        flows(v, i, &mut |_, flow| f(flow));
+    }
+
+    /// The gate's, the drain's and the bulk's charge.
     fn states(&self) -> &'static [Quantity] {
         &[Quantity::Charge; 3]
     }
 
-    fn state(&self, j: usize, x: &[f64]) -> f64 {
-        self.charges_at(self.bias(x))[j].v
+    fn state(&self, j: usize, v: &[f64]) -> f64 {
+        self.charges_at(v)[j].v
     }
 
-    fn tran_init(&self, x_op: &[f64], hist: &mut [History]) {
-        for (h, q) in hist.iter_mut().zip(self.charges_at(self.bias(x_op))) {
-            *h = History {
-                y: q.v,
-                ..History::default()
-            };
-        }
-    }
-
-    /// From the voltages of [`Nonlinear::uic_start`], so that the charges
-    /// start from `ic=`.
-    fn uic_init(&self, x: &[f64], hist: &mut [History]) {
-        let mut v = [0.0; 3];
-        self.uic_start(x, &[], &mut v);
-        for (h, q) in hist.iter_mut().zip(self.charges_at(v)) {
-            *h = History {
-                y: q.v,
-                ..History::default()
-            };
-        }
-    }
-
-    fn tran_accept(&self, x: &[f64], step: &Step, hist: &mut [History]) {
-        for (h, q) in hist.iter_mut().zip(self.charges_at(self.bias(x))) {
-            *h = step.advance(h, q.v);
-        }
-    }
-}
-
-impl Nonlinear for CompactDevice {
-    fn eval_points(&self) -> usize {
-        3
-    }
-
-    fn dc_start(&self, eval: &mut [f64]) {
-        if self.i.off {
-            eval.fill(0.0);
-        } else {
-            eval.copy_from_slice(&self.i.model.dc_start());
-        }
-    }
-
-    fn eval_from(&self, x: &[f64], _hist: &[History], eval: &mut [f64]) {
-        eval.copy_from_slice(&self.bias(x));
-    }
-
-    fn uic_start(&self, x: &[f64], hist: &[History], eval: &mut [f64]) {
-        self.eval_from(x, hist, eval);
-        // ic= gives vds, vgs and vbs as they are in the circuit; what it
-        // leaves out comes from the initial solution.
-        for (v, k) in self.i.ic.iter().zip([1, 0, 2]) {
-            eval[k] = self.sign() * v;
-        }
-    }
-
-    fn limit(&self, x: &[f64], eval: &mut [f64]) -> bool {
-        let old = [eval[0], eval[1], eval[2]];
-        // For 27 °C and 1e-14 A, whatever the junctions' own, as in ngspice.
-        let vt = crate::thermal_voltage();
-        let vcrit = vt * (vt / (std::f64::consts::SQRT_2 * 1e-14)).ln();
-        let von = self.i.model.von(old);
-        let (next, limited) = limit(self.bias(x), old, von, vt, [vcrit; 2]);
-        eval.copy_from_slice(&next);
-        limited
-    }
-
-    fn load(&self, sys: &mut System, eval: &[f64]) {
-        let v = [eval[0], eval[1], eval[2]];
-        self.branches(v, self.currents_at(v), &mut |b| b.stamp(sys));
-    }
-
-    fn currents(&self, x: &[f64], add: &mut dyn FnMut(Node, f64, f64)) {
-        let v = self.bias(x);
-        self.branches(v, self.currents_at(v), &mut |b| b.report(x, add));
-    }
-
-    fn load_charges(&self, sys: &mut System, eval: &[f64], step: &Step, hist: &[History]) {
-        let v = [eval[0], eval[1], eval[2]];
-        let amps = self.charge_currents_at(v, step, hist);
-        self.branches(v, amps, &mut |b| b.stamp(sys));
-    }
-
-    fn charge_currents(
-        &self,
-        x: &[f64],
-        step: &Step,
-        hist: &[History],
-        add: &mut dyn FnMut(Node, f64, f64),
-    ) {
-        let v = self.bias(x);
+    /// Some charges are large at no bias at all (the bulk's under the gate),
+    /// and are only known to their own rounding. Over a short step that is
+    /// more current than the voltages' rounding accounts for.
+    fn charges(&self, v: &[f64], f: &mut dyn FnMut(usize, &Flow, f64)) {
         let q = self.charges_at(v);
-        let derivative: [_; 3] = std::array::from_fn(|k| step.derivative(&hist[k]));
-        let amps = std::array::from_fn(|k| q[k] * derivative[k].0 + derivative[k].1);
-        self.branches(v, amps, &mut |b| b.report(x, add));
-        // Some charges are large at no bias at all (the bulk's under the
-        // gate), and are only known to their own rounding. Over a short step
-        // that is more current than the voltages' rounding accounts for.
-        let size: f64 = q.iter().map(|q| q.v.abs()).sum();
-        for (end, (a, _)) in self.ends().into_iter().zip(derivative) {
-            add(end, 0.0, size * a.abs());
-            add(self.sp(), 0.0, size * a.abs());
-        }
+        let size = q.iter().map(|q| q.v.abs()).sum();
+        flows(v, q, &mut |k, flow| f(k, flow, size));
     }
 }
 
@@ -346,5 +188,25 @@ mod tests {
         assert_eq!(sum([2.0, 1.0, 1.0]), 112.0);
         assert_eq!(sum([2.0, 2.0, 1.0]), 122.0);
         assert_eq!(sum([2.0, 2.0, 2.0]), 222.0);
+    }
+
+    #[test]
+    fn stamps_are_the_derivatives_of_the_currents_for_both_polarities() {
+        for (kind, sign) in [("NMOS", 1.0), ("PMOS", -1.0)] {
+            let b = crate::testing::bench(&format!(
+                "M1 d g s b mm L=1u W=10u AD=5p AS=6p PD=8u PS=9u NRD=1 NRS=1 m=2\n\
+                 .model mm {kind}(LEVEL=14 RSH=5)"
+            ));
+            // Drain, gate, source, bulk, internal drain and source: on and
+            // off, forwards and backwards.
+            for x in [
+                [1.5, 1.2, 0.0, -0.3, 1.4, 0.1],
+                [0.0, 1.2, 1.5, -0.3, 0.1, 1.4],
+                [1.5, 0.1, 0.0, 0.0, 1.5, 0.0],
+            ] {
+                let x = x.map(|v| sign * v);
+                crate::testing::assert_charges_consistent(&*b.devices[0], &x);
+            }
+        }
     }
 }
