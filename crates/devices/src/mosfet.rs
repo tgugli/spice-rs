@@ -104,7 +104,7 @@ use crate::limiting::{fetlim, limvds, pnjlim};
 use crate::series::{channel_leads, siemens};
 use crate::temperature::{kelvin, Temps};
 use crate::transistor::{End, Flow, Instance, Model as TransistorModel, Noise, Place, Transistor};
-use crate::{mos23, Build, Device, DeviceError, History, Quantity, GMIN, T_NOMINAL};
+use crate::{mos23, Build, Device, DeviceError, History, Quantity, Step, GMIN, T_NOMINAL};
 pub use spice_compact::Polarity;
 use spice_compact::{Card, Fingers, Geometry};
 use spice_netlist::{Element, Model};
@@ -1136,7 +1136,7 @@ impl TransistorModel for Parts {
         }
     }
 
-    fn remember(&self, v: &[f64], hist: &mut [History]) {
+    fn remember(&self, v: &[f64], _: Option<&Step>, hist: &mut [History]) {
         if !self.has_gate_capacitance() {
             return;
         }

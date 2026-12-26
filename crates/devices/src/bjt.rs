@@ -128,16 +128,15 @@
 //!   forward transport current `ibe1 / qb` through ngspice's second-order
 //!   filter (Weil's approximation), integrated with backward Euler.
 
-use crate::device::{voltage, Branch, Depletion, Extras};
+use crate::device::{Depletion, Extras};
 use crate::limiting::pnjlim;
-use crate::series::{self, siemens, Lead};
+use crate::series::{siemens, Lead};
 use crate::temperature::{kelvin, Temps};
-use crate::{
-    ac, noise, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node,
-    NoiseSource, Nonlinear, Quantity, Reactive, Step, Tran, Unknowns, GMIN,
+use crate::transistor::{
+    End, Flow, Instance, Model as TransistorModel, Noise, Place, Transadmittance, Transistor,
 };
+use crate::{thermal_voltage, Build, Device, DeviceError, History, Quantity, Step, GMIN};
 use spice_compact::Polarity;
-use spice_mna::System;
 use spice_netlist::{Element, Model};
 
 /// `.model <name> NPN(...)` or `PNP(...)`, with ngspice's defaults for
@@ -757,20 +756,6 @@ impl OpPoint {
     pub fn ib(&self) -> f64 {
         self.ibe + self.ibc
     }
-
-    /// The Jacobian of the currents into the collector, base and emitter
-    /// (rows) with respect to the collector, base and emitter voltages
-    /// (columns): the same for either polarity.
-    pub fn jacobian(&self) -> [[f64; 3]; 3] {
-        let OpPoint {
-            gpi, gmu, gm, go, ..
-        } = *self;
-        [
-            [gmu + go, -gmu + gm, -gm - go],
-            [-gmu, gpi + gmu, -gpi],
-            [-go, -gpi - gm, gpi + gm + go],
-        ]
-    }
 }
 
 /// Check a `.model ... NPN(...)` or `PNP(...)` card.
@@ -778,31 +763,35 @@ pub fn check_model(_name: &str, m: &Model) -> Result<(), DeviceError> {
     BjtModel::from_model(m).map(|_| ())
 }
 
-/// A BJT instance: series resistances from the collector, base and emitter
-/// terminals to the internal nodes `ci`, `bi`, `ei` (the terminals
-/// themselves when there is no resistance), and the transistor between the
-/// internal nodes.
-pub struct BjtDevice {
-    /// The collector's, the base's and the emitter's.
-    leads: [Lead; 3],
-    /// The substrate node; ground if not given.
-    s: Node,
+/// The transistor of one instance, between the internal nodes behind its
+/// series resistances.
+struct Bjt {
     /// Scaled for the area factors and the multiplier.
     model: BjtModel,
     vcrit: f64,
-    /// Whether a DC solution starts with the transistor off.
-    off: bool,
-    /// `ic=`: vbe, vce, V, as many as are given.
-    ic: Vec<f64>,
 }
 
-/// The device's evaluation points: the junction voltages `vbe` and `vbc`
-/// (limited), the voltage across the base resistance (these three
-/// NPN-normalized) and the substrate junction voltage.
+/// The ends, as [`Bjt`] numbers them: the internal nodes, then the base's
+/// terminal (the base resistance can depend on the bias, and a part of the
+/// base-collector capacitance is outside it) and the substrate.
+const COLLECTOR: End = 0;
+const BASE: End = 1;
+const EMITTER: End = 2;
+const TERMINAL: End = 3;
+const SUBSTRATE: End = 4;
+
+/// The voltages: `vbe` and `vbc` (limited), the voltage across the base
+/// resistance and the substrate junction's.
 const VBE: usize = 0;
 const VBC: usize = 1;
 const VBB: usize = 2;
 const VSUB: usize = 3;
+
+/// The state variables are the charges between internal base and emitter,
+/// internal base and collector, base terminal and collector, and at the
+/// substrate, then excess phase's filter: the filtered current and its rate
+/// of change.
+const DELAY: usize = 4;
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
     let mut x = Extras::new(e, 0);
@@ -844,173 +833,49 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
     } else {
         lead(1, model.rb, "base")
     };
-    Ok(Box::new(BjtDevice {
-        leads: [
+    let instance = Instance {
+        leads: vec![
             lead(0, model.rc, "collector"),
             base,
             lead(2, model.re, "emitter"),
         ],
-        s: nodes.get(3).and_then(|n| b.node(n)),
-        vcrit: model.vcrit(),
-        model,
+        // The substrate is ground if not given.
+        places: vec![
+            Place::Inner(0),
+            Place::Inner(1),
+            Place::Inner(2),
+            Place::Node(b.node(&nodes[1])),
+            Place::Node(nodes.get(3).and_then(|n| b.node(n))),
+        ],
+        polarity: model.polarity,
         off,
         ic: e.card.ic.clone(),
-    }))
+    };
+    let vcrit = model.vcrit();
+    Ok(Box::new(Transistor::new(instance, Bjt { model, vcrit })))
 }
 
-impl BjtDevice {
-    /// The base terminal.
-    fn b(&self) -> Node {
-        self.leads[1].terminal()
-    }
-
-    fn ci(&self) -> Node {
-        self.leads[0].inner()
-    }
-
-    fn bi(&self) -> Node {
-        self.leads[1].inner()
-    }
-
-    fn ei(&self) -> Node {
-        self.leads[2].inner()
-    }
-
-    fn sign(&self) -> f64 {
-        self.model.polarity.sign()
-    }
-
-    /// `(vbe, vbc)` across the internal junctions in solution `x`,
-    /// NPN-normalized.
-    fn junctions(&self, x: &[f64]) -> (f64, f64) {
-        let t = self.sign();
-        (
-            t * voltage(x, self.bi(), self.ei()),
-            t * voltage(x, self.bi(), self.ci()),
-        )
-    }
-
-    /// The node the substrate junction connects to: the internal collector
+impl Bjt {
+    /// The end the substrate junction connects to: the internal collector
     /// of a vertical (NPN) device, the internal base of a lateral (PNP)
     /// one, as ngspice lays them out by default.
-    fn substrate_contact(&self) -> Node {
+    fn substrate_contact(&self) -> End {
         match self.model.polarity {
-            Polarity::N => self.ci(),
-            Polarity::P => self.bi(),
+            Polarity::N => COLLECTOR,
+            Polarity::P => BASE,
         }
     }
 
-    /// The evaluation points at solution `x`.
-    fn points(&self, x: &[f64]) -> [f64; 4] {
-        let (vbe, vbc) = self.junctions(x);
-        [
-            vbe,
-            vbc,
-            self.sign() * voltage(x, self.b(), self.bi()),
-            voltage(x, self.s, self.substrate_contact()),
-        ]
-    }
-
-    /// The bias-dependent base resistance's current at evaluation points
-    /// `v`, handed to `f`; nothing if it is constant.
-    fn base_branch(&self, v: &[f64], f: impl FnOnce(Branch)) {
-        if !self.model.base_resistance_varies() {
-            return;
-        }
-        let (r, dre, drc) = self.model.base_resistance(v[VBE], v[VBC]);
-        let g = 1.0 / r;
-        let i = v[VBB] * g;
-        f(Branch {
-            from: self.b(),
-            to: self.bi(),
-            sign: self.sign(),
-            amps: i,
-            controls: &[
-                (self.b(), self.bi(), v[VBB], g),
-                (self.bi(), self.ei(), v[VBE], -i * g * dre),
-                (self.bi(), self.ci(), v[VBC], -i * g * drc),
-            ],
-        });
-    }
-
-    fn charges(&self, v: &[f64]) -> Charges {
+    fn charges_at(&self, v: &[f64]) -> Charges {
+        // The substrate junction is the same way round for either polarity:
+        // its voltage and charge are the circuit's.
+        let sign = self.model.polarity.sign();
         // The base terminal to the internal collector is across the base
         // resistance and the B-C junction.
-        self.model.charges(v[VBE], v[VBC], v[VBB] + v[VBC], v[VSUB])
-    }
-
-    /// Each charge as the branch it lies across, with the charge as the
-    /// branch's `amps` and capacitances as its derivatives, handed to `f`
-    /// with its index among the states.
-    fn charge_branches(&self, v: &[f64], f: &mut dyn FnMut(usize, &Branch)) {
-        let q = self.charges(v);
-        let sign = self.sign();
-        let (b, bi, ci, ei, s) = (self.b(), self.bi(), self.ci(), self.ei(), self.s);
-        let contact = self.substrate_contact();
-        let put = |from, to, sign, amps, controls: &[_], j, f: &mut dyn FnMut(usize, &Branch)| {
-            f(
-                j,
-                &Branch {
-                    from,
-                    to,
-                    sign,
-                    amps,
-                    controls,
-                },
-            )
-        };
-        let be = [(bi, ei, v[VBE], q.be.1), (bi, ci, v[VBC], q.be.2)];
-        put(bi, ei, sign, q.be.0, &be, 0, f);
-        put(bi, ci, sign, q.bc.0, &[(bi, ci, v[VBC], q.bc.1)], 1, f);
         let vbx = v[VBB] + v[VBC];
-        put(b, ci, sign, q.bx.0, &[(b, ci, vbx, q.bx.1)], 2, f);
-        put(
-            s,
-            contact,
-            1.0,
-            q.sub.0,
-            &[(s, contact, v[VSUB], q.sub.1)],
-            3,
-            f,
-        );
-    }
-
-    /// The currents of the charges over `step` at evaluation points `v`, and
-    /// the change excess phase makes to the transport current.
-    fn dynamic_branches(
-        &self,
-        v: &[f64],
-        step: &Step,
-        hist: &[History],
-        f: &mut dyn FnMut(&Branch),
-    ) {
-        self.charge_branches(v, &mut |j, q| {
-            let (a, c) = step.derivative(&hist[j]);
-            let mut controls = [(None, None, 0.0, 0.0); 2];
-            let controls = &mut controls[..q.controls.len()];
-            for (i, &(p, n, v, cap)) in controls.iter_mut().zip(q.controls) {
-                *i = (p, n, v, a * cap);
-            }
-            f(&Branch {
-                amps: a * q.amps + c,
-                controls,
-                ..*q
-            });
-        });
-        if self.model.td != 0.0 {
-            let (i, ge, gc) = self.model.forward_transport(v[VBE], v[VBC]);
-            let (out, share) = self.delayed(i, step, &hist[DELAY]);
-            f(&Branch {
-                from: self.ci(),
-                to: self.ei(),
-                sign: self.sign(),
-                amps: out - i,
-                controls: &[
-                    (self.bi(), self.ei(), v[VBE], (share - 1.0) * ge),
-                    (self.bi(), self.ci(), v[VBC], (share - 1.0) * gc),
-                ],
-            });
-        }
+        let mut q = self.model.charges(v[VBE], v[VBC], vbx, sign * v[VSUB]);
+        q.sub.0 *= sign;
+        q
     }
 
     /// Excess phase in the transient: the forward transport current `i`
@@ -1026,296 +891,210 @@ impl BjtDevice {
             a1 / denom,
         )
     }
-
-    /// The linear stamps at DC and in transient: the series resistances
-    /// and the substrate junction's GMIN.
-    fn linear(&self, out: &mut Vec<Lin>) {
-        series::linear(&self.leads, out);
-        out.push(Lin::G {
-            a: self.s,
-            b: self.substrate_contact(),
-            g: self.model.gmin,
-        });
-    }
-
-    fn internal(&self) -> [Node; 3] {
-        self.leads.each_ref().map(Lead::inner)
-    }
 }
 
-impl Device for BjtDevice {
-    fn unknowns(&self) -> Unknowns {
-        series::unknowns(&self.leads)
+impl TransistorModel for Bjt {
+    fn voltages(&self) -> &'static [(End, End)] {
+        match self.model.polarity {
+            Polarity::N => &[
+                (BASE, EMITTER),
+                (BASE, COLLECTOR),
+                (TERMINAL, BASE),
+                (SUBSTRATE, COLLECTOR),
+            ],
+            Polarity::P => &[
+                (BASE, EMITTER),
+                (BASE, COLLECTOR),
+                (TERMINAL, BASE),
+                (SUBSTRATE, BASE),
+            ],
+        }
     }
 
-    fn bind(&mut self, b: &Bind) -> Result<(), DeviceError> {
-        series::bind(&mut self.leads, b.internal);
-        Ok(())
+    fn dc_start(&self, v: &mut [f64]) {
+        v.fill(0.0);
+        v[VBE] = self.vcrit;
     }
 
-    fn dc_linear(&self, _dc: &Dc, out: &mut Vec<Lin>) -> Result<(), DeviceError> {
-        self.linear(out);
-        Ok(())
+    /// `ic=` gives `vbe` and `vce`.
+    fn initial(&self, ic: &[f64], v: &mut [f64]) {
+        let vce = ic.get(1).copied().unwrap_or(v[VBE] - v[VBC]);
+        if let Some(&vbe) = ic.first() {
+            v[VBE] = vbe;
+        }
+        v[VBC] = v[VBE] - vce;
     }
 
-    fn nonlinear(&self) -> Option<&dyn Nonlinear> {
-        Some(self)
+    fn limit(&self, old: &[f64], v: &mut [f64]) -> bool {
+        let mut limited = false;
+        for k in [VBE, VBC] {
+            let (next, changed) = pnjlim(v[k], old[k], self.model.vt, self.vcrit);
+            v[k] = next;
+            limited |= changed;
+        }
+        limited
     }
 
-    fn load_ac(&self, sys: &mut System, ac: &Ac) {
-        series::load_ac(&self.leads, sys, ac);
-        // The substrate GMIN too, which ngspice's bjtacld.c leaves out:
-        // without it a substrate node connected to nothing else has an empty
-        // row, and ngspice-42 stops with a singular matrix. 1e-12 S changes
-        // nothing measurable where the node is connected.
-        ac::conductance(sys, ac.n, self.s, self.substrate_contact(), self.model.gmin);
-        let (vbe, vbc) = self.junctions(ac.x_op);
+    /// The transport current, the two junctions', the base resistance's if it
+    /// depends on the bias, and the substrate junction's GMIN. (ngspice's
+    /// bjtacld.c leaves GMIN out of AC: a substrate node connected to nothing
+    /// else then has an empty row, and ngspice-42 stops with a singular
+    /// matrix. 1e-12 S changes nothing measurable where the node is
+    /// connected.)
+    fn currents(&self, v: &[f64], mut f: impl FnMut(&Flow)) {
+        let (vbe, vbc) = (v[VBE], v[VBC]);
         let op = self.model.eval(vbe, vbc);
-        let jac = op.jacobian();
-        let nodes = self.internal();
-        for (row, coeffs) in nodes.iter().zip(jac) {
-            let terms: [(Node, f64); 3] = [
-                (nodes[0], coeffs[0]),
-                (nodes[1], coeffs[1]),
-                (nodes[2], coeffs[2]),
-            ];
-            sys.add_group(*row, &terms);
-            sys.add_group(
-                ac::im(ac.n, *row),
-                &terms.map(|(n, g)| (ac::im(ac.n, n), g)),
-            );
-        }
-        let v = self.points(ac.x_op);
-        self.base_branch(&v, |r| {
-            for &(p, q, _, g) in r.controls {
-                ac::transadmittance(sys, ac.n, (r.from, r.to), (p, q), g, 0.0);
-            }
+        f(&Flow {
+            from: COLLECTOR,
+            to: EMITTER,
+            value: op.transport,
+            controls: &[
+                (BASE, EMITTER, vbe, op.gm + op.go),
+                (BASE, COLLECTOR, vbc, -op.go),
+            ],
         });
-        if !self.model.stores_charge() {
-            return;
-        }
-        self.charge_branches(&v, &mut |_, c| {
-            for &(p, q, _, cap) in c.controls {
-                ac::transadmittance(sys, ac.n, (c.from, c.to), (p, q), 0.0, ac.omega * cap);
-            }
+        f(&Flow {
+            from: BASE,
+            to: EMITTER,
+            value: op.ibe,
+            controls: &[(BASE, EMITTER, vbe, op.gpi)],
         });
-        if self.model.td != 0.0 {
-            // The forward transconductance times exp(-j w td), less itself.
-            let g = op.gm + op.go;
-            let (sin, cos) = (ac.omega * self.model.td).sin_cos();
-            ac::transadmittance(
-                sys,
-                ac.n,
-                (self.ci(), self.ei()),
-                (self.bi(), self.ei()),
-                g * (cos - 1.0),
-                -g * sin,
-            );
-        }
-    }
-
-    fn noise(&self, ac: &Ac) -> Option<Vec<NoiseSource>> {
-        let (vbe, vbc) = self.junctions(ac.x_op);
-        let op = self.model.eval(vbe, vbc);
-        let mut out: Vec<NoiseSource> = series::noise(&self.leads, self.model.vt).collect();
+        f(&Flow {
+            from: BASE,
+            to: COLLECTOR,
+            value: op.ibc,
+            controls: &[(BASE, COLLECTOR, vbc, op.gmu)],
+        });
         if self.model.base_resistance_varies() {
-            let g = 1.0 / self.model.base_resistance(vbe, vbc).0;
-            out.push(noise::thermal(self.b(), self.bi(), g, self.model.vt));
+            let (r, dre, drc) = self.model.base_resistance(vbe, vbc);
+            let g = 1.0 / r;
+            let i = v[VBB] * g;
+            f(&Flow {
+                from: TERMINAL,
+                to: BASE,
+                value: i,
+                controls: &[
+                    (TERMINAL, BASE, v[VBB], g),
+                    (BASE, EMITTER, vbe, -i * g * dre),
+                    (BASE, COLLECTOR, vbc, -i * g * drc),
+                ],
+            });
         }
-        out.push(noise::shot(self.ci(), self.ei(), op.ic()));
-        out.push(noise::shot(self.bi(), self.ei(), op.ib()));
-        Some(out)
+        let (contact, gmin) = (self.substrate_contact(), self.model.gmin);
+        f(&Flow {
+            from: SUBSTRATE,
+            to: contact,
+            value: gmin * v[VSUB],
+            controls: &[(SUBSTRATE, contact, v[VSUB], gmin)],
+        });
     }
 
-    fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {
-        self.linear(out);
-        Ok(())
-    }
-
-    fn breakpoints(&self, _tran: &Tran) -> Result<Vec<f64>, DeviceError> {
-        Ok(Vec::new())
-    }
-
-    fn reactive(&self) -> Option<&dyn Reactive> {
-        self.model.stores_charge().then_some(self as &dyn Reactive)
-    }
-
-    fn uic_unknowns(&self, x: &mut [f64]) {
-        series::at_terminals(&self.leads, x);
-    }
-}
-
-/// The state variable that holds excess phase's filter: the filtered
-/// current and its rate of change.
-const DELAY: usize = 4;
-
-impl BjtDevice {
-    /// Start the history from rest at evaluation points `v`.
-    fn history_at(&self, v: &[f64], hist: &mut [History]) {
-        let q = self.charges(v);
-        let delayed = self.model.forward_transport(v[VBE], v[VBC]).0;
-        for (h, y) in hist
-            .iter_mut()
-            .zip([q.be.0, q.bc.0, q.bx.0, q.sub.0, delayed])
-        {
-            *h = History {
-                y,
-                ..History::default()
-            };
-        }
-    }
-}
-
-/// The states are the charges between internal base and emitter, internal
-/// base and collector, base terminal and collector, and at the substrate,
-/// then excess phase's filter.
-impl Reactive for BjtDevice {
     fn states(&self) -> &'static [Quantity] {
         use Quantity::{Charge, Untracked};
-        &[Charge, Charge, Charge, Charge, Untracked]
+        if self.model.stores_charge() {
+            &[Charge, Charge, Charge, Charge, Untracked]
+        } else {
+            &[]
+        }
     }
 
-    fn state(&self, j: usize, x: &[f64]) -> f64 {
-        let q = self.charges(&self.points(x));
+    fn state(&self, j: usize, v: &[f64]) -> f64 {
+        let q = self.charges_at(v);
         [q.be.0, q.bc.0, q.bx.0, q.sub.0, 0.0][j]
     }
 
-    fn tran_init(&self, x_op: &[f64], hist: &mut [History]) {
-        self.history_at(&self.points(x_op), hist);
-    }
-
-    /// From the voltages of [`Nonlinear::uic_start`], so that the charges
-    /// start from `ic=`.
-    fn uic_init(&self, x: &[f64], hist: &mut [History]) {
-        let mut v = [0.0; 4];
-        self.uic_start(x, &[], &mut v);
-        self.history_at(&v, hist);
-    }
-
-    fn tran_accept(&self, x: &[f64], step: &Step, hist: &mut [History]) {
-        let v = self.points(x);
-        let mut q = [0.0; DELAY];
-        self.charge_branches(&v, &mut |j, c| q[j] = c.amps);
-        for (h, q) in hist.iter_mut().zip(q) {
-            *h = step.advance(h, q);
+    fn charges(&self, v: &[f64], _: &[History], mut f: impl FnMut(usize, &Flow, f64)) {
+        if !self.model.stores_charge() {
+            return;
         }
-        if self.model.td != 0.0 {
-            let i = self.model.forward_transport(v[VBE], v[VBC]).0;
-            let was = hist[DELAY].y;
-            let y = self.delayed(i, step, &hist[DELAY]).0;
-            hist[DELAY] = History {
-                y,
-                dy: (y - was) / step.h,
-                ..hist[DELAY]
+        let q = self.charges_at(v);
+        let be = Flow {
+            from: BASE,
+            to: EMITTER,
+            value: q.be.0,
+            controls: &[
+                (BASE, EMITTER, v[VBE], q.be.1),
+                (BASE, COLLECTOR, v[VBC], q.be.2),
+            ],
+        };
+        f(0, &be, 0.0);
+        let vbx = v[VBB] + v[VBC];
+        let contact = self.substrate_contact();
+        for (j, from, to, v, (q, cap)) in [
+            (1, BASE, COLLECTOR, v[VBC], q.bc),
+            (2, TERMINAL, COLLECTOR, vbx, q.bx),
+            (3, SUBSTRATE, contact, v[VSUB], q.sub),
+        ] {
+            let flow = Flow {
+                from,
+                to,
+                value: q,
+                controls: &[(from, to, v, cap)],
             };
-        }
-    }
-}
-
-impl Nonlinear for BjtDevice {
-    fn eval_points(&self) -> usize {
-        4
-    }
-
-    fn dc_start(&self, eval: &mut [f64]) {
-        eval.fill(0.0);
-        if !self.off {
-            eval[VBE] = self.vcrit;
+            f(j, &flow, 0.0);
         }
     }
 
-    fn eval_from(&self, x: &[f64], _hist: &[History], eval: &mut [f64]) {
-        eval.copy_from_slice(&self.points(x));
-    }
-
-    fn uic_start(&self, x: &[f64], hist: &[History], eval: &mut [f64]) {
-        self.eval_from(x, hist, eval);
-        // ic= gives vbe and vce as they are in the circuit; what it leaves
-        // out comes from the initial solution.
-        let t = self.sign();
-        let mut vce = eval[0] - eval[1];
-        if let Some(vbe) = self.ic.first() {
-            eval[0] = t * vbe;
+    /// Excess phase: the delayed forward transport current less the current
+    /// itself.
+    fn delay(&self, v: &[f64], step: &Step, hist: &[History], mut f: impl FnMut(&Flow)) {
+        if self.model.td == 0.0 {
+            return;
         }
-        if let Some(v) = self.ic.get(1) {
-            vce = t * v;
+        let (i, ge, gc) = self.model.forward_transport(v[VBE], v[VBC]);
+        let (out, share) = self.delayed(i, step, &hist[DELAY]);
+        f(&Flow {
+            from: COLLECTOR,
+            to: EMITTER,
+            value: out - i,
+            controls: &[
+                (BASE, EMITTER, v[VBE], (share - 1.0) * ge),
+                (BASE, COLLECTOR, v[VBC], (share - 1.0) * gc),
+            ],
+        });
+    }
+
+    /// The forward transconductance times `exp(-j w td)`, less itself.
+    fn delay_ac(&self, v: &[f64], omega: f64) -> Option<Transadmittance> {
+        if self.model.td == 0.0 || !self.model.stores_charge() {
+            return None;
         }
-        eval[1] = eval[0] - vce;
+        let op = self.model.eval(v[VBE], v[VBC]);
+        let g = op.gm + op.go;
+        let (sin, cos) = (omega * self.model.td).sin_cos();
+        Some(Transadmittance {
+            current: (COLLECTOR, EMITTER),
+            voltage: (BASE, EMITTER),
+            g: g * (cos - 1.0),
+            b: -g * sin,
+        })
     }
 
-    fn limit(&self, x: &[f64], eval: &mut [f64]) -> bool {
-        let vt = self.model.vt;
-        let mut next = self.points(x);
-        let limited_be;
-        let limited_bc;
-        (next[VBE], limited_be) = pnjlim(next[VBE], eval[VBE], vt, self.vcrit);
-        (next[VBC], limited_bc) = pnjlim(next[VBC], eval[VBC], vt, self.vcrit);
-        eval.copy_from_slice(&next);
-        limited_be || limited_bc
-    }
-
-    fn load(&self, sys: &mut System, eval: &[f64]) {
-        let (vbe, vbc) = (eval[VBE], eval[VBC]);
-        let op = self.model.eval(vbe, vbc);
-        let OpPoint {
-            gpi, gmu, gm, go, ..
-        } = op;
-        let (cc, cb) = (op.ic(), op.ib());
-        let t = self.sign();
-        // ngspice's equivalent currents, so the stamped currents are exact
-        // at (vbe, vbc) and tangent there.
-        let ceqbe = t * (cc + cb - vbe * (gm + go + gpi) + vbc * go);
-        let ceqbc = t * (-cc + vbe * (gm + go) - vbc * (gmu + go));
-        let nodes = self.internal();
-        for (row, coeffs) in nodes.iter().zip(op.jacobian()) {
-            sys.add_group(
-                *row,
-                &[
-                    (nodes[0], coeffs[0]),
-                    (nodes[1], coeffs[1]),
-                    (nodes[2], coeffs[2]),
-                ],
-            );
+    fn remember(&self, v: &[f64], step: Option<&Step>, hist: &mut [History]) {
+        if self.model.td == 0.0 || hist.is_empty() {
+            return;
         }
-        sys.add_rhs(self.ci(), ceqbc);
-        sys.add_rhs(self.bi(), -ceqbe - ceqbc);
-        sys.add_rhs(self.ei(), ceqbe);
-        self.base_branch(eval, |b| b.stamp(sys));
+        let i = self.model.forward_transport(v[VBE], v[VBC]).0;
+        let h = &mut hist[DELAY];
+        let Some(step) = step else {
+            h.y = i;
+            return;
+        };
+        let y = self.delayed(i, step, h).0;
+        (h.y, h.dy) = (y, (y - h.y) / step.h);
     }
 
-    fn currents(&self, x: &[f64], add: &mut dyn FnMut(Node, f64, f64)) {
-        let (vbe, vbc) = self.junctions(x);
-        let op = self.model.eval(vbe, vbc);
-        let t = self.sign();
-        let nodes = self.internal();
-        let v = |n: Node| n.map_or(0.0, |i| x[i]).abs();
-        let rounding = op
-            .jacobian()
-            .map(|row| row.iter().zip(nodes).map(|(g, n)| g.abs() * v(n)).sum());
-        let [rc, rb, re] = rounding;
-        // Each branch's current, leaving the node it flows out of into the
-        // transistor, so each part is on the residual's scale.
-        add(self.ci(), t * op.transport, rc);
-        add(self.ei(), -t * op.transport, re);
-        add(self.bi(), t * op.ibe, rb);
-        add(self.ei(), -t * op.ibe, 0.0);
-        add(self.bi(), t * op.ibc, 0.0);
-        add(self.ci(), -t * op.ibc, 0.0);
-        self.base_branch(&self.points(x), |b| b.report(x, add));
-    }
-
-    fn load_charges(&self, sys: &mut System, eval: &[f64], step: &Step, hist: &[History]) {
-        self.dynamic_branches(eval, step, hist, &mut |b| b.stamp(sys));
-    }
-
-    fn charge_currents(
-        &self,
-        x: &[f64],
-        step: &Step,
-        hist: &[History],
-        add: &mut dyn FnMut(Node, f64, f64),
-    ) {
-        self.dynamic_branches(&self.points(x), step, hist, &mut |b| b.report(x, add));
+    fn noise(&self, v: &[f64]) -> Option<Noise> {
+        let op = self.model.eval(v[VBE], v[VBC]);
+        let varying = self.model.base_resistance_varies().then(|| {
+            let r = self.model.base_resistance(v[VBE], v[VBC]).0;
+            (TERMINAL, BASE, 1.0 / r)
+        });
+        Some(Noise {
+            vt: self.model.vt,
+            thermal: varying.into_iter().collect(),
+            shot: vec![(COLLECTOR, EMITTER, op.ic()), (BASE, EMITTER, op.ib())],
+        })
     }
 }
 
@@ -1323,6 +1102,8 @@ impl Nonlinear for BjtDevice {
 mod tests {
     use super::*;
     use crate::testing::bench;
+    use crate::{Ac, Dc, Tran};
+    use spice_mna::System;
 
     fn parse(body: &str) -> spice_netlist::Netlist {
         spice_netlist::parse(&format!("t\n{body}\n.end\n")).unwrap()
@@ -1547,8 +1328,13 @@ mod tests {
             // an NPN in forward active draws current into its collector.
             assert!(exact.iter().sum::<f64>().abs() < 1e-18);
             assert!(t * exact[4] > 1e-5 && t * exact[5] > 0.0, "{exact:?}");
-            // Linear stamps: three resistances and the substrate GMIN, to
-            // the internal collector (NPN) or internal base (PNP).
+            // The substrate GMIN, to the internal collector (NPN) or internal
+            // base (PNP).
+            let (contact, other) = if kind == "NPN" { (4, 5) } else { (5, 4) };
+            assert_eq!(sys.matrix().get(3, 3), GMIN);
+            assert_eq!(sys.matrix().get(3, contact), -GMIN);
+            assert_eq!(sys.matrix().get(3, other), 0.0);
+            // Linear stamps: the three resistances.
             let mut lin = Vec::new();
             q.dc_linear(
                 &Dc {
@@ -1557,16 +1343,7 @@ mod tests {
                 &mut lin,
             )
             .unwrap();
-            assert_eq!(lin.len(), 4);
-            let contact = if kind == "NPN" { Some(4) } else { Some(5) };
-            assert_eq!(
-                lin[3],
-                Lin::G {
-                    a: Some(3),
-                    b: contact,
-                    g: GMIN
-                }
-            );
+            assert_eq!(lin.len(), 3);
         }
     }
 
