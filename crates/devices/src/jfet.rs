@@ -78,17 +78,14 @@
 //! - Transient: as at DC, at each time point, starting from the last
 //!   accepted point, with the gate charges as state variables.
 
-use crate::device::{voltage, Branch, Depletion, Extras};
+use crate::device::{Depletion, Extras};
 use crate::jfet2::{Jfet2, Jfet2Model};
 use crate::limiting::{fetlim, pnjlim};
-use crate::series::{self, channel_leads, Lead};
+use crate::series::channel_leads;
 use crate::temperature::{kelvin, Temps};
-use crate::{
-    ac, noise, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node,
-    NoiseSource, Nonlinear, Quantity, Reactive, Step, Tran, Unknowns, GMIN,
-};
-use spice_compact::Params;
-use spice_mna::System;
+use crate::transistor::{End, Flow, Instance, Model as TransistorModel, Noise, Place, Transistor};
+use crate::{thermal_voltage, Build, Device, DeviceError, History, Quantity, GMIN};
+use spice_compact::{Params, Polarity};
 use spice_netlist::{Element, Model};
 
 /// `.model <name> NJF(...)` or `PJF(...)`, with ngspice's defaults for
@@ -343,20 +340,6 @@ pub struct JfetOp {
     pub gds: f64,
 }
 
-impl JfetOp {
-    /// Current into each terminal from outside (gate, drain, source), in the
-    /// `NJF` frame, each with its derivatives with respect to `vgs` and
-    /// `vds`.
-    fn terminals(&self) -> [(f64, [f64; 2]); 3] {
-        let (ggs, ggd, gm, gds) = (self.ggs, self.ggd, self.gm, self.gds);
-        [
-            (self.cgs + self.cgd, [ggs + ggd, -ggd]),
-            (self.cdrain - self.cgd, [gm - ggd, gds + ggd]),
-            (-self.cdrain - self.cgs, [-gm - ggs, -gds]),
-        ]
-    }
-}
-
 impl Jfet {
     /// The instance's intrinsic device from its model and area factor.
     pub fn new(m: &JfetModel, area: f64) -> Jfet {
@@ -490,7 +473,7 @@ impl Fet {
     }
 
     /// See [`Jfet::limit`].
-    fn limit(&self, vnew: f64, vold: f64) -> (f64, bool) {
+    fn limit_one(&self, vnew: f64, vold: f64) -> (f64, bool) {
         match self {
             Fet::One { fet, .. } => fet.limit(vnew, vold),
             Fet::Two(fet) => {
@@ -511,23 +494,6 @@ const V_GATE: usize = 0;
 const Q_GATE: usize = 2;
 const Q_DS: usize = 4;
 
-/// A JFET instance: `RD` from `drain` to `dp`, `RS` from `source` to `sp`,
-/// and the intrinsic device between `gate`, `dp` and `sp`.
-pub struct JfetDevice {
-    /// +1 for `NJF`, -1 for `PJF`.
-    p: f64,
-    /// The drain's and the source's.
-    leads: [Lead; 2],
-    gate: Node,
-    fet: Fet,
-    /// Thermal voltage at its temperature, V.
-    vt: f64,
-    /// Whether a DC solution starts with the gate junctions off.
-    off: bool,
-    /// `ic=`: vds, vgs, V, as many as are given.
-    ic: Vec<f64>,
-}
-
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
     let mut x = Extras::new(e, 0);
     let (area, m, off) = (x.area()?, x.multiplier()?, x.flag("off"));
@@ -546,12 +512,12 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
     }
     let area = area * m;
     let bad = |why: String| DeviceError::at(e.line, format!("{}: {why}", e.name));
-    let (fet, rd, rs, vt);
+    let (fet, ohms);
     if level(card)? == 1 {
         let jm = JfetModel::from_model(card)?;
         let temps = b.temperatures(&mut x, jm.tnom)?;
         let jm = jm.at_temperature(&temps).map_err(bad)?;
-        (rd, rs, vt) = (jm.rd, jm.rs, jm.vt);
+        ohms = [jm.rd, jm.rs];
         fet = Fet::One {
             fet: Jfet {
                 gmin: b.gmin(),
@@ -563,220 +529,25 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
     } else {
         let Jfet2Card { model, tnom } = Jfet2Card::read(card)?;
         let temps = b.temperatures(&mut x, tnom)?;
-        (rd, rs, vt) = (model.rd, model.rs, temps.vt());
+        ohms = [model.rd, model.rs];
         fet = Fet::Two(Box::new(model.at(area, &temps, b.gmin()).map_err(bad)?));
     }
     x.finish()?;
+    let [drain, gate, source] = std::array::from_fn(|i| b.node(&e.card.nodes[i]));
     let conductance = |r: f64| if r > 0.0 { area / r } else { 0.0 };
-    let drain = b.node(&e.card.nodes[0]);
-    let source = b.node(&e.card.nodes[2]);
-    Ok(Box::new(JfetDevice {
-        p: if card.kind == "njf" { 1.0 } else { -1.0 },
-        leads: channel_leads(&e.name, [drain, source], [rd, rs].map(conductance)),
-        gate: b.node(&e.card.nodes[1]),
-        fet,
-        vt,
+    let instance = Instance {
+        leads: channel_leads(&e.name, [drain, source], ohms.map(conductance)).into(),
+        // Gate, drain and source.
+        places: vec![Place::Node(gate), Place::Inner(0), Place::Inner(1)],
+        polarity: if card.kind == "njf" {
+            Polarity::N
+        } else {
+            Polarity::P
+        },
         off,
         ic: e.card.ic.clone(),
-    }))
-}
-
-impl JfetDevice {
-    fn dp(&self) -> Node {
-        self.leads[0].inner()
-    }
-
-    fn sp(&self) -> Node {
-        self.leads[1].inner()
-    }
-
-    /// `vgs` and `vgd` across the intrinsic device in solution `x`, in the
-    /// `NJF` frame.
-    fn vgs_vgd(&self, x: &[f64]) -> (f64, f64) {
-        (
-            self.p * voltage(x, self.gate, self.sp()),
-            self.p * voltage(x, self.gate, self.dp()),
-        )
-    }
-
-    /// The capacitances from the gate to the source and the drain, and from
-    /// the drain to the source, at `vgs`, `vgd`.
-    fn capacitances(&self, vgs: f64, vgd: f64) -> [f64; 3] {
-        match &self.fet {
-            Fet::One { qgs, qgd, .. } => [qgs.eval(vgs).1, qgd.eval(vgd).1, 0.0],
-            Fet::Two(fet) => {
-                let (_, cgs, cgd) = fet.charge(vgs, vgd);
-                [cgs, cgd, fet.cds]
-            }
-        }
-    }
-
-    /// The state variables at `vgs`, `vgd` at the end of a step from `hist`
-    /// (or, with an empty one, at the start).
-    fn states_at(&self, vgs: f64, vgd: f64, hist: &[History]) -> [f64; 5] {
-        match &self.fet {
-            Fet::One { qgs, qgd, .. } => [qgs.eval(vgs).0, qgd.eval(vgd).0, 0.0, 0.0, 0.0],
-            Fet::Two(fet) => {
-                let (qgs, qgd) = if hist.is_empty() {
-                    (0.0, 0.0)
-                } else {
-                    let [(qgs, _), (qgd, _)] = gate_split(fet, vgs, vgd, hist);
-                    (qgs, qgd)
-                };
-                [vgs, vgd, qgs, qgd, fet.cds * (vgs - vgd)]
-            }
-        }
-    }
-
-    /// Hand the currents of the gate charges over `step`, at `vgs` and
-    /// `vgd`, to `f`.
-    fn charge_branches(
-        &self,
-        vgs: f64,
-        vgd: f64,
-        step: &Step,
-        hist: &[History],
-        mut f: impl FnMut(Branch),
-    ) {
-        let across = [(self.sp(), vgs), (self.dp(), vgd)];
-        match &self.fet {
-            Fet::One { qgs, qgd, .. } => {
-                for (((node, v), d), h) in across.into_iter().zip([qgs, qgd]).zip(hist) {
-                    let (q, cap) = d.eval(v);
-                    let (a, c) = step.derivative(h);
-                    f(Branch {
-                        from: self.gate,
-                        to: node,
-                        sign: self.p,
-                        amps: a * q + c,
-                        controls: &[(self.gate, node, v, a * cap)],
-                    });
-                }
-            }
-            Fet::Two(fet) => {
-                let split = gate_split(fet, vgs, vgd, hist);
-                for (((node, _), (q, [cs, cd])), h) in
-                    across.into_iter().zip(split).zip(&hist[Q_GATE..])
-                {
-                    let (a, c) = step.derivative(h);
-                    f(Branch {
-                        from: self.gate,
-                        to: node,
-                        sign: self.p,
-                        amps: a * q + c,
-                        controls: &[
-                            (self.gate, self.sp(), vgs, a * cs),
-                            (self.gate, self.dp(), vgd, a * cd),
-                        ],
-                    });
-                }
-                let (a, c) = step.derivative(&hist[Q_DS]);
-                let vds = vgs - vgd;
-                f(Branch {
-                    from: self.dp(),
-                    to: self.sp(),
-                    sign: self.p,
-                    amps: a * fet.cds * vds + c,
-                    controls: &[(self.dp(), self.sp(), vds, a * fet.cds)],
-                });
-            }
-        }
-    }
-
-    /// The intrinsic terminals, in the order of [`JfetOp::terminals`].
-    fn terminal_nodes(&self) -> [Node; 3] {
-        [self.gate, self.dp(), self.sp()]
-    }
-
-    /// Stamp the intrinsic device's small-signal conductances at `op` into
-    /// the rows and columns that `map` gives for its terminals (the
-    /// identity, or the imaginary half of an AC system).
-    fn stamp_matrix(&self, sys: &mut System, op: &JfetOp, map: impl Fn(Node) -> Node) {
-        let [g, d, s] = self.terminal_nodes();
-        for (node, (_, [cgs_, cds])) in self.terminal_nodes().into_iter().zip(op.terminals()) {
-            // vgs = p (v(g) - v(s)) and vds = p (v(d) - v(s)), and the
-            // current leaving the node is p times the NJF-frame current, so
-            // the polarity cancels in the matrix.
-            sys.add_group(
-                map(node),
-                &[(map(g), cgs_), (map(d), cds), (map(s), -cgs_ - cds)],
-            );
-        }
-    }
-}
-
-impl Device for JfetDevice {
-    fn unknowns(&self) -> Unknowns {
-        series::unknowns(&self.leads)
-    }
-
-    fn bind(&mut self, b: &Bind) -> Result<(), DeviceError> {
-        series::bind(&mut self.leads, b.internal);
-        Ok(())
-    }
-
-    fn dc_linear(&self, _dc: &Dc, out: &mut Vec<Lin>) -> Result<(), DeviceError> {
-        series::linear(&self.leads, out);
-        Ok(())
-    }
-
-    fn nonlinear(&self) -> Option<&dyn Nonlinear> {
-        Some(self)
-    }
-
-    fn load_ac(&self, sys: &mut System, ac: &Ac) {
-        series::load_ac(&self.leads, sys, ac);
-        let (vgs, vgd) = self.vgs_vgd(ac.x_op);
-        let op = self.fet.eval(vgs, vgd);
-        self.stamp_matrix(sys, &op, |k| k);
-        self.stamp_matrix(sys, &op, |k| ac::im(ac.n, k));
-        let ends = [
-            (self.gate, self.sp()),
-            (self.gate, self.dp()),
-            (self.dp(), self.sp()),
-        ];
-        for ((from, to), cap) in ends.into_iter().zip(self.capacitances(vgs, vgd)) {
-            if cap != 0.0 {
-                ac::susceptance(sys, ac.n, from, to, ac.omega * cap);
-            }
-        }
-    }
-
-    fn noise(&self, ac: &Ac) -> Option<Vec<NoiseSource>> {
-        let (vgs, vgd) = self.vgs_vgd(ac.x_op);
-        let gm = self.fet.eval(vgs, vgd).gm;
-        let mut out = vec![noise::thermal(
-            self.dp(),
-            self.sp(),
-            2.0 / 3.0 * gm,
-            self.vt,
-        )];
-        out.extend(series::noise(&self.leads, self.vt));
-        Some(out)
-    }
-
-    fn breakpoints(&self, _tran: &Tran) -> Result<Vec<f64>, DeviceError> {
-        Ok(Vec::new())
-    }
-
-    fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {
-        series::linear(&self.leads, out);
-        Ok(())
-    }
-
-    fn reactive(&self) -> Option<&dyn Reactive> {
-        let caps = match &self.fet {
-            Fet::One { qgs, qgd, .. } => [qgs.cj, qgd.cj, 0.0],
-            Fet::Two(fet) => [fet.cgs, fet.cgd, fet.cds],
-        };
-        caps.iter()
-            .any(|&c| c != 0.0)
-            .then_some(self as &dyn Reactive)
-    }
-
-    fn uic_unknowns(&self, x: &mut [f64]) {
-        series::at_terminals(&self.leads, x);
-    }
+    };
+    Ok(Box::new(Transistor::new(instance, fet)))
 }
 
 /// How a step from `hist` to `vgs` and `vgd` splits the change of the gate's
@@ -803,129 +574,149 @@ fn gate_split(fet: &Jfet2, vgs: f64, vgd: f64, hist: &[History]) -> [(f64, [f64;
     ]
 }
 
-/// The states are the gate-source and gate-drain charges, or at level 2 those
-/// from [`V_GATE`] to [`Q_DS`].
-impl Reactive for JfetDevice {
+/// The ends, as [`Fet`] numbers them.
+const GATE: End = 0;
+const DRAIN: End = 1;
+const SOURCE: End = 2;
+
+impl TransistorModel for Fet {
+    /// `vgs` and `vgd`.
+    fn voltages(&self) -> &'static [(End, End)] {
+        &[(GATE, SOURCE), (GATE, DRAIN)]
+    }
+
+    fn dc_start(&self, v: &mut [f64]) {
+        // ngspice's MODEINITJCT.
+        v.fill(-1.0);
+    }
+
+    /// `ic=` gives `vds` and `vgs`.
+    fn initial(&self, ic: &[f64], v: &mut [f64]) {
+        let vds = ic.first().copied().unwrap_or(v[0] - v[1]);
+        if let Some(&vgs) = ic.get(1) {
+            v[0] = vgs;
+        }
+        v[1] = v[0] - vds;
+    }
+
+    fn limit(&self, old: &[f64], v: &mut [f64]) -> bool {
+        let mut limited = false;
+        for (v, &old) in v.iter_mut().zip(old) {
+            let (next, changed) = self.limit_one(*v, old);
+            *v = next;
+            limited |= changed;
+        }
+        limited
+    }
+
+    /// The channel's and the gate junctions'.
+    fn currents(&self, v: &[f64], mut f: impl FnMut(&Flow)) {
+        let (vgs, vgd) = (v[0], v[1]);
+        let op = self.eval(vgs, vgd);
+        f(&Flow {
+            from: DRAIN,
+            to: SOURCE,
+            value: op.cdrain,
+            controls: &[
+                (GATE, SOURCE, vgs, op.gm),
+                (DRAIN, SOURCE, vgs - vgd, op.gds),
+            ],
+        });
+        for (to, v, i, g) in [(SOURCE, vgs, op.cgs, op.ggs), (DRAIN, vgd, op.cgd, op.ggd)] {
+            f(&Flow {
+                from: GATE,
+                to,
+                value: i,
+                controls: &[(GATE, to, v, g)],
+            });
+        }
+    }
+
+    /// The gate-source and gate-drain charges, or at level 2 those from
+    /// [`V_GATE`] to [`Q_DS`].
     fn states(&self) -> &'static [Quantity] {
         use Quantity::{Charge, Untracked, Voltage};
-        match &self.fet {
+        match self {
+            Fet::One { qgs, qgd, .. } if qgs.cj == 0.0 && qgd.cj == 0.0 => &[],
             Fet::One { .. } => &[Charge, Charge],
+            Fet::Two(fet) if [fet.cgs, fet.cgd, fet.cds] == [0.0; 3] => &[],
             Fet::Two(_) => &[Voltage, Voltage, Untracked, Untracked, Charge],
         }
     }
 
-    fn state(&self, j: usize, x: &[f64]) -> f64 {
-        let (vgs, vgd) = self.vgs_vgd(x);
-        self.states_at(vgs, vgd, &[])[j]
-    }
-
-    /// From the voltages of [`Nonlinear::uic_start`], so that the charges
-    /// start from `ic=`.
-    fn uic_init(&self, x: &[f64], hist: &mut [History]) {
-        let mut v = [0.0; 2];
-        self.uic_start(x, &[], &mut v);
-        for (y, h) in self.states_at(v[0], v[1], &[]).into_iter().zip(hist) {
-            *h = History {
-                y,
-                ..History::default()
-            };
+    fn state(&self, j: usize, v: &[f64]) -> f64 {
+        match self {
+            Fet::One { qgs, qgd, .. } => [qgs, qgd][j].eval(v[j]).0,
+            Fet::Two(fet) => match j {
+                V_GATE..Q_GATE => v[j],
+                Q_DS => fet.cds * (v[0] - v[1]),
+                // The gate's charge counts from the start.
+                _ => 0.0,
+            },
         }
     }
 
-    fn tran_accept(&self, x: &[f64], step: &Step, hist: &mut [History]) {
-        let (vgs, vgd) = self.vgs_vgd(x);
-        for (y, h) in self.states_at(vgs, vgd, hist).into_iter().zip(hist) {
-            *h = step.advance(h, y);
+    fn charges(&self, v: &[f64], hist: &[History], mut f: impl FnMut(usize, &Flow, f64)) {
+        if self.states().is_empty() {
+            return;
         }
-    }
-}
-
-impl Nonlinear for JfetDevice {
-    /// `vgs` and `vgd`, in the `NJF` frame.
-    fn eval_points(&self) -> usize {
-        2
-    }
-
-    fn dc_start(&self, eval: &mut [f64]) {
-        // ngspice's MODEINITJCT.
-        eval.fill(if self.off { 0.0 } else { -1.0 });
-    }
-
-    fn eval_from(&self, x: &[f64], _hist: &[History], eval: &mut [f64]) {
-        (eval[0], eval[1]) = self.vgs_vgd(x);
-    }
-
-    fn uic_start(&self, x: &[f64], hist: &[History], eval: &mut [f64]) {
-        self.eval_from(x, hist, eval);
-        // ic= gives vds and vgs as they are in the circuit; what it leaves
-        // out comes from the initial solution.
-        let mut vds = eval[0] - eval[1];
-        if let Some(v) = self.ic.first() {
-            vds = self.p * v;
-        }
-        if let Some(vgs) = self.ic.get(1) {
-            eval[0] = self.p * vgs;
-        }
-        eval[1] = eval[0] - vds;
-    }
-
-    fn limit(&self, x: &[f64], eval: &mut [f64]) -> bool {
-        let (vgs, vgd) = self.vgs_vgd(x);
-        let (vgs, gs_limited) = self.fet.limit(vgs, eval[0]);
-        let (vgd, gd_limited) = self.fet.limit(vgd, eval[1]);
-        eval[0] = vgs;
-        eval[1] = vgd;
-        gs_limited || gd_limited
-    }
-
-    fn load(&self, sys: &mut System, eval: &[f64]) {
-        let (vgs, vgd) = (eval[0], eval[1]);
-        let vds = vgs - vgd;
-        let op = self.fet.eval(vgs, vgd);
-        self.stamp_matrix(sys, &op, |k| k);
-        // The linearization's constant part: each terminal current at the
-        // evaluation point less its tangent terms, back in the circuit's
-        // frame, moved to the right-hand side.
-        for (node, (i, [cgs_, cds])) in self.terminal_nodes().into_iter().zip(op.terminals()) {
-            sys.add_rhs(node, -self.p * (i - cgs_ * vgs - cds * vds));
-        }
-    }
-
-    fn currents(&self, x: &[f64], add: &mut dyn FnMut(Node, f64, f64)) {
-        let v = |n: Node| n.map_or(0.0, |i| x[i]);
-        let (vgs, vgd) = self.vgs_vgd(x);
-        let op = self.fet.eval(vgs, vgd);
-        let [g, d, s] = self.terminal_nodes();
-        let (vg, vd, vs) = (v(g).abs(), v(d).abs(), v(s).abs());
-        for (node, (i, [cgs_, cds])) in self.terminal_nodes().into_iter().zip(op.terminals()) {
-            let rounding = cgs_.abs() * (vg + vs) + cds.abs() * (vd + vs);
-            add(node, self.p * i, rounding);
-        }
-    }
-
-    fn load_charges(&self, sys: &mut System, eval: &[f64], step: &Step, hist: &[History]) {
-        self.charge_branches(eval[0], eval[1], step, hist, |b| b.stamp(sys));
-    }
-
-    fn charge_currents(
-        &self,
-        x: &[f64],
-        step: &Step,
-        hist: &[History],
-        add: &mut dyn FnMut(Node, f64, f64),
-    ) {
-        let (vgs, vgd) = self.vgs_vgd(x);
-        self.charge_branches(vgs, vgd, step, hist, |b| b.report(x, add));
-        if let Fet::Two(fet) = &self.fet {
-            // The gate's charge is the difference of terms that don't fall
-            // with the capacitances below the threshold. Over a short step,
-            // their rounding is more current than the voltages' accounts for.
-            let (a, _) = step.derivative(&hist[Q_GATE]);
-            let terms = (fet.cgs + fet.cgd) * (vgs.abs() + vgd.abs() + 2.0);
-            for node in [self.gate, self.sp(), self.dp()] {
-                add(node, 0.0, a.abs() * terms);
+        let (vgs, vgd) = (v[0], v[1]);
+        match self {
+            Fet::One { qgs, qgd, .. } => {
+                for (j, (to, d)) in [(SOURCE, qgs), (DRAIN, qgd)].into_iter().enumerate() {
+                    let (q, cap) = d.eval(v[j]);
+                    let flow = Flow {
+                        from: GATE,
+                        to,
+                        value: q,
+                        controls: &[(GATE, to, v[j], cap)],
+                    };
+                    f(j, &flow, 0.0);
+                }
+            }
+            Fet::Two(fet) => {
+                // The gate's charge is the difference of terms that don't fall
+                // with the capacitances below the threshold. Over a short step,
+                // their rounding is more current than the voltages' accounts for.
+                let rounding = (fet.cgs + fet.cgd) * (vgs.abs() + vgd.abs() + 2.0);
+                let split = gate_split(fet, vgs, vgd, hist);
+                for (k, (q, [cs, cd])) in split.into_iter().enumerate() {
+                    let flow = Flow {
+                        from: GATE,
+                        to: [SOURCE, DRAIN][k],
+                        value: q,
+                        controls: &[(GATE, SOURCE, vgs, cs), (GATE, DRAIN, vgd, cd)],
+                    };
+                    f(Q_GATE + k, &flow, rounding);
+                }
+                let vds = vgs - vgd;
+                let flow = Flow {
+                    from: DRAIN,
+                    to: SOURCE,
+                    value: fet.cds * vds,
+                    controls: &[(DRAIN, SOURCE, vds, fet.cds)],
+                };
+                f(Q_DS, &flow, 0.0);
             }
         }
+    }
+
+    fn remember(&self, v: &[f64], hist: &mut [History]) {
+        if let (Fet::Two(_), [vgs, vgd, ..]) = (self, hist) {
+            (vgs.y, vgd.y) = (v[0], v[1]);
+        }
+    }
+
+    fn noise(&self, v: &[f64]) -> Option<Noise> {
+        let gm = self.eval(v[0], v[1]).gm;
+        Some(Noise {
+            vt: match self {
+                Fet::One { fet, .. } => fet.vt,
+                Fet::Two(fet) => fet.vt,
+            },
+            thermal: vec![(DRAIN, SOURCE, 2.0 / 3.0 * gm)],
+            shot: Vec::new(),
+        })
     }
 }
 
@@ -933,6 +724,7 @@ impl Nonlinear for JfetDevice {
 mod tests {
     use super::*;
     use crate::testing::bench;
+    use spice_mna::System;
 
     fn parse(body: &str) -> spice_netlist::Netlist {
         spice_netlist::parse(&format!("t\n{body}\n.end\n")).unwrap()
@@ -1206,8 +998,12 @@ mod tests {
                         for row in 0..b.n {
                             let fd = (cp[row] - cm[row]) / (2.0 * h);
                             let a = jac.get(row, col);
+                            // The difference can't show less than the rounding
+                            // of the currents, which a forward gate junction
+                            // makes large.
+                            let rounding = f64::EPSILON * (cp[row].abs() + cm[row].abs()) / h;
                             assert!(
-                                close(a, fd, 1e-5, 1e-12),
+                                close(a, fd, 1e-5, 1e-12 + rounding),
                                 "{kind}{res} at {:?}: d row {row} / d col {col}: {a} vs {fd}",
                                 (vd, vg, vs)
                             );
