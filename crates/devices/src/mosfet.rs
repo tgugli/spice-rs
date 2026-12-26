@@ -99,7 +99,9 @@
 //!   the gate's three voltages are state variables.
 
 use crate::compact::{CompactDevice, Instance};
-use crate::device::{at_terminal, pnjlim, voltage, Branch, Depletion, Extras};
+use crate::device::{voltage, Branch, Depletion, Extras};
+use crate::limiting::{fetlim, limvds, pnjlim};
+use crate::series::{self, channel_leads, siemens, Lead};
 use crate::temperature::{kelvin, Temps};
 use crate::{
     ac, mos23, noise, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource,
@@ -792,84 +794,13 @@ pub(crate) fn meyer_split(
     ]
 }
 
-/// ngspice's `DEVfetlim`: limit a gate voltage's step from `vold` to `vnew`
-/// around the threshold `vto`. Returns the limited voltage and whether it
-/// was changed.
-pub fn fetlim(vnew: f64, vold: f64, vto: f64) -> (f64, bool) {
-    let vtsthi = (2.0 * (vold - vto)).abs() + 2.0;
-    let vtstlo = (vold - vto).abs() + 1.0;
-    let vtox = vto + 3.5;
-    let delv = vnew - vold;
-    let limited = if vold >= vto {
-        if vold >= vtox {
-            if delv <= 0.0 {
-                // Going off.
-                if vnew >= vtox {
-                    (-delv > vtstlo).then_some(vold - vtstlo)
-                } else {
-                    (vnew < vto + 2.0).then_some(vto + 2.0)
-                }
-            } else {
-                // Staying on.
-                (delv >= vtsthi).then_some(vold + vtsthi)
-            }
-        } else if delv <= 0.0 {
-            // Middle region, decreasing.
-            (vnew < vto - 0.5).then_some(vto - 0.5)
-        } else {
-            // Middle region, increasing.
-            (vnew > vto + 4.0).then_some(vto + 4.0)
-        }
-    } else if delv <= 0.0 {
-        // Off, going further off.
-        (-delv > vtsthi).then_some(vold - vtsthi)
-    } else {
-        // Off, turning on.
-        let vtemp = vto + 0.5;
-        if vnew <= vtemp {
-            (delv > vtstlo).then_some(vold + vtstlo)
-        } else {
-            Some(vtemp)
-        }
-    };
-    match limited {
-        Some(v) => (v, true),
-        None => (vnew, false),
-    }
-}
-
-/// ngspice's `DEVlimvds`: limit a drain-source voltage's step from `vold`
-/// to `vnew`. Returns the limited voltage and whether it was changed.
-pub fn limvds(vnew: f64, vold: f64) -> (f64, bool) {
-    let limited = if vold >= 3.5 {
-        if vnew > vold {
-            (vnew > 3.0 * vold + 2.0).then_some(3.0 * vold + 2.0)
-        } else {
-            (vnew < 2.0).then_some(2.0)
-        }
-    } else if vnew > vold {
-        (vnew > 4.0).then_some(4.0)
-    } else {
-        (vnew < -0.5).then_some(-0.5)
-    };
-    match limited {
-        Some(v) => (v, true),
-        None => (vnew, false),
-    }
-}
-
 /// A MOSFET instance: optional `RD` from `d` to `dp` and `RS` from `s` to
 /// `sp`, and the intrinsic device between `dp`, `g`, `sp` and `b`.
 pub struct MosDevice {
-    name: String,
-    d: Node,
+    /// The drain's and the source's.
+    leads: [Lead; 2],
     g: Node,
-    s: Node,
     b: Node,
-    /// `d` itself without `RD`; otherwise the internal node, set in `bind`.
-    dp: Node,
-    /// `s` itself without `RS`; otherwise the internal node.
-    sp: Node,
     parts: Parts,
     /// Whether a DC solution starts with the transistor off.
     off: bool,
@@ -938,15 +869,14 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
     x.finish()?;
     let parts = parts.map_err(|why| DeviceError::at(e.line, format!("{}: {why}", e.name)))?;
     let node = |i: usize| b.node(&e.card.nodes[i]);
-    let (d, s) = (node(0), node(2));
     Ok(Box::new(MosDevice {
-        name: e.name.clone(),
-        d,
+        leads: channel_leads(
+            &e.name,
+            [node(0), node(2)],
+            [parts.rd, parts.rs].map(siemens),
+        ),
         g: node(1),
-        s,
         b: node(3),
-        dp: d,
-        sp: s,
         parts,
         off,
         ic: e.card.ic.clone(),
@@ -1050,19 +980,28 @@ fn build_compact(
     let model = card
         .at(&geometry, temps.t, temps.tnom, b.gmin())
         .map_err(|why| DeviceError::at(e.line, format!("{}: {why}", e.name)))?;
+    let node = |i: usize| b.node(&e.card.nodes[i]);
+    let resistances = [rd, rs].map(|r| siemens(r / geometry.m));
     Ok(Box::new(CompactDevice::new(Instance {
-        name: e.name.clone(),
-        nodes: std::array::from_fn(|i| b.node(&e.card.nodes[i])),
+        leads: channel_leads(&e.name, [node(0), node(2)], resistances),
+        gate: node(1),
+        bulk: node(3),
         polarity,
         model,
-        rd: rd / geometry.m,
-        rs: rs / geometry.m,
         off,
         ic: e.card.ic.clone(),
     })))
 }
 
 impl MosDevice {
+    fn dp(&self) -> Node {
+        self.leads[0].inner()
+    }
+
+    fn sp(&self) -> Node {
+        self.leads[1].inner()
+    }
+
     fn sign(&self) -> f64 {
         self.parts.model.polarity().sign()
     }
@@ -1071,9 +1010,9 @@ impl MosDevice {
     fn bias(&self, x: &[f64]) -> [f64; 3] {
         let s = self.sign();
         [
-            s * voltage(x, self.g, self.sp),
-            s * voltage(x, self.dp, self.sp),
-            s * voltage(x, self.b, self.sp),
+            s * voltage(x, self.g, self.sp()),
+            s * voltage(x, self.dp(), self.sp()),
+            s * voltage(x, self.b, self.sp()),
         ]
     }
 
@@ -1092,8 +1031,8 @@ impl MosDevice {
     fn bulk_charges(&self, v: [f64; 3]) -> [(Node, f64, f64, f64); 2] {
         let [_, vds, vbs] = v;
         [
-            (self.sp, vbs, &self.parts.qbs),
-            (self.dp, vbs - vds, &self.parts.qbd),
+            (self.sp(), vbs, &self.parts.qbs),
+            (self.dp(), vbs - vds, &self.parts.qbd),
         ]
         .map(|(node, v, charge)| {
             let (q, c) = charge.eval(v);
@@ -1129,7 +1068,7 @@ impl MosDevice {
         f: &mut dyn FnMut(&Branch),
     ) {
         let sign = self.sign();
-        let (g, dp, sp, b) = (self.g, self.dp, self.sp, self.b);
+        let (g, dp, sp, b) = (self.g, self.dp(), self.sp(), self.b);
         if self.has_gate_capacitance() {
             for (k, (q, dq)) in self.gate_charges(v, hist).into_iter().enumerate() {
                 let (a, c) = step.derivative(&hist[Q_GATE + k]);
@@ -1158,29 +1097,11 @@ impl MosDevice {
         }
     }
 
-    /// The `RD` and `RS` stamps, if any.
-    fn series_lin(&self, out: &mut Vec<Lin>) {
-        if self.parts.rd > 0.0 {
-            out.push(Lin::G {
-                a: self.d,
-                b: self.dp,
-                g: 1.0 / self.parts.rd,
-            });
-        }
-        if self.parts.rs > 0.0 {
-            out.push(Lin::G {
-                a: self.s,
-                b: self.sp,
-                g: 1.0 / self.parts.rs,
-            });
-        }
-    }
-
     /// The intrinsic device's Jacobian at `e`, as ngspice stamps it: the
     /// rows of the bulk, drain and source (the gate draws no current).
     fn jacobian(&self, e: &MosEval) -> [(Node, [(Node, f64); 4]); 3] {
         let (xnrm, xrev) = if e.mode > 0.0 { (1.0, 0.0) } else { (0.0, 1.0) };
-        let (g, dp, sp, b) = (self.g, self.dp, self.sp, self.b);
+        let (g, dp, sp, b) = (self.g, self.dp(), self.sp(), self.b);
         let gmm = e.gm + e.gmbs;
         [
             (
@@ -1219,35 +1140,16 @@ impl MosDevice {
 
 impl Device for MosDevice {
     fn unknowns(&self) -> Unknowns {
-        let mut u = Unknowns::default();
-        if self.parts.rd > 0.0 {
-            u.internal.push(format!(
-                "the internal drain node of {} (between RD and the channel)",
-                self.name
-            ));
-        }
-        if self.parts.rs > 0.0 {
-            u.internal.push(format!(
-                "the internal source node of {} (between RS and the channel)",
-                self.name
-            ));
-        }
-        u
+        series::unknowns(&self.leads)
     }
 
     fn bind(&mut self, b: &Bind) -> Result<(), DeviceError> {
-        let mut internal = b.internal.iter().copied();
-        if self.parts.rd > 0.0 {
-            self.dp = internal.next();
-        }
-        if self.parts.rs > 0.0 {
-            self.sp = internal.next();
-        }
+        series::bind(&mut self.leads, b.internal);
         Ok(())
     }
 
     fn dc_linear(&self, _dc: &Dc, out: &mut Vec<Lin>) -> Result<(), DeviceError> {
-        self.series_lin(out);
+        series::linear(&self.leads, out);
         Ok(())
     }
 
@@ -1256,16 +1158,11 @@ impl Device for MosDevice {
     }
 
     fn load_ac(&self, sys: &mut System, a: &Ac) {
-        if self.parts.rd > 0.0 {
-            ac::conductance(sys, a.n, self.d, self.dp, 1.0 / self.parts.rd);
-        }
-        if self.parts.rs > 0.0 {
-            ac::conductance(sys, a.n, self.s, self.sp, 1.0 / self.parts.rs);
-        }
+        series::load_ac(&self.leads, sys, a);
         let v = self.bias(a.x_op);
         if self.has_gate_capacitance() {
             let half = self.parts.model.meyer(v, self.parts.cox);
-            for (k, node) in [self.sp, self.dp, self.b].into_iter().enumerate() {
+            for (k, node) in [self.sp(), self.dp(), self.b].into_iter().enumerate() {
                 let cap = 2.0 * half[k].0 + self.parts.overlap[k];
                 ac::susceptance(sys, a.n, self.g, node, a.omega * cap);
             }
@@ -1285,24 +1182,17 @@ impl Device for MosDevice {
     fn noise(&self, ac: &Ac) -> Option<Vec<NoiseSource>> {
         let e = self.parts.model.eval(self.bias(ac.x_op));
         let mut out = vec![noise::thermal(
-            self.dp,
-            self.sp,
+            self.dp(),
+            self.sp(),
             2.0 / 3.0 * e.gm,
             self.parts.vt,
         )];
-        for (a, b, r) in [
-            (self.d, self.dp, self.parts.rd),
-            (self.s, self.sp, self.parts.rs),
-        ] {
-            if r > 0.0 {
-                out.push(noise::thermal(a, b, 1.0 / r, self.parts.vt));
-            }
-        }
+        out.extend(series::noise(&self.leads, self.parts.vt));
         Some(out)
     }
 
     fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {
-        self.series_lin(out);
+        series::linear(&self.leads, out);
         Ok(())
     }
 
@@ -1316,8 +1206,7 @@ impl Device for MosDevice {
     }
 
     fn uic_unknowns(&self, x: &mut [f64]) {
-        at_terminal(x, self.dp, self.d);
-        at_terminal(x, self.sp, self.s);
+        series::at_terminals(&self.leads, x);
     }
 }
 
@@ -1443,18 +1332,18 @@ impl Nonlinear for MosDevice {
             -s * (e.cdrain + e.gds * vds - e.gm * vgd - e.gmbs * vbd)
         };
         sys.add_rhs(self.b, -(ceqbs + ceqbd));
-        sys.add_rhs(self.dp, ceqbd - cdreq);
-        sys.add_rhs(self.sp, cdreq + ceqbs);
+        sys.add_rhs(self.dp(), ceqbd - cdreq);
+        sys.add_rhs(self.sp(), cdreq + ceqbs);
     }
 
     fn currents(&self, x: &[f64], add: &mut dyn FnMut(Node, f64, f64)) {
         let v = |n: Node| n.map_or(0.0, |i| x[i]).abs();
         let e = self.parts.model.eval(self.bias(x));
         let g = e.gm + e.gds + e.gmbs + e.gbd + e.gbs;
-        let rounding = g * (v(self.dp) + v(self.g) + v(self.sp) + v(self.b));
+        let rounding = g * (v(self.dp()) + v(self.g) + v(self.sp()) + v(self.b));
         let [id, is, ib] = self.terminal_currents(&e);
-        add(self.dp, id, rounding);
-        add(self.sp, is, rounding);
+        add(self.dp(), id, rounding);
+        add(self.sp(), is, rounding);
         add(self.b, ib, rounding);
     }
 
@@ -1732,72 +1621,11 @@ mod tests {
         assert!((m.junction(0.0).1 - (1e-14 / vt + GMIN)).abs() < 1e-24);
     }
 
+    /// See the JFET's test of the same name.
     #[test]
-    fn fetlim_cases() {
-        let vto = 1.0;
-        // Off, small step up stays; large step up stops at vto + 0.5.
-        assert_eq!(fetlim(0.8, 0.5, vto), (0.8, false));
-        assert_eq!(fetlim(5.0, 0.5, vto), (1.5, true));
-        // Off, rising but staying below vto + 0.5: unchanged (vold + vtstlo
-        // is vto + 1, above it).
-        assert_eq!(fetlim(1.4, -3.0, vto), (1.4, false));
-        // Off, going down by more than vtsthi = |2 (vold - vto)| + 2.
-        assert_eq!(fetlim(-10.0, 0.0, vto), (-4.0, true));
-        // Middle region: up to vto + 4, down to vto - 0.5.
-        assert_eq!(fetlim(10.0, 2.0, vto), (5.0, true));
-        assert_eq!(fetlim(-3.0, 2.0, vto), (0.5, true));
-        assert_eq!(fetlim(1.8, 2.0, vto), (1.8, false));
-        // Strongly on (above vto + 3.5): up by at most vtsthi; going off,
-        // not below vto + 2.
-        assert_eq!(fetlim(20.0, 5.0, vto), (15.0, true));
-        assert_eq!(fetlim(5.0, 10.0, vto), (5.0, false));
-        assert_eq!(fetlim(0.0, 10.0, vto), (3.0, true));
-        assert_eq!(fetlim(4.0, 10.0, vto), (4.0, false));
-    }
-
-    #[test]
-    fn limvds_cases() {
-        // Below 3.5 V: up to 4 V, down to -0.5 V.
-        assert_eq!(limvds(10.0, 1.0), (4.0, true));
-        assert_eq!(limvds(-3.0, 1.0), (-0.5, true));
-        assert_eq!(limvds(3.0, 1.0), (3.0, false));
-        // From 3.5 V up: up to 3 vold + 2, and a fall below 3.5 V stops at 2.
-        assert_eq!(limvds(100.0, 5.0), (17.0, true));
-        assert_eq!(limvds(0.0, 5.0), (2.0, true));
-        assert_eq!(limvds(4.0, 5.0), (4.0, false));
-    }
-
-    #[test]
-    fn pnjlim_cases() {
-        let m = nmos();
-        let (vt, vcrit) = (m.vt, m.vcrit());
-        assert!((0.6..0.8).contains(&vcrit), "{vcrit}");
-        // The shared limiter, with the bulk junctions' vt and vcrit.
-        // Forward, from a forward junction: logarithmic.
-        let (v, l) = pnjlim(5.0, 0.7, vt, vcrit);
-        assert!(l && (v - (0.7 + vt * (1.0 + (5.0 - 0.7) / vt).ln())).abs() < 1e-15);
-        // Forward, from reverse: vt ln(vnew / vt).
-        let (v, l) = pnjlim(5.0, -1.0, vt, vcrit);
-        assert!(l && (v - vt * (5.0 / vt).ln()).abs() < 1e-15);
-        // Large reverse steps: to 2 vold - 1 from reverse, -vold - 1 from
-        // forward.
-        assert_eq!(pnjlim(-20.0, -1.0, vt, vcrit), (-3.0, true));
-        assert_eq!(pnjlim(-20.0, 0.5, vt, vcrit), (-1.5, true));
-        assert_eq!(pnjlim(-2.0, -1.0, vt, vcrit), (-2.0, false));
-        assert_eq!(pnjlim(0.3, 0.0, vt, vcrit), (0.3, false));
-        // An IS so large that vcrit is negative: no log of a non-positive
-        // voltage; a step ending at or below 0 only gets the reverse clamp.
+    fn a_large_saturation_current_limits_to_finite_voltages() {
         let big = Mos1::new(&model("NMOS", "IS=0.1"), 1e-6, 1e-6);
-        let vcrit = big.vcrit();
-        assert!(vcrit < 0.0);
-        for (vnew, vold, want) in [
-            (-0.01, -1.0, (-0.01, false)),
-            (0.0, -1.0, (0.0, false)),
-            (-0.01, -0.001, (-0.01, false)),
-            (vcrit / 2.0, -10.0, (vcrit / 2.0, false)),
-        ] {
-            assert_eq!(pnjlim(vnew, vold, vt, vcrit), want, "{vnew} from {vold}");
-        }
+        assert!(big.vcrit() < 0.0);
         let (v, l) = big.limit([1.0, 1.0, -0.01], [1.0, 1.0, -1.0]);
         assert!(v.iter().all(|x| x.is_finite()) && !l, "{v:?}");
     }

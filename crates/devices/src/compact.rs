@@ -5,8 +5,9 @@
 //! negated around it) on `vgs`, `vds` and `vbs` between the internal drain
 //! and source nodes that series resistances add.
 
-use crate::device::{at_terminal, voltage, Branch};
+use crate::device::{voltage, Branch};
 use crate::mosfet::limit;
+use crate::series::{self, Lead};
 use crate::{
     ac, Ac, Bind, Dc, Device, DeviceError, History, Lin, Node, Nonlinear, Quantity, Reactive, Step,
     Tran, Unknowns,
@@ -17,14 +18,12 @@ use std::cell::Cell;
 
 /// The nodes of an element line and what the model makes of it.
 pub(crate) struct Instance {
-    pub name: String,
-    /// Drain, gate, source, bulk.
-    pub nodes: [Node; 4],
+    /// The drain's and the source's.
+    pub leads: [Lead; 2],
+    pub gate: Node,
+    pub bulk: Node,
     pub polarity: Polarity,
     pub model: Box<dyn Compact>,
-    /// Drain and source series resistance, ohms; 0 for none.
-    pub rd: f64,
-    pub rs: f64,
     pub off: bool,
     /// `ic=`: vds, vgs, vbs, V, as many as are given.
     pub ic: Vec<f64>,
@@ -33,10 +32,6 @@ pub(crate) struct Instance {
 /// A transistor in a circuit.
 pub(crate) struct CompactDevice {
     i: Instance,
-    /// The internal drain and source: the terminals themselves without `rd`
-    /// or `rs`, otherwise set in `bind`.
-    dp: Node,
-    sp: Node,
     currents: Recent,
     charges: Recent,
 }
@@ -78,14 +73,15 @@ impl Recent {
 
 impl CompactDevice {
     pub fn new(i: Instance) -> CompactDevice {
-        let [d, _, s, _] = i.nodes;
         CompactDevice {
             i,
-            dp: d,
-            sp: s,
             currents: Recent::default(),
             charges: Recent::default(),
         }
+    }
+
+    fn sp(&self) -> Node {
+        self.i.leads[1].inner()
     }
 
     fn sign(&self) -> f64 {
@@ -94,8 +90,7 @@ impl CompactDevice {
 
     /// `[vgs, vds, vbs]` in solution `x`, in the NMOS frame.
     fn bias(&self, x: &[f64]) -> [f64; 3] {
-        let [_, g, _, b] = self.i.nodes;
-        [g, self.dp, b].map(|n| self.sign() * voltage(x, n, self.sp))
+        self.controls().map(|(p, n)| self.sign() * voltage(x, p, n))
     }
 
     /// The model's currents at `v`.
@@ -110,13 +105,12 @@ impl CompactDevice {
 
     /// The nodes of the currents and charges of [`Terminals`].
     fn ends(&self) -> [Node; 3] {
-        let [_, g, _, b] = self.i.nodes;
-        [g, self.dp, b]
+        [self.i.gate, self.i.leads[0].inner(), self.i.bulk]
     }
 
     /// The nodes that `vgs`, `vds` and `vbs` are between.
     fn controls(&self) -> [(Node, Node); 3] {
-        self.ends().map(|n| (n, self.sp))
+        self.ends().map(|n| (n, self.sp()))
     }
 
     /// Hand each terminal's current `amps`, linearized at `v`, to `f`.
@@ -125,7 +119,7 @@ impl CompactDevice {
         for (from, i) in self.ends().into_iter().zip(amps) {
             f(&Branch {
                 from,
-                to: self.sp,
+                to: self.sp(),
                 sign: self.sign(),
                 amps: i.v,
                 controls: &std::array::from_fn::<_, 3, _>(|k| (c[k].0, c[k].1, v[k], i.d[k])),
@@ -141,48 +135,20 @@ impl CompactDevice {
             q[k] * a + c
         })
     }
-
-    /// The series resistances: their ends and conductances.
-    fn series(&self) -> impl Iterator<Item = (Node, Node, f64)> {
-        let [d, _, s, _] = self.i.nodes;
-        [(d, self.dp, self.i.rd), (s, self.sp, self.i.rs)]
-            .into_iter()
-            .filter(|&(_, _, r)| r > 0.0)
-            .map(|(a, b, r)| (a, b, 1.0 / r))
-    }
-
-    fn series_lin(&self, out: &mut Vec<Lin>) {
-        out.extend(self.series().map(|(a, b, g)| Lin::G { a, b, g }));
-    }
 }
 
 impl Device for CompactDevice {
     fn unknowns(&self) -> Unknowns {
-        let mut u = Unknowns::default();
-        for (r, end, rname) in [(self.i.rd, "drain", "RD"), (self.i.rs, "source", "RS")] {
-            if r > 0.0 {
-                u.internal.push(format!(
-                    "the internal {end} node of {} (between {rname} and the channel)",
-                    self.i.name
-                ));
-            }
-        }
-        u
+        series::unknowns(&self.i.leads)
     }
 
     fn bind(&mut self, b: &Bind) -> Result<(), DeviceError> {
-        let mut internal = b.internal.iter().copied();
-        if self.i.rd > 0.0 {
-            self.dp = internal.next();
-        }
-        if self.i.rs > 0.0 {
-            self.sp = internal.next();
-        }
+        series::bind(&mut self.i.leads, b.internal);
         Ok(())
     }
 
     fn dc_linear(&self, _dc: &Dc, out: &mut Vec<Lin>) -> Result<(), DeviceError> {
-        self.series_lin(out);
+        series::linear(&self.i.leads, out);
         Ok(())
     }
 
@@ -191,21 +157,19 @@ impl Device for CompactDevice {
     }
 
     fn load_ac(&self, sys: &mut System, a: &Ac) {
-        for (p, q, g) in self.series() {
-            ac::conductance(sys, a.n, p, q, g);
-        }
+        series::load_ac(&self.i.leads, sys, a);
         let v = self.bias(a.x_op);
         let (i, q) = (self.currents_at(v), self.charges_at(v));
         for (k, from) in self.ends().into_iter().enumerate() {
             for (j, control) in self.controls().into_iter().enumerate() {
                 let (g, b) = (i[k].d[j], a.omega * q[k].d[j]);
-                ac::transadmittance(sys, a.n, (from, self.sp), control, g, b);
+                ac::transadmittance(sys, a.n, (from, self.sp()), control, g, b);
             }
         }
     }
 
     fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {
-        self.series_lin(out);
+        series::linear(&self.i.leads, out);
         Ok(())
     }
 
@@ -218,9 +182,7 @@ impl Device for CompactDevice {
     }
 
     fn uic_unknowns(&self, x: &mut [f64]) {
-        let [d, _, s, _] = self.i.nodes;
-        at_terminal(x, self.dp, d);
-        at_terminal(x, self.sp, s);
+        series::at_terminals(&self.i.leads, x);
     }
 }
 
@@ -334,7 +296,7 @@ impl Nonlinear for CompactDevice {
         let size: f64 = q.iter().map(|q| q.v.abs()).sum();
         for (end, (a, _)) in self.ends().into_iter().zip(derivative) {
             add(end, 0.0, size * a.abs());
-            add(self.sp, 0.0, size * a.abs());
+            add(self.sp(), 0.0, size * a.abs());
         }
     }
 }

@@ -24,9 +24,12 @@
 //! The [`ac`] module stamps small-signal (complex) terms into a real system
 //! of twice the size; see there.
 
+pub mod constants;
 pub mod device;
+pub mod limiting;
 pub mod noise;
 pub mod registry;
+mod series;
 pub mod temperature;
 
 pub mod capacitor;
@@ -59,11 +62,12 @@ pub mod vccs;
 pub mod vcvs;
 pub mod vswitch;
 
+pub use constants::{thermal_voltage, BOLTZMANN, CHARGE, GMIN, T_NOMINAL};
 pub use device::{
     Ac, Bind, Build, Corner, Dc, DcMode, Delayed, Device, History, Method, Nonlinear, Past,
     Quantity, Reactive, Step, Tran, Unknowns,
 };
-pub use diode::{thermal_voltage, Diode, BOLTZMANN, CHARGE, GMIN, T_NOMINAL};
+pub use diode::Diode;
 pub use temperature::{Temps, ZERO_CELSIUS};
 
 pub use noise::NoiseSource;

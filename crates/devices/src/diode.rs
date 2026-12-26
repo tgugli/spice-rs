@@ -78,32 +78,16 @@
 //! - Transient: as at DC, at each time point, starting from the last
 //!   accepted point, with the junction's charge as a state variable.
 
-use crate::device::{at_terminal, pnjlim, voltage, Branch, Depletion, Extras};
+use crate::device::{voltage, Branch, Depletion, Extras};
+use crate::limiting::pnjlim;
+use crate::series::{self, Lead};
 use crate::temperature::{kelvin, Temps};
 use crate::{
-    ac, noise, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node, NoiseSource,
-    Nonlinear, Quantity, Reactive, Step, Tran, Unknowns,
+    ac, noise, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node,
+    NoiseSource, Nonlinear, Quantity, Reactive, Step, Tran, Unknowns, GMIN,
 };
 use spice_mna::System;
 use spice_netlist::{Element, Model};
-
-/// Boltzmann constant, J/K (CODATA 2014, as ngspice-42 uses, not the exact
-/// 2019 SI value).
-pub const BOLTZMANN: f64 = 1.380_648_52e-23;
-/// Elementary charge, C (CODATA 2014, as ngspice-42 uses, not the exact 2019
-/// SI value).
-pub const CHARGE: f64 = 1.602_176_620_8e-19;
-/// The default simulation temperature and `TNOM`, 27 °C, as in ngspice.
-pub const T_NOMINAL: f64 = 300.15;
-/// The conductance ngspice puts across every junction, S, unless `.options
-/// gmin` changes it (see [`crate::Build::gmin`]). It is
-/// part of the diode model: it is in the reported currents.
-pub const GMIN: f64 = 1e-12;
-
-/// Thermal voltage kT/q at [`T_NOMINAL`], V.
-pub fn thermal_voltage() -> f64 {
-    BOLTZMANN * T_NOMINAL / CHARGE
-}
 
 /// The junction of a diode, scaled for its area and multiplier: its current
 /// as a function of its voltage `v` from anode to cathode (see the module
@@ -484,15 +468,10 @@ pub fn check_model(_name: &str, m: &Model) -> Result<(), DeviceError> {
 /// A diode instance: an optional series resistance from `anode` to
 /// `junction`, then the junction from `junction` to `cathode`.
 pub struct DiodeDevice {
-    name: String,
-    anode: Node,
-    /// `anode` itself when there is no series resistance; otherwise the
-    /// internal node, set in `bind`.
-    junction: Node,
+    /// The anode's, to the junction.
+    leads: [Lead; 1],
     cathode: Node,
     model: Diode,
-    /// The series resistance's conductance, S; 0 for no resistance.
-    gs: f64,
     depletion: Depletion,
     /// Transit time, s.
     tt: f64,
@@ -524,17 +503,20 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
     let p = p
         .at_temperature(&temps)
         .map_err(|why| DeviceError::at(e.line, format!("{}: {why}", e.name)))?;
-    let anode = b.node(&e.card.nodes[0]);
     Ok(Box::new(DiodeDevice {
-        name: e.name.clone(),
-        anode,
-        junction: anode,
+        leads: [Lead::new(
+            b.node(&e.card.nodes[0]),
+            if p.rs > 0.0 { area * m / p.rs } else { 0.0 },
+            format!(
+                "the internal node of {} (between its series resistance and junction)",
+                e.name
+            ),
+        )],
         cathode: b.node(&e.card.nodes[1]),
         model: Diode {
             gmin: b.gmin(),
             ..p.junction(area, m, temps.vt())
         },
-        gs: if p.rs > 0.0 { area * m / p.rs } else { 0.0 },
         depletion: p.depletion(area * m),
         tt: p.tt,
         off,
@@ -543,20 +525,14 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
 }
 
 impl DiodeDevice {
-    /// The junction voltage in solution `x`.
-    fn vj(&self, x: &[f64]) -> f64 {
-        voltage(x, self.junction, self.cathode)
+    /// The junction's own, behind the series resistance.
+    fn anode(&self) -> Node {
+        self.leads[0].inner()
     }
 
-    /// The series resistance's stamp, if there is one.
-    fn rs_lin(&self, out: &mut Vec<Lin>) {
-        if self.gs > 0.0 {
-            out.push(Lin::G {
-                a: self.anode,
-                b: self.junction,
-                g: self.gs,
-            });
-        }
+    /// The junction voltage in solution `x`.
+    fn vj(&self, x: &[f64]) -> f64 {
+        voltage(x, self.anode(), self.cathode)
     }
 
     /// The junction's charge and capacitance at junction voltage `v`.
@@ -575,36 +551,27 @@ impl DiodeDevice {
         let (q, cap) = self.charge(v);
         let (a, c) = step.derivative(&hist[0]);
         f(Branch {
-            from: self.junction,
+            from: self.anode(),
             to: self.cathode,
             sign: 1.0,
             amps: a * q + c,
-            controls: &[(self.junction, self.cathode, v, a * cap)],
+            controls: &[(self.anode(), self.cathode, v, a * cap)],
         });
     }
 }
 
 impl Device for DiodeDevice {
     fn unknowns(&self) -> Unknowns {
-        let mut u = Unknowns::default();
-        if self.gs > 0.0 {
-            u.internal.push(format!(
-                "the internal node of {} (between its series resistance and junction)",
-                self.name
-            ));
-        }
-        u
+        series::unknowns(&self.leads)
     }
 
     fn bind(&mut self, b: &Bind) -> Result<(), DeviceError> {
-        if self.gs > 0.0 {
-            self.junction = Some(b.internal[0]);
-        }
+        series::bind(&mut self.leads, b.internal);
         Ok(())
     }
 
     fn dc_linear(&self, _dc: &Dc, out: &mut Vec<Lin>) -> Result<(), DeviceError> {
-        self.rs_lin(out);
+        series::linear(&self.leads, out);
         Ok(())
     }
 
@@ -614,32 +581,23 @@ impl Device for DiodeDevice {
 
     fn load_ac(&self, sys: &mut System, ac: &Ac) {
         let v = self.vj(ac.x_op);
-        if self.gs > 0.0 {
-            ac::conductance(sys, ac.n, self.anode, self.junction, self.gs);
-        }
-        ac::conductance(sys, ac.n, self.junction, self.cathode, self.model.eval(v).1);
+        series::load_ac(&self.leads, sys, ac);
+        ac::conductance(sys, ac.n, self.anode(), self.cathode, self.model.eval(v).1);
         let cap = self.charge(v).1;
         if cap != 0.0 {
-            ac::susceptance(sys, ac.n, self.junction, self.cathode, ac.omega * cap);
+            ac::susceptance(sys, ac.n, self.anode(), self.cathode, ac.omega * cap);
         }
     }
 
     fn noise(&self, ac: &Ac) -> Option<Vec<NoiseSource>> {
         let (i, _) = self.model.eval(self.vj(ac.x_op));
-        let mut out = vec![noise::shot(self.junction, self.cathode, i)];
-        if self.gs > 0.0 {
-            out.push(noise::thermal(
-                self.anode,
-                self.junction,
-                self.gs,
-                self.model.vt,
-            ));
-        }
+        let mut out = vec![noise::shot(self.anode(), self.cathode, i)];
+        out.extend(series::noise(&self.leads, self.model.vt));
         Some(out)
     }
 
     fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {
-        self.rs_lin(out);
+        series::linear(&self.leads, out);
         Ok(())
     }
 
@@ -652,7 +610,7 @@ impl Device for DiodeDevice {
     }
 
     fn uic_unknowns(&self, x: &mut [f64]) {
-        at_terminal(x, self.junction, self.anode);
+        series::at_terminals(&self.leads, x);
     }
 }
 
@@ -683,14 +641,14 @@ impl Nonlinear for DiodeDevice {
     }
 
     fn load(&self, sys: &mut System, eval: &[f64]) {
-        self.model.stamp(sys, self.junction, self.cathode, eval[0]);
+        self.model.stamp(sys, self.anode(), self.cathode, eval[0]);
     }
 
     fn currents(&self, x: &[f64], add: &mut dyn FnMut(Node, f64, f64)) {
         let v = |n: Node| n.map_or(0.0, |i| x[i]);
         let (i, g) = self.model.eval(self.vj(x));
-        let rounding = g * (v(self.junction).abs() + v(self.cathode).abs());
-        add(self.junction, i, rounding);
+        let rounding = g * (v(self.anode()).abs() + v(self.cathode).abs());
+        add(self.anode(), i, rounding);
         add(self.cathode, -i, rounding);
     }
 
@@ -738,6 +696,7 @@ impl Reactive for DiodeDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{BOLTZMANN, CHARGE};
 
     #[test]
     fn diode_conductance_is_the_derivative() {
@@ -788,14 +747,6 @@ mod tests {
             (i - shockley).abs() > 1e-4 * shockley.abs(),
             "{i} {shockley}"
         );
-    }
-
-    #[test]
-    fn thermal_voltage_uses_ngspice_constants() {
-        // ngspice-42: CONSTKoverQ * (27 + 273.15) with CODATA 2014 k and q.
-        let vt = 1.380_648_52e-23 / 1.602_176_620_8e-19 * 300.15;
-        assert_eq!(thermal_voltage(), BOLTZMANN * T_NOMINAL / CHARGE);
-        assert!((thermal_voltage() - vt).abs() <= 1e-15 * vt);
     }
 
     #[test]
