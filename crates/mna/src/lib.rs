@@ -22,7 +22,8 @@
 //!   [`SolveError::Inaccurate`] above [`MAX_RELATIVE_ERROR`]. It covers the
 //!   error refinement left (from one more exact-residual correction) and a
 //!   rounding-sized relative change in every stamped device value. Each
-//!   device's stamps are perturbed together, as rounding its value would,
+//!   device's stamps are perturbed together, as rounding its value would
+//!   (a current changes by the same amount at both of its ends),
 //!   so a resistor network with a large normwise condition (a milliohm
 //!   shunt between two 100 MOhm nodes) is still answered when its answer is
 //!   insensitive to rounding, and refused when it isn't.
@@ -31,10 +32,21 @@
 //! ([`LinearSolver::Block`]), with the same checks around it. It is off
 //! unless a caller asks for it.
 //!
+//! A system refused because `f64` arithmetic can't resolve it is tried once
+//! more with the factorization in double-double ([`LinearSolver::Extended`]),
+//! under the same checks. Its matrix is summed from the stamped terms without
+//! rounding them away: where a milliohm joins two nodes that only a diode's
+//! leakage of 1e-12 S ties to the rest of the circuit, the sum `1e3 + 1e-12`
+//! is `1e3` in `f64`, and the pair looks floating, although every voltage is
+//! well determined by the values as given. A pair that does float still
+//! cancels exactly, and an answer that depends on the rounding of the values
+//! themselves is still refused.
+//!
 //! The dense [`Lu`] is kept as a reference: the tests run the same checks
 //! on top of it and compare the two factorizations.
 
 mod block;
+mod extended;
 pub mod pencil;
 
 use std::cell::{OnceCell, RefCell};
@@ -47,6 +59,7 @@ use faer::sparse::linalg::amd;
 use faer::sparse::SymbolicSparseColMatRef;
 
 use block::BlockLu;
+use extended::{Double, Scalar};
 
 /// The largest accepted 1-norm condition number of the equilibrated matrix.
 /// Refinement converges while `condition * f64::EPSILON` is well below 1
@@ -54,6 +67,9 @@ use block::BlockLu;
 /// correct its own error, so the solve is refused. Accuracy itself is
 /// checked separately, by the forward error bound.
 pub const MAX_CONDITION: f64 = 1e13;
+
+/// The same for a factorization in double-double.
+const MAX_CONDITION_EXTENDED: f64 = 1e28;
 
 /// The largest accepted estimated forward error, relative to the largest
 /// unknown in equilibrated units, matching the acceptance tolerances' 1e-6
@@ -68,7 +84,13 @@ const VALUE_ROUNDING: f64 = 2.0;
 /// A pivot no larger than this fraction of its column's largest original
 /// entry (after equilibration, so of order 1) is treated as zero: it is what
 /// is left after cancellation in a structurally singular matrix.
-const SINGULAR_PIVOT: f64 = 64.0 * f64::EPSILON;
+/// (In units of the arithmetic's rounding error.)
+const SINGULAR_PIVOT: f64 = 64.0;
+
+/// The rounding error of a residual, relative to the sum of its terms'
+/// magnitudes: a few units of the double-double arithmetic it is added up in
+/// for each term.
+const RESIDUAL_ROUNDING: f64 = 64.0 * <Double as Scalar>::EPSILON;
 
 /// Refinement usually settles in two or three steps.
 const MAX_REFINEMENT_STEPS: usize = 10;
@@ -111,11 +133,11 @@ impl Matrix {
 /// indices and no duplicates. Entries that are stamped but sum to zero are
 /// kept (as explicit zeros).
 #[derive(Debug, Clone, PartialEq)]
-struct Csc {
+struct Csc<T = f64> {
     n: usize,
     col_ptr: Vec<usize>,
     row_idx: Vec<usize>,
-    val: Vec<f64>,
+    val: Vec<T>,
 }
 
 impl Csc {
@@ -171,6 +193,11 @@ pub struct System {
     groups: Vec<(usize, usize)>,
     /// Every right-hand-side term as stamped, `(row, value)`, in order.
     rhs_terms: Vec<(usize, f64)>,
+    /// The groups, by index, whose next group is the same current entering
+    /// another node (see [`System::value_sensitivity`]).
+    group_pairs: Vec<usize>,
+    /// The same for the right-hand-side terms.
+    rhs_pairs: Vec<usize>,
     /// The dense assembled matrix, built on the first call to
     /// [`System::matrix`] and reset by every stamp.
     dense: OnceLock<Matrix>,
@@ -215,6 +242,8 @@ impl System {
             terms: Vec::new(),
             groups: Vec::new(),
             rhs_terms: Vec::new(),
+            group_pairs: Vec::new(),
+            rhs_pairs: Vec::new(),
             dense: OnceLock::new(),
         }
     }
@@ -250,6 +279,12 @@ impl System {
         self.terms.truncate(mark.terms);
         self.groups.truncate(mark.groups);
         self.rhs_terms.truncate(mark.rhs_terms);
+        while self.group_pairs.last().is_some_and(|&g| g >= mark.groups) {
+            self.group_pairs.pop();
+        }
+        while self.rhs_pairs.last().is_some_and(|&t| t >= mark.rhs_terms) {
+            self.rhs_pairs.pop();
+        }
         self.rhs.copy_from_slice(&mark.rhs);
         self.dense.take();
     }
@@ -309,6 +344,7 @@ impl System {
         to: Option<usize>,
         controls: impl Iterator<Item = (Option<usize>, Option<usize>, f64)> + Clone,
     ) {
+        let first = self.groups.len();
         for (row, sign) in [(from, 1.0), (to, -1.0)] {
             let Some(row) = row else { continue };
             let start = self.terms.len();
@@ -320,6 +356,16 @@ impl System {
                 }
             }
             self.end_group(row, start);
+        }
+        self.pair_groups(first);
+    }
+
+    /// If two groups were stamped since there were `first`, make them a
+    /// pair.
+    #[inline]
+    fn pair_groups(&mut self, first: usize) {
+        if self.groups.len() == first + 2 {
+            self.group_pairs.push(first);
         }
     }
 
@@ -357,6 +403,7 @@ impl System {
     pub fn clear_rhs(&mut self) {
         self.rhs.fill(0.0);
         self.rhs_terms.clear();
+        self.rhs_pairs.clear();
     }
 
     /// How many matrix terms have been stamped so far, for
@@ -397,16 +444,22 @@ impl System {
         if a == b {
             return;
         }
+        let first = self.groups.len();
         self.add_group(a, &[(a, g), (b, -g)]);
         self.add_group(b, &[(b, g), (a, -g)]);
+        self.pair_groups(first);
     }
 
     /// A fixed current `i` flowing from node `from`, through the element, to
     /// node `to`: it leaves `from` and enters `to`.
     #[inline]
     pub fn current(&mut self, from: Option<usize>, to: Option<usize>, i: f64) {
+        let first = self.rhs_terms.len();
         self.add_rhs(from, -i);
         self.add_rhs(to, i);
+        if self.rhs_terms.len() == first + 2 {
+            self.rhs_pairs.push(first);
+        }
     }
 
     /// The incidence of branch current unknown `k` for an element from
@@ -512,23 +565,79 @@ impl System {
         acc.iter().map(TwoSum::value).collect()
     }
 
-    /// Per row, how much the equation's residual moves when every stamped
-    /// value changes by a relative 1: the sum over device groups of
-    /// `|group(x)|`, plus the right-hand-side terms. A group moves as one,
-    /// as rounding a device's value moves all of its stamps together.
-    fn value_sensitivity(&self, x: &[f64]) -> Vec<f64> {
-        // Each row's group magnitudes, then its right-hand-side magnitudes,
-        // each added in stamping order.
-        let mut groups = vec![0.0; self.n];
-        for (r, terms) in self.group_terms() {
-            groups[r] += terms.iter().map(|t| t.val * x[t.col]).sum::<f64>().abs();
-        }
-        let mut rhs = vec![0.0; self.n];
-        for &(r, v) in &self.rhs_terms {
-            rhs[r] += v.abs();
-        }
-        groups.iter().zip(&rhs).map(|(g, b)| g + b).collect()
+    /// How much the equations' residuals at `x` move when stamped values
+    /// change by a relative 1, for every value that rounds on its own.
+    ///
+    /// A device group moves as one, as rounding a device's value moves all of
+    /// its stamps together: by `|group(x)|`. So does a current from one node
+    /// to another, which leaves the one exactly as it enters the other. (Taken
+    /// apart, the rounding of a capacitor's current in a short time step, a
+    /// large conductance times its voltage less nearly as much again, would
+    /// look like a charge added to a node that has nowhere to go.) What is
+    /// alone in its equation comes first, summed for each row.
+    fn value_sensitivity(&self, x: &[f64]) -> Vec<Sensitivity> {
+        let mut alone = vec![0.0; self.n];
+        let mut pairs = Vec::with_capacity(self.group_pairs.len() + self.rhs_pairs.len());
+        let mut add = |terms: &mut dyn Iterator<Item = (usize, f64)>, paired: &[usize]| {
+            let mut paired = paired.iter().peekable();
+            let mut k = 0;
+            while let Some((row, size)) = terms.next() {
+                if paired.next_if_eq(&&k).is_some() {
+                    let (to, _) = terms.next().expect("a pair has two");
+                    k += 1;
+                    pairs.push(Sensitivity {
+                        row,
+                        to: Some(to),
+                        size,
+                    });
+                } else {
+                    alone[row] += size;
+                }
+                k += 1;
+            }
+        };
+        add(
+            &mut self.group_terms().map(|(r, terms)| {
+                let group: f64 = terms.iter().map(|t| t.val * x[t.col]).sum();
+                (r, group.abs())
+            }),
+            &self.group_pairs,
+        );
+        add(
+            &mut self.rhs_terms.iter().map(|&(r, v)| (r, v.abs())),
+            &self.rhs_pairs,
+        );
+        let alone = alone.into_iter().enumerate();
+        alone
+            .map(|(row, size)| Sensitivity {
+                row,
+                to: None,
+                size,
+            })
+            .chain(pairs)
+            .collect()
     }
+
+    /// Per row, the sum of the magnitudes of the terms of its residual at
+    /// `x`, which the rounding of [`System::residual`] is relative to.
+    fn residual_scale(&self, x: &[f64]) -> Vec<f64> {
+        let mut scale = vec![0.0; self.n];
+        for t in &self.terms {
+            scale[t.row] += (t.val * x[t.col]).abs();
+        }
+        for &(r, v) in &self.rhs_terms {
+            scale[r] += v.abs();
+        }
+        scale
+    }
+}
+
+/// What one rounding error changes: equation `row` by `size`, and `to`, if
+/// there is one, by as much the other way.
+struct Sensitivity {
+    row: usize,
+    to: Option<usize>,
+    size: f64,
 }
 
 /// The structure of a [`System`]: where each stamped term lands in the
@@ -596,10 +705,11 @@ impl Pattern {
     /// The assembled matrix of `sys`, which must [`Pattern::matches`] it.
     /// It is bit-for-bit what [`System::assemble`] gives: every entry
     /// starts at 0.0 and gets its terms added in stamping order.
-    fn assemble(&self, sys: &System) -> Csc {
-        let mut val = vec![0.0; self.row_idx.len()];
+    /// In [`Double`] the sums keep what `f64` rounds away.
+    fn assemble<T: Scalar>(&self, sys: &System) -> Csc<T> {
+        let mut val = vec![T::default(); self.row_idx.len()];
         for (&slot, t) in self.slots.iter().zip(&sys.terms) {
-            val[slot] += t.val;
+            val[slot] += t.val.into();
         }
         Csc {
             n: self.n,
@@ -728,6 +838,10 @@ trait Factorization {
     fn solve(&self, b: &[f64]) -> Vec<f64>;
     /// Solve `A^T x = b`.
     fn solve_transpose(&self, b: &[f64]) -> Vec<f64>;
+    /// Whether it was calculated in double-double.
+    fn extended(&self) -> bool {
+        false
+    }
 }
 
 /// An LU factorization `P A = L U` with unit lower `L`, stored in one matrix.
@@ -757,7 +871,7 @@ impl Lu {
                     (k, -1.0),
                     |best, cur| if cur.1 > best.1 { cur } else { best },
                 );
-            if !(pmax > 0.0 && pmax > SINGULAR_PIVOT * colmax[k]) {
+            if !(pmax > 0.0 && pmax > SINGULAR_PIVOT * f64::EPSILON * colmax[k]) {
                 return Err(SolveError::Singular { index: k });
             }
             if p != k {
@@ -1041,7 +1155,7 @@ const PIVOT_TOLERANCE: f64 = 1e-3;
 /// before; where it does, the replay has done exactly the operations a
 /// fresh factorization would, so the factors are the same bit for bit.
 #[derive(Debug, Clone)]
-struct SparseLu {
+struct SparseLu<T = f64> {
     n: usize,
     col_perm: Vec<usize>,
     /// Per step, the original row of its pivot; per original row, its step.
@@ -1054,7 +1168,7 @@ struct SparseLu {
     /// pivot's slot holds 1).
     cand_ptr: Vec<usize>,
     cand: Vec<usize>,
-    l_val: Vec<f64>,
+    l_val: Vec<T>,
     /// The candidates as steps (each row's step), for the solves.
     cand_step: Vec<usize>,
     /// Per step `j`, the earlier steps `k` whose `L` column updated column
@@ -1062,9 +1176,9 @@ struct SparseLu {
     /// u_ptr[j + 1]]`, with `U[k, j]` in `u_val`.
     u_ptr: Vec<usize>,
     u_step: Vec<usize>,
-    u_val: Vec<f64>,
+    u_val: Vec<T>,
     /// `U[j, j]`.
-    u_diag: Vec<f64>,
+    u_diag: Vec<T>,
 }
 
 /// Which candidate the pivoting rule takes among `cand` (positions into
@@ -1072,11 +1186,11 @@ struct SparseLu {
 /// at least `PIVOT_TOLERANCE` of the largest and not itself at roundoff
 /// level (`floor`), otherwise the first of the largest. NaN counts as
 /// largest, so it is picked and then refused as a pivot.
-fn choose_pivot(cand: &[usize], x: &[f64], diag: usize, floor: f64) -> Option<usize> {
+fn choose_pivot<T: Scalar>(cand: &[usize], x: &[T], diag: usize, floor: f64) -> Option<usize> {
     let mut best: Option<(usize, f64)> = None;
     let mut diag_at = None;
     for (p, &r) in cand.iter().enumerate() {
-        let v = x[r].abs();
+        let v = x[r].to_f64().abs();
         if r == diag {
             diag_at = Some((p, v));
         }
@@ -1092,14 +1206,14 @@ fn choose_pivot(cand: &[usize], x: &[f64], diag: usize, floor: f64) -> Option<us
     }
 }
 
-impl SparseLu {
+impl<T: Scalar> SparseLu<T> {
     /// Factor `a`, eliminating columns in `order`, which must be
     /// [`Ordering::of`] a matrix with the structure of `a`. A pivot at or
     /// below `SINGULAR_PIVOT * (largest entry of that column of A)` is
     /// singular, exactly as in [`Lu::factor`], and so is a column with no
     /// candidate at all; the error names the unknown whose column it is,
     /// at the first step where elimination broke down.
-    fn factor(a: &Csc, order: &Ordering) -> Result<SparseLu, SolveError> {
+    fn factor(a: &Csc<T>, order: &Ordering) -> Result<SparseLu<T>, SolveError> {
         let n = a.n;
         const NONE: usize = usize::MAX;
         let mut lu = SparseLu {
@@ -1114,12 +1228,12 @@ impl SparseLu {
             u_ptr: Vec::with_capacity(n + 1),
             u_step: Vec::new(),
             u_val: Vec::new(),
-            u_diag: vec![0.0; n],
+            u_diag: vec![T::default(); n],
         };
         lu.cand_ptr.push(0);
         lu.u_ptr.push(0);
         // Dense work column by original row, and which rows it holds.
-        let mut x = vec![0.0; n];
+        let mut x = vec![T::default(); n];
         let mut touched = vec![false; n];
         let mut rows: Vec<usize> = Vec::new();
         // Depth-first search over earlier steps, for the topological order
@@ -1138,7 +1252,7 @@ impl SparseLu {
             for k in range.clone() {
                 let r = a.row_idx[k];
                 let v = a.val[k];
-                colmax = colmax.max(v.abs());
+                colmax = colmax.max(v.to_f64().abs());
                 x[r] = v;
                 if !touched[r] {
                     touched[r] = true;
@@ -1196,10 +1310,10 @@ impl SparseLu {
                     lu.cand.push(r);
                 }
             }
-            let floor = SINGULAR_PIVOT * colmax;
+            let floor = SINGULAR_PIVOT * T::EPSILON * colmax;
             let pivot = choose_pivot(&lu.cand[start..], &x, c, floor)
                 .map(|p| lu.cand[start + p])
-                .filter(|&r| x[r].abs() > 0.0 && x[r].abs() > floor);
+                .filter(|&r| x[r].to_f64().abs() > 0.0 && x[r].to_f64().abs() > floor);
             let Some(pr) = pivot else {
                 return Err(SolveError::Singular { index: c });
             };
@@ -1209,11 +1323,11 @@ impl SparseLu {
             lu.row_step[pr] = j;
             for p in start..lu.cand.len() {
                 let r = lu.cand[p];
-                lu.l_val.push(if r == pr { 1.0 } else { x[r] / d });
+                lu.l_val.push(if r == pr { T::from(1.0) } else { x[r] / d });
             }
             lu.cand_ptr.push(lu.cand.len());
             for &r in &rows {
-                x[r] = 0.0;
+                x[r] = T::default();
                 touched[r] = false;
             }
             rows.clear();
@@ -1228,16 +1342,16 @@ impl SparseLu {
     /// different row than last time, so the caller factors afresh; a
     /// singular pivot is the same error a fresh factorization gives, since
     /// everything up to it was the same.
-    fn refactor(&mut self, a: &Csc) -> Result<bool, SolveError> {
+    fn refactor(&mut self, a: &Csc<T>) -> Result<bool, SolveError> {
         let n = self.n;
         debug_assert_eq!(a.n, n);
-        let mut x = vec![0.0; n];
+        let mut x = vec![T::default(); n];
         for j in 0..n {
             let c = self.col_perm[j];
             let mut colmax = 0.0_f64;
             for k in a.col_ptr[c]..a.col_ptr[c + 1] {
                 let v = a.val[k];
-                colmax = colmax.max(v.abs());
+                colmax = colmax.max(v.to_f64().abs());
                 x[a.row_idx[k]] = v;
             }
             for p in self.u_ptr[j]..self.u_ptr[j + 1] {
@@ -1253,31 +1367,31 @@ impl SparseLu {
                 }
             }
             let cand = &self.cand[self.cand_ptr[j]..self.cand_ptr[j + 1]];
-            let floor = SINGULAR_PIVOT * colmax;
+            let floor = SINGULAR_PIVOT * T::EPSILON * colmax;
             let pr = self.pivot_row[j];
             if choose_pivot(cand, &x, c, floor).map(|p| cand[p]) != Some(pr) {
                 return Ok(false);
             }
             let d = x[pr];
-            if !(d.abs() > 0.0 && d.abs() > floor) {
+            if !(d.to_f64().abs() > 0.0 && d.to_f64().abs() > floor) {
                 return Err(SolveError::Singular { index: c });
             }
             self.u_diag[j] = d;
             for q in self.cand_ptr[j]..self.cand_ptr[j + 1] {
                 let r = self.cand[q];
-                self.l_val[q] = if r == pr { 1.0 } else { x[r] / d };
+                self.l_val[q] = if r == pr { T::from(1.0) } else { x[r] / d };
             }
             // Clear every row this column touched: its own entries and
             // everything its updates reached are its candidates or rows
             // already pivoted (the pivots of its updates).
             for k in a.col_ptr[c]..a.col_ptr[c + 1] {
-                x[a.row_idx[k]] = 0.0;
+                x[a.row_idx[k]] = T::default();
             }
             for p in self.u_ptr[j]..self.u_ptr[j + 1] {
-                x[self.pivot_row[self.u_step[p]]] = 0.0;
+                x[self.pivot_row[self.u_step[p]]] = T::default();
             }
             for &r in &self.cand[self.cand_ptr[j]..self.cand_ptr[j + 1]] {
-                x[r] = 0.0;
+                x[r] = T::default();
             }
         }
         Ok(true)
@@ -1290,11 +1404,11 @@ impl SparseLu {
     }
 }
 
-impl Factorization for SparseLu {
+impl<T: Scalar> Factorization for SparseLu<T> {
     fn solve(&self, b: &[f64]) -> Vec<f64> {
         let n = self.n;
         // y = P b, then L y' = y (L's column k updates the rows below).
-        let mut y: Vec<f64> = self.pivot_row.iter().map(|&r| b[r]).collect();
+        let mut y: Vec<T> = self.pivot_row.iter().map(|&r| b[r].into()).collect();
         for k in 0..n {
             let yk = y[k];
             for q in self.cand_ptr[k]..self.cand_ptr[k + 1] {
@@ -1314,7 +1428,7 @@ impl Factorization for SparseLu {
         }
         let mut x = vec![0.0; n];
         for (j, &c) in self.col_perm.iter().enumerate() {
-            x[c] = y[j];
+            x[c] = y[j].to_f64();
         }
         x
     }
@@ -1323,7 +1437,7 @@ impl Factorization for SparseLu {
         let n = self.n;
         // A^T = Q^-T U^T L^T P^-T: w = Q^T b, U^T w' = w, L^T v = w',
         // x = P^T v.
-        let mut w: Vec<f64> = self.col_perm.iter().map(|&c| b[c]).collect();
+        let mut w: Vec<T> = self.col_perm.iter().map(|&c| b[c].into()).collect();
         for j in 0..n {
             let mut s = w[j];
             for p in self.u_ptr[j]..self.u_ptr[j + 1] {
@@ -1343,7 +1457,7 @@ impl Factorization for SparseLu {
         }
         let mut x = vec![0.0; n];
         for (k, &r) in self.pivot_row.iter().enumerate() {
-            x[r] = w[k];
+            x[r] = w[k].to_f64();
         }
         x
     }
@@ -1368,12 +1482,18 @@ pub enum LinearSolver {
     /// whose answer or error is the result. So both refuse a circuit with
     /// the same error, naming the same unknown.
     Block,
+    /// The sparse LU in double-double: many times slower, for a matrix too
+    /// ill-conditioned for `f64`. The other two turn to it by themselves for
+    /// a system they would refuse; if it can't answer either, the error is
+    /// theirs.
+    Extended,
 }
 
 /// The factorization kept for the next system.
 enum Factors {
     Sparse(Box<SparseLu>),
     Block(Box<BlockLu>),
+    Extended(Box<SparseLu<Double>>),
 }
 
 impl Factorization for Factors {
@@ -1381,13 +1501,18 @@ impl Factorization for Factors {
         match self {
             Factors::Sparse(lu) => lu.solve(b),
             Factors::Block(lu) => lu.solve(b),
+            Factors::Extended(lu) => lu.solve(b),
         }
     }
     fn solve_transpose(&self, b: &[f64]) -> Vec<f64> {
         match self {
             Factors::Sparse(lu) => lu.solve_transpose(b),
             Factors::Block(lu) => lu.solve_transpose(b),
+            Factors::Extended(lu) => lu.solve_transpose(b),
         }
+    }
+    fn extended(&self) -> bool {
+        matches!(self, Factors::Extended(_))
     }
 }
 
@@ -1400,7 +1525,7 @@ fn inverse_norm1_estimate(n: usize, lu: &impl Factorization) -> f64 {
     )
 }
 
-/// Estimate `||B||_1` for an `n` x `n` operator given as `B v` and `B^T v`
+/// Estimate `||B||_1` for an operator on `n`-vectors given as `B v` and `B^T v`
 /// (Hager's method with Higham's refinements, as in LAPACK's `xLACON`).
 fn norm1_estimate(
     n: usize,
@@ -1544,15 +1669,28 @@ fn solve_cached(
         _ => (Pattern::of(sys), None, None),
     };
     // A structure the block solver gave up on stays with the sparse one.
-    let block = solver == LinearSolver::Block && !matches!(last_lu, Some(Factors::Sparse(_)));
-    let first = if block {
-        LinearSolver::Block
-    } else {
-        LinearSolver::Sparse
+    let block = solver == LinearSolver::Block
+        && !matches!(last_lu, Some(Factors::Sparse(_) | Factors::Extended(_)));
+    let first = match solver {
+        LinearSolver::Block if !block => LinearSolver::Sparse,
+        _ => solver,
     };
     let mut solved = solve_once(sys, checks, &pattern, last_lu, draft, first);
     if block && solved.result.is_err() {
         solved = solve_once(sys, checks, &pattern, None, None, LinearSolver::Sparse);
+    }
+    if solver != LinearSolver::Extended
+        && matches!(
+            solved.result,
+            Err(SolveError::Singular { .. }
+                | SolveError::IllConditioned { .. }
+                | SolveError::Inaccurate { .. })
+        )
+    {
+        let extended = solve_once(sys, checks, &pattern, None, None, LinearSolver::Extended);
+        if extended.result.is_ok() {
+            solved = extended;
+        }
     }
     LAST.with(|last| {
         *last.borrow_mut() = Some(Cache {
@@ -1603,7 +1741,10 @@ fn solve_once(
     let refined = refine(
         sys,
         pattern.assemble(sys),
-        |a: &Csc| factor(a, pattern, last_lu, solver),
+        |a: &Csc, rs: &[f64], cs: &[f64]| match solver {
+            LinearSolver::Extended => factor_extended(sys, a, (rs, cs), pattern, last_lu),
+            _ => factor(a, pattern, last_lu, solver),
+        },
         &mut lu,
     );
     let (result, draft) = match (refined, checks) {
@@ -1614,9 +1755,7 @@ fn solve_once(
         ),
         (Ok(mut r), Checks::Refined) => {
             let lu = lu.as_ref().expect("refining factored");
-            if r.x.iter().any(|v| !v.is_finite())
-                || (solver == LinearSolver::Block && !r.settled(sys, lu))
-            {
+            if r.x.iter().any(|v| !v.is_finite()) || !r.settled(sys, lu) {
                 (
                     Err(SolveError::Inaccurate {
                         error_bound: f64::INFINITY,
@@ -1672,6 +1811,31 @@ fn factor(
     SparseLu::factor(a, pattern.order(a)).map(|lu| Factors::Sparse(Box::new(lu)))
 }
 
+/// The factorization of `sys` in double-double, assembled from its terms and
+/// equilibrated by `scales` (rows, columns) like `a`, its matrix in `f64`.
+fn factor_extended(
+    sys: &System,
+    a: &Csc,
+    scales: (&[f64], &[f64]),
+    pattern: &Pattern,
+    last_lu: Option<Factors>,
+) -> Result<Factors, SolveError> {
+    let mut exact: Csc<Double> = pattern.assemble(sys);
+    for (c, &cs) in scales.1.iter().enumerate() {
+        for k in exact.col_ptr[c]..exact.col_ptr[c + 1] {
+            let rs = scales.0[exact.row_idx[k]];
+            exact.val[k] = exact.val[k].scale(rs).scale(cs);
+        }
+    }
+    if let Some(Factors::Extended(mut lu)) = last_lu {
+        if lu.refactor(&exact)? {
+            return Ok(Factors::Extended(lu));
+        }
+    }
+    let lu = SparseLu::factor(&exact, pattern.order(a))?;
+    Ok(Factors::Extended(Box::new(lu)))
+}
+
 /// A checked answer with its column scales (see [`solve_with`]), or why
 /// there is none.
 #[cfg(test)]
@@ -1690,7 +1854,7 @@ fn solve_with<F: Factorization>(
     factor: impl FnOnce(&Csc) -> Result<F, SolveError>,
 ) -> (Checked, Option<F>) {
     let mut lu = None;
-    let result = refine(sys, a, factor, &mut lu)
+    let result = refine(sys, a, |a: &Csc, _: &[f64], _: &[f64]| factor(a), &mut lu)
         .and_then(|r| verify(sys, r, lu.as_ref().expect("refining factored")));
     (result, lu)
 }
@@ -1708,9 +1872,10 @@ struct Refined {
 
 impl Refined {
     /// Whether refinement got to within [`MAX_RELATIVE_ERROR`], judging by
-    /// one more correction. The block solver can't see a pivot that is only
-    /// roundoff, as [`SparseLu`] does; dividing by one leaves an answer that
-    /// refinement can't settle.
+    /// one more correction. Without that the matrix is too ill-conditioned
+    /// for the factorization: a pivot that is mostly rounding error passed as
+    /// one. (The block solver can't even see one that is nothing else, as
+    /// [`SparseLu`] does.)
     fn settled<F: Factorization>(&mut self, sys: &System, lu: &F) -> bool {
         // Refinement can stop at its step limit with `x` still changing in
         // the last digits. The correction is kept for `verify`.
@@ -1736,12 +1901,12 @@ fn solve_scaled<F: Factorization>(lu: &F, rs: &[f64], cs: &[f64], rhs: &[f64]) -
 }
 
 /// The first part of [`solve`]'s checks: the non-finite and singular
-/// checks, equilibration, factoring (leaving the factorization in `keep`)
-/// and iterative refinement.
+/// checks, equilibration, factoring (`factor` gets the equilibrated matrix
+/// and its row and column scales; the factorization is left in `keep`) and iterative refinement.
 fn refine<F: Factorization>(
     sys: &System,
     a: Csc,
-    factor: impl FnOnce(&Csc) -> Result<F, SolveError>,
+    factor: impl FnOnce(&Csc, &[f64], &[f64]) -> Result<F, SolveError>,
     keep: &mut Option<F>,
 ) -> Result<Refined, SolveError> {
     let n = sys.n;
@@ -1792,7 +1957,7 @@ fn refine<F: Factorization>(
         }
     }
 
-    let lu: &F = keep.insert(factor(&scaled)?);
+    let lu: &F = keep.insert(factor(&scaled, &rs, &cs)?);
     let solve_scaled = |rhs: &[f64]| solve_scaled(lu, &rs, &cs, rhs);
     let mut x = solve_scaled(b);
     // Iterative refinement with the residual computed in double-double
@@ -1853,7 +2018,12 @@ fn verify<F: Factorization>(
     let solve_scaled = |rhs: &[f64]| solve_scaled(lu, &rs, &cs, rhs);
 
     let condition = scaled.norm1() * inverse_norm1_estimate(n, lu);
-    if condition.is_nan() || condition > MAX_CONDITION {
+    let max_condition = if lu.extended() {
+        MAX_CONDITION_EXTENDED
+    } else {
+        MAX_CONDITION
+    };
+    if condition.is_nan() || condition > max_condition {
         return Err(SolveError::IllConditioned { condition });
     }
 
@@ -1866,10 +2036,10 @@ fn verify<F: Factorization>(
     //   (A residual bound |As^-1| |r| would not do: rounding x itself to
     //   f64 leaves a residual that |As^-1| amplifies far beyond the ulp of
     //   error actually in x.)
-    // - value sensitivity: |As^-1| rs (VALUE_ROUNDING * eps * sensitivity),
-    //   the effect of rounding every device value, each device's stamps
-    //   moving together. || |As^-1| v ||_inf is ||diag(v) As^-T||_1,
-    //   estimated like the condition number.
+    // - value sensitivity: the effect of rounding every device value, each
+    //   device's stamps moving together. With a column of S for each (its
+    //   change of the scaled equations), that is || |As^-1 S| 1 ||_inf =
+    //   ||S^T As^-T||_1, estimated like the condition number.
     if x.iter().any(|v| !v.is_finite()) {
         return Err(SolveError::Inaccurate {
             error_bound: f64::INFINITY,
@@ -1881,22 +2051,36 @@ fn verify<F: Factorization>(
             .iter()
             .zip(&cs)
             .fold(0.0_f64, |m, (d, c)| m.max((d / c).abs()));
-    let sens = sys.value_sensitivity(&x);
-    let v: Vec<f64> = (0..n)
-        .map(|i| rs[i] * VALUE_ROUNDING * f64::EPSILON * sens[i])
-        .collect();
+    let mut changes = sys.value_sensitivity(&x);
+    for s in &mut changes {
+        s.size *= VALUE_ROUNDING * f64::EPSILON;
+    }
+    if lu.extended() {
+        // At such condition numbers the rounding of the residual itself, in
+        // double-double, can matter too.
+        for (s, scale) in changes.iter_mut().zip(sys.residual_scale(&x)) {
+            s.size += RESIDUAL_ROUNDING * scale;
+        }
+    }
     let value_error = norm1_estimate(
         n,
         |z: &[f64]| {
-            lu.solve_transpose(z)
+            let w = lu.solve_transpose(z);
+            let at = |r: usize| rs[r] * w[r];
+            changes
                 .iter()
-                .zip(&v)
-                .map(|(a, b)| a * b)
+                .map(|s| s.size * (at(s.row) - s.to.map_or(0.0, at)))
                 .collect()
         },
         |z: &[f64]| {
-            let vz: Vec<f64> = z.iter().zip(&v).map(|(a, b)| a * b).collect();
-            lu.solve(&vz)
+            let mut b = vec![0.0; n];
+            for (s, z) in changes.iter().zip(z) {
+                b[s.row] += rs[s.row] * s.size * z;
+                if let Some(to) = s.to {
+                    b[to] -= rs[to] * s.size * z;
+                }
+            }
+            lu.solve(&b)
         },
     );
     let dy = solver_error + value_error;
@@ -2256,6 +2440,16 @@ mod sparse_tests {
         })
     }
 
+    /// What [`solve`] gives for `sys` with nothing kept from another one: the
+    /// answer in `f64`, or in double-double if that is refused, or the first
+    /// error.
+    fn fresh(sys: &System) -> Result<Solution, SolveError> {
+        solve_with_sparse_lu(sys).map(|(s, _)| s).or_else(|e| {
+            LAST.with(|last| last.borrow_mut().take());
+            solve_with_solver(sys, LinearSolver::Extended).map_err(|_| e)
+        })
+    }
+
     /// Near a refusal threshold the two factorizations, whose estimates
     /// differ by rounding, may fall on different sides. Anywhere else they
     /// must agree on whether to answer.
@@ -2374,7 +2568,7 @@ mod sparse_tests {
             LAST.with(|last| last.borrow_mut().take());
             let block = solve_with_solver(&sys, LinearSolver::Block);
             let used_block = last_was_block();
-            let sparse = solve_with_sparse_lu(&sys).map(|(s, _)| s);
+            let sparse = fresh(&sys);
             if !used_block {
                 prop_assert_eq!(exact(&block), exact(&sparse));
             } else if sparse.is_err() {
@@ -2392,8 +2586,7 @@ mod sparse_tests {
             let systems = [build(n, &stamps), build(n, &rescaled(&stamps, k))];
             for sys in &systems {
                 let _ = solve_unverified_with_solver(&systems[0], LinearSolver::Block);
-                let fresh = solve_with_sparse_lu(sys).map(|(s, _)| s);
-                prop_assert_eq!(exact(&solve(sys)), exact(&fresh));
+                prop_assert_eq!(exact(&solve(sys)), exact(&fresh(sys)));
             }
         }
 
@@ -2482,6 +2675,91 @@ mod sparse_tests {
         singular(solve_with_dense_lu(&sys));
         for threshold in THRESHOLDS {
             assert!(solve_with_block_lu(&sys, threshold).is_err());
+        }
+    }
+
+    /// A diode's 1 mOhm series resistance (nodes 0 and 1) with only leakage
+    /// of 1e-12 S on both sides, driven by 1 V: in `f64`, `1e3 + 1e-12` leaves
+    /// too little of the leakage, or, 1000 times smaller, nothing at all.
+    fn leaky_pair(leak: f64) -> System {
+        let mut s = System::new(4);
+        s.branch(Some(2), None, 3);
+        s.add_rhs(Some(3), 1.0);
+        s.conductance(Some(2), Some(0), leak);
+        s.conductance(Some(0), Some(1), 1e3);
+        s.conductance(Some(1), None, 3.0 * leak);
+        s
+    }
+
+    #[test]
+    fn a_pair_held_by_leakage_alone_is_solved_with_more_digits() {
+        for leak in [1e-12, 1e-15, 1e-20] {
+            let sys = leaky_pair(leak);
+            assert!(solve_with_sparse_lu(&sys).is_err(), "{leak:e}");
+            for solver in [
+                LinearSolver::Sparse,
+                LinearSolver::Block,
+                LinearSolver::Extended,
+            ] {
+                let s = solve_with_solver(&sys, solver).unwrap();
+                for (x, v) in s.x.iter().zip([0.25, 0.25, 1.0]) {
+                    assert!((x - v).abs() < 1e-15, "{:?}", s.x);
+                }
+                assert!((s.x[3] / (-0.75 * leak) - 1.0).abs() < 1e-14, "{:?}", s.x);
+            }
+        }
+    }
+
+    /// More digits don't ground a pair that floats, nor settle an answer that
+    /// the rounding of the values decides.
+    #[test]
+    fn more_digits_do_not_answer_what_the_values_leave_open() {
+        assert!(matches!(
+            solve_with_solver(&leaky_pair(0.0), LinearSolver::Extended),
+            Err(SolveError::Singular { .. })
+        ));
+        // Two gains whose loop is 1 to within rounding: 0.1 * 10 and 3 / 3.
+        for (a, b) in [(0.1, 10.0), (3.0, 1.0 / 3.0), (0.7, 1.0 / 0.7)] {
+            let mut s = System::new(2);
+            s.add(Some(0), Some(0), 1.0);
+            s.add(Some(0), Some(1), -a);
+            s.add(Some(1), Some(1), 1.0);
+            s.add(Some(1), Some(0), -b);
+            s.add_rhs(Some(0), 1.0);
+            let r = solve_with_solver(&s, LinearSolver::Extended);
+            assert!(r.is_err(), "{a} {b}: {r:?}");
+        }
+    }
+
+    /// A capacitor's companion in a short step joins two nodes that little
+    /// else holds: a large conductance, and a current nearly as large that
+    /// flows back. Rounding moves that current at both ends together, which
+    /// hardly matters; as a charge added to one end it would.
+    #[test]
+    fn a_current_rounds_the_same_at_both_ends() {
+        let (g, v) = (1e7, 5.0);
+        let mut s = System::new(2);
+        s.conductance(Some(0), None, 1e-2);
+        s.conductance(Some(0), Some(1), g);
+        s.conductance(Some(1), None, 1e-6);
+        s.current(Some(0), Some(1), g * v);
+        let paired = solve(&s).unwrap();
+        // The same equations, with nothing said about what belongs together.
+        let mut t = System::new(2);
+        for (r, terms) in s.group_terms() {
+            let terms: Vec<_> = terms.iter().map(|t| (Some(t.col), t.val)).collect();
+            t.add_group(Some(r), &terms);
+        }
+        for &(r, v) in &s.rhs_terms {
+            t.add_rhs(Some(r), v);
+        }
+        assert!(paired.error_bound < 1e-14, "{}", paired.error_bound);
+        match solve(&t) {
+            Ok(apart) => {
+                assert_eq!(apart.x, paired.x);
+                assert!(apart.error_bound > 1e-8, "{}", apart.error_bound);
+            }
+            Err(e) => assert!(matches!(e, SolveError::Inaccurate { .. }), "{e}"),
         }
     }
 
@@ -2657,14 +2935,13 @@ mod sparse_tests {
             ];
             for sys in &systems {
                 let reused = solve(sys);
-                let fresh = solve_with_sparse_lu(sys).map(|(s, _)| s);
-                prop_assert_eq!(exact(&reused), exact(&fresh));
+                prop_assert_eq!(exact(&reused), exact(&fresh(sys)));
             }
         }
 
         /// An unverified solve gives bit for bit the answer the full solve
-        /// gives whenever the full solve answers, and only refuses what
-        /// the full solve refuses too.
+        /// gives whenever the full solve answers with the same arithmetic,
+        /// and only refuses what the full solve refuses too.
         #[test]
         fn unverified_solves_are_the_checked_answers(
             (n, stamps) in system(),
@@ -2674,7 +2951,16 @@ mod sparse_tests {
                 let quick = solve_unverified(&sys);
                 let full = solve(&sys);
                 match (&quick, &full) {
-                    (Ok(q), Ok(f)) => prop_assert_eq!(exact_x(q), exact_x(&f.x)),
+                    (Ok(q), Ok(f)) => {
+                        if solve_with_sparse_lu(&sys).is_ok() {
+                            prop_assert_eq!(exact_x(q), exact_x(&f.x));
+                        } else {
+                            // The check asked for more digits. An unverified
+                            // solve with as many agrees with it.
+                            let q = solve_unverified_with_solver(&sys, LinearSolver::Extended);
+                            prop_assert_eq!(exact_x(&q.unwrap()), exact_x(&f.x));
+                        }
+                    }
                     // A non-finite answer is refused by both, though the
                     // full solve may name ill-conditioning first.
                     (Err(SolveError::Inaccurate { .. }), Err(_)) => {}
@@ -2694,8 +2980,7 @@ mod sparse_tests {
             let first = build(n, &stamps);
             let second = build(n, &rescaled(&stamps, k));
             let _ = solve_unverified(&first);
-            let fresh = solve_with_sparse_lu(&second).map(|(s, _)| s);
-            prop_assert_eq!(exact(&solve(&second)), exact(&fresh));
+            prop_assert_eq!(exact(&solve(&second)), exact(&fresh(&second)));
         }
 
         /// Replaying a factorization on new values gives bit for bit the
@@ -2934,7 +3219,7 @@ mod sparse_tests {
     fn settled_judges_the_next_correction() {
         let s = star(20);
         let mut lu = None;
-        let factor = |a: &Csc| Ok(BlockLu::factor(a).unwrap());
+        let factor = |a: &Csc, _: &[f64], _: &[f64]| Ok(BlockLu::factor(a).unwrap());
         let mut r = refine(&s, s.assemble(), factor, &mut lu).ok().unwrap();
         let lu = lu.unwrap();
         r.correction = None;

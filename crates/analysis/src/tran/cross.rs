@@ -16,6 +16,13 @@
 //! other step, and every charge is what the currents made it. Nothing is
 //! interpolated or extrapolated.
 //!
+//! How far ahead the jump is depends on what makes it. The voltage across a
+//! diode that takes the last of an inductor's current runs away logarithmically
+//! as the current reaches the diode's leakage, and settles only after an
+//! `L / R` with the diode's own `R`, which is next to nothing. So where the
+//! first look sees a slope, the run looks further, up to what is still far
+//! too short to see.
+//!
 //! Meyer's capacitances are averages over a step, so after a jump the first
 //! solution isn't the last word: the next step has no part of the old
 //! capacitance in it, and the voltages may move once more. That is another
@@ -33,7 +40,9 @@ use spice_devices::{Method, Step};
 /// The step below which a jump is looked for, relative to the gap between the
 /// breakpoints around it, or to the largest step if that is shorter.
 const CROSS_RES: f64 = 1e-8;
-/// How far ahead to look for it, in steps of the length that failed.
+/// How far ahead to look for it, in steps of the length that failed; then
+/// this many times further each time, but not past [`CROSS_RES`] of the largest
+/// step.
 const LOOK_AHEAD: f64 = 10.0;
 /// The shorter of the two steps that tell a jump from a steep slope is this
 /// many times shorter, and must move the voltages by at least `KEPT` times as
@@ -49,28 +58,33 @@ impl Stepper<'_> {
     /// If the step has become too short to go on, and a voltage jumps just
     /// ahead, cross the jump. Returns whether it did.
     pub(super) fn cross(&mut self, next: f64) -> Result<bool, SimError> {
-        let shortest = CROSS_RES * self.scale(next);
+        // (On an edge much shorter than a step, that is close to the smallest
+        // step of all, or below it.)
+        let shortest = (CROSS_RES * self.scale(next)).max(LOOK_AHEAD * self.h_min);
         if self.h >= shortest || self.crossings == MOST_CROSSINGS {
             return Ok(false);
         }
-        let long = LOOK_AHEAD * self.h.max(self.h_min);
+        let mut long = LOOK_AHEAD * self.h.max(self.h_min);
         // (Closer than that to a breakpoint, there is nothing left to cross.)
-        if next - self.now.t < 2.0 * long {
-            return Ok(false);
+        while next - self.now.t >= 2.0 * long {
+            let Some(far) = self.leap(long)? else {
+                return Ok(false);
+            };
+            let Some(near) = self.leap(long / SHORTER)? else {
+                return Ok(false);
+            };
+            if self.moved(&near) > KEPT * self.moved(&far) {
+                self.crossings += 1;
+                self.healing = true;
+                self.accept(near, shortest, false)?;
+                return Ok(true);
+            }
+            long *= LOOK_AHEAD;
+            if long > CROSS_RES * self.h_max {
+                break;
+            }
         }
-        let Some(far) = self.leap(long)? else {
-            return Ok(false);
-        };
-        let Some(near) = self.leap(long / SHORTER)? else {
-            return Ok(false);
-        };
-        let jumps = self.moved(&near) > KEPT * self.moved(&far);
-        if jumps {
-            self.crossings += 1;
-            self.healing = true;
-            self.accept(near, shortest, false)?;
-        }
-        Ok(jumps)
+        Ok(false)
     }
 
     /// A backward Euler step of length `h` from the last accepted point, with
@@ -88,7 +102,11 @@ impl Stepper<'_> {
         let mut x = now.x.clone();
         let mut eval = self.eval_at(&x);
         let context = format!("in the transient analysis at t={t:e}");
-        let params = self.newton_params(&step, &context);
+        // Across a jump the solution is far from the guess.
+        let params = newton::Params {
+            max_iterations: self.options.dc_max_iterations,
+            ..self.newton_params(&step, &context)
+        };
         let solved = newton::solve(c, &lin, &mut x, &mut eval, &params).is_ok();
         Ok(solved.then_some(Trial {
             step,

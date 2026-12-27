@@ -262,27 +262,29 @@ pub(crate) fn solve(
     // `spice_mna::solve` if `verified`, or without the condition estimate
     // and error bound (`spice_mna::solve_unverified`) for an iterate that
     // isn't being accepted. The two give the same answer, bit for bit,
-    // when the full solve accepts it.
-    let mut linear_solve = |eval: &[f64], verified: bool| -> Result<Vec<f64>, NewtonError> {
-        sys.reset(&linear_part);
-        for (d, slot, states) in c.nonlinear() {
-            d.load(&mut sys, &eval[slot.clone()]);
-            if let (Some((step, hist)), false) = (charges, states.is_empty()) {
-                d.load_charges(&mut sys, &eval[slot], step, &hist[states]);
+    // when the full solve accepts it with the same arithmetic.
+    let mut linear_solve =
+        |eval: &[f64], verified: bool, solver: LinearSolver| -> Result<Vec<f64>, NewtonError> {
+            sys.reset(&linear_part);
+            for (d, slot, states) in c.nonlinear() {
+                d.load(&mut sys, &eval[slot.clone()]);
+                if let (Some((step, hist)), false) = (charges, states.is_empty()) {
+                    d.load_charges(&mut sys, &eval[slot], step, &hist[states]);
+                }
             }
-        }
-        let x = if verified {
-            spice_mna::solve_with_solver(&sys, solver).map(|s| s.x)
-        } else {
-            spice_mna::solve_unverified_with_solver(&sys, solver)
+            let x = if verified {
+                spice_mna::solve_with_solver(&sys, solver).map(|s| s.x)
+            } else {
+                spice_mna::solve_unverified_with_solver(&sys, solver)
+            };
+            x.map_err(|e| NewtonError::Solve(solve_error(e, &c.u, context, dc_hint)))
         };
-        x.map_err(|e| NewtonError::Solve(solve_error(e, &c.u, context, dc_hint)))
-    };
     if c.nonlinear.is_empty() {
-        x.copy_from_slice(&linear_solve(eval, true)?);
+        x.copy_from_slice(&linear_solve(eval, true, solver)?);
         return Ok(1);
     }
 
+    let mut solver = solver;
     let nodes = c.u.node_count();
     let mut last = String::from("no iterations were allowed");
     let mut last_worst = f64::INFINITY;
@@ -292,7 +294,7 @@ pub(crate) fn solve(
     let mut used = eval.to_vec();
     for iteration in 1..=max_iterations {
         used.copy_from_slice(eval);
-        let full = linear_solve(eval, false)?;
+        let full = linear_solve(eval, false, solver)?;
 
         let mut damped = false;
         let mut x_new = full.clone();
@@ -371,7 +373,7 @@ pub(crate) fn solve(
             // Accept this iterate only as the fully checked solve of its
             // system answers it: that solve refuses an ill-conditioned or
             // inaccurate system, and otherwise gives this same answer.
-            let checked = linear_solve(&used, true)?;
+            let checked = linear_solve(&used, true, solver)?;
             if checked
                 .iter()
                 .zip(&full)
@@ -379,8 +381,9 @@ pub(crate) fn solve(
             {
                 return Ok(iteration);
             }
-            // (Unreachable as the solver is specified; if it ever happened,
-            // the iteration goes on from the checked answer.)
+            // The check refused that answer, and solved the system again with
+            // more digits. The iteration goes on from there, with as many.
+            solver = LinearSolver::Extended;
             x.copy_from_slice(&checked);
         }
         last = format!(
@@ -401,7 +404,7 @@ pub(crate) fn solve(
     // A refused solve says more than "no convergence": check the last
     // iteration's system as every iteration's used to be.
     if max_iterations > 0 {
-        linear_solve(&used, true)?;
+        linear_solve(&used, true, solver)?;
     }
     Err(NewtonError::NoConvergence {
         iterations: max_iterations,
