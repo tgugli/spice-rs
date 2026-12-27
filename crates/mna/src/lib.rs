@@ -5,7 +5,8 @@
 //! it with a sparse LU factorization (left-looking, after taking out the
 //! unknowns that a single equation fixes and an AMD fill-reducing column
 //! ordering of `A + A^T` for the rest, with threshold partial pivoting that
-//! prefers the diagonal) and refuses to return an answer it can't vouch for:
+//! prefers the diagonal and then the row that adds the least fill) and
+//! refuses to return an answer it can't vouch for:
 //!
 //! - rows and columns are equilibrated by powers of two (exact), so badly
 //!   scaled but well-posed circuits (milliohms next to megohms) factor well;
@@ -49,7 +50,7 @@ mod block;
 mod extended;
 pub mod pencil;
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::OnceLock;
@@ -642,15 +643,15 @@ struct Sensitivity {
 
 /// The structure of a [`System`]: where each stamped term lands in the
 /// assembled matrix, and the column ordering for that matrix. Newton
-/// iterations and time steps restamp the same devices in the same order,
-/// so consecutive systems almost always share a pattern; reusing it skips
+/// iterations and time steps restamp the same devices, almost always in the
+/// same order, so consecutive systems share a pattern; reusing it skips
 /// the sort in [`System::assemble`] and the AMD ordering, and gives
 /// exactly the same matrix and ordering (see [`Pattern::assemble`]).
 #[derive(Debug, Clone, PartialEq)]
 struct Pattern {
     n: usize,
     /// The `(row, column)` of every stamped term, in stamping order: what a
-    /// system has to match, along with `n`, to use the pattern.
+    /// system has to match, along with `n`, to use the pattern as it is.
     positions: Vec<(usize, usize)>,
     /// For every term, the index of its entry in the assembled `val`.
     slots: Vec<usize>,
@@ -660,34 +661,81 @@ struct Pattern {
     order: OnceCell<Ordering>,
 }
 
+/// How a system compares with a [`Pattern`]: see [`Pattern::fit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    /// Its terms are at the same positions in the same order.
+    Same,
+    /// Its matrix has entries in the same places, from other terms.
+    Restamped,
+    /// Its matrix has another structure.
+    Different,
+}
+
 impl Pattern {
     fn of(sys: &System) -> Pattern {
         let a = sys.assemble();
-        let positions: Vec<(usize, usize)> = sys.terms.iter().map(|t| (t.row, t.col)).collect();
-        let slots = positions
-            .iter()
-            .map(|&(r, c)| {
-                let start = a.col_ptr[c];
-                let k = a.row_idx[start..a.col_ptr[c + 1]]
-                    .binary_search(&r)
-                    .expect("every stamped term has an entry");
-                start + k
-            })
-            .collect();
-        Pattern {
+        let mut pattern = Pattern {
             n: sys.n,
-            positions,
-            slots,
+            positions: Vec::new(),
+            slots: Vec::new(),
             order: OnceCell::new(),
             col_ptr: a.col_ptr,
             row_idx: a.row_idx,
+        };
+        let fits = pattern.place(sys);
+        assert!(fits, "every stamped term has an entry");
+        pattern
+    }
+
+    /// Find where each term of `sys` lands. Returns `false`, leaving `self`
+    /// as it was, if the matrix of `sys` has entries in other places than
+    /// this structure.
+    fn place(&mut self, sys: &System) -> bool {
+        if sys.n != self.n {
+            return false;
+        }
+        let mut slots = Vec::with_capacity(sys.terms.len());
+        let mut filled = vec![false; self.row_idx.len()];
+        for t in &sys.terms {
+            let start = self.col_ptr[t.col];
+            let entries = &self.row_idx[start..self.col_ptr[t.col + 1]];
+            let Ok(k) = entries.binary_search(&t.row) else {
+                return false;
+            };
+            slots.push(start + k);
+            filled[start + k] = true;
+        }
+        if filled.contains(&false) {
+            return false;
+        }
+        self.slots = slots;
+        self.positions = sys.terms.iter().map(|t| (t.row, t.col)).collect();
+        true
+    }
+
+    /// Make this the pattern of `sys`, if its matrix has this structure,
+    /// and say what of the last system's can be kept. The same matrix can
+    /// be stamped differently: a transistor whose drain and source trade
+    /// places stamps the same entries in another order. The ordering and the
+    /// factorization depend on the matrix alone, so they stay good.
+    fn fit(&mut self, sys: &System) -> Fit {
+        if self.matches(sys) {
+            Fit::Same
+        } else if self.place(sys) {
+            Fit::Restamped
+        } else {
+            Fit::Different
         }
     }
 
     /// The column ordering for `a`, a matrix with this structure. Found on
     /// first use: the block solver has its own.
     fn order(&self, a: &Csc) -> &Ordering {
-        self.order.get_or_init(|| Ordering::of(a))
+        self.order.get_or_init(|| {
+            Work::count(|w| w.orderings += 1);
+            Ordering::of(a)
+        })
     }
 
     /// Whether `sys` has exactly this structure: the same size, and terms
@@ -771,6 +819,38 @@ impl Draft {
 
 thread_local! {
     static LAST: RefCell<Option<Cache>> = const { RefCell::new(None) };
+    static WORK: Cell<Work> = const { Cell::new(Work::NONE) };
+}
+
+/// How much work the sparse solver did, for tests that a circuit doesn't
+/// take more than it needs: unlike a time, it is the same on every machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Work {
+    /// Times a structure was analyzed and ordered.
+    pub orderings: usize,
+    /// Factorizations that couldn't replay the one before.
+    pub fresh_factorizations: usize,
+    /// The most entries `L` and `U` had together in one of those.
+    pub most_entries: usize,
+}
+
+impl Work {
+    const NONE: Work = Work {
+        orderings: 0,
+        fresh_factorizations: 0,
+        most_entries: 0,
+    };
+
+    fn count(f: impl FnOnce(&mut Work)) {
+        let mut work = WORK.get();
+        f(&mut work);
+        WORK.set(work);
+    }
+}
+
+/// The [`Work`] done on this thread since the last call.
+pub fn take_work() -> Work {
+    WORK.replace(Work::NONE)
 }
 
 /// A double-double accumulator.
@@ -972,6 +1052,9 @@ impl Factorization for Lu {
 #[derive(Debug, Clone, PartialEq)]
 struct Ordering {
     perm: Vec<usize>,
+    /// Per row, the step whose pivot row it is if no pivot is swapped: its
+    /// place on the diagonal of the ordered matrix.
+    row_place: Vec<usize>,
 }
 
 impl Ordering {
@@ -979,10 +1062,15 @@ impl Ordering {
         let n = a.n;
         let singletons = Singletons::of(a);
         let mut perm = Vec::with_capacity(n);
+        let rows = singletons.row_of_columns();
         perm.extend_from_slice(&singletons.columns);
-        perm.extend(singletons.order_rest(a));
+        perm.extend(singletons.order_rest(a, &rows));
         perm.extend(singletons.rows.iter().rev());
-        Ordering { perm }
+        let mut row_place = vec![0; n];
+        for (j, &c) in perm.iter().enumerate() {
+            row_place[rows[c]] = j;
+        }
+        Ordering { perm, row_place }
     }
 }
 
@@ -1086,24 +1174,37 @@ impl Singletons {
         found
     }
 
-    /// The fill-reducing order of the columns that are left.
-    fn order_rest(&self, a: &Csc) -> Vec<usize> {
+    /// Per column, the row it goes with: the one it was taken out with, or,
+    /// for a column that is left, its own row, or, if that was taken out with
+    /// another column, that one's row, and so on.
+    fn row_of_columns(&self) -> Vec<usize> {
+        let mut rows: Vec<usize> = (0..self.partner.len()).collect();
+        for (c, row) in rows.iter_mut().enumerate() {
+            while self.col_left[c] && !self.row_left[*row] {
+                *row = self.partner[*row];
+            }
+        }
+        for (r, &c) in self.partner.iter().enumerate() {
+            if c != usize::MAX {
+                rows[c] = r;
+            }
+        }
+        rows
+    }
+
+    /// The fill-reducing order of the columns that are left. `rows` is
+    /// [`Singletons::row_of_columns`].
+    fn order_rest(&self, a: &Csc, rows: &[usize]) -> Vec<usize> {
         let cols: Vec<usize> = (0..a.n).filter(|&c| self.col_left[c]).collect();
         let n = cols.len();
         if n == 0 {
             return cols;
         }
         // The order works on the pattern of A + A^T, so it matters which row
-        // is numbered like which column. A column goes with its own row, or,
-        // if that was taken out with another column, with that one's row,
-        // and so on.
+        // is numbered like which column.
         let mut number = vec![usize::MAX; a.n];
         for (k, &c) in cols.iter().enumerate() {
-            let mut r = c;
-            while !self.row_left[r] {
-                r = self.partner[r];
-            }
-            number[r] = k;
+            number[rows[c]] = k;
         }
         let mut col_ptr = vec![0];
         let mut row_idx = Vec::new();
@@ -1135,18 +1236,18 @@ impl Singletons {
     }
 }
 
-/// How much smaller than the largest candidate a pivot on the diagonal may
-/// be and still be preferred to it (KLU's default). Taking the diagonal
-/// keeps the factorization close to the fill the ordering planned for; the
-/// growth it allows is bounded by `1 / PIVOT_TOLERANCE` per step, and
-/// refinement, the condition estimate and the error bound still check every
-/// answer.
+/// How much smaller than the largest candidate a pivot may be and still be
+/// taken for adding less fill (KLU's default for the diagonal; see
+/// [`choose_pivot`]). The growth it allows is bounded by
+/// `1 / PIVOT_TOLERANCE` per step, and refinement, the condition estimate and
+/// the error bound still check every answer.
 const PIVOT_TOLERANCE: f64 = 1e-3;
 
 /// A sparse LU factorization `P A Q = L U` (left-looking, Gilbert-Peierls):
 /// `Q` is the fill-reducing [`Ordering`], and `P` comes from threshold
-/// partial pivoting with a preference for the diagonal. Step `j` eliminates
-/// unknown `col_perm[j]` with pivot row `pivot_row[j]`.
+/// partial pivoting that keeps close to that ordering (see
+/// [`choose_pivot`]). Step `j` eliminates unknown `col_perm[j]` with pivot row
+/// `pivot_row[j]`.
 ///
 /// Every operation of a factorization is recorded in the order it was done,
 /// so the next matrix with the same structure can be factored again by
@@ -1158,6 +1259,8 @@ const PIVOT_TOLERANCE: f64 = 1e-3;
 struct SparseLu<T = f64> {
     n: usize,
     col_perm: Vec<usize>,
+    /// See [`Ordering::row_place`].
+    row_place: Vec<usize>,
     /// Per step, the original row of its pivot; per original row, its step.
     pivot_row: Vec<usize>,
     row_step: Vec<usize>,
@@ -1181,28 +1284,52 @@ struct SparseLu<T = f64> {
     u_diag: Vec<T>,
 }
 
-/// Which candidate the pivoting rule takes among `cand` (positions into
-/// it), with values `x[row]`: the diagonal row `diag` if it has one that is
-/// at least `PIVOT_TOLERANCE` of the largest and not itself at roundoff
-/// level (`floor`), otherwise the first of the largest. NaN counts as
-/// largest, so it is picked and then refused as a pivot.
-fn choose_pivot<T: Scalar>(cand: &[usize], x: &[T], diag: usize, floor: f64) -> Option<usize> {
-    let mut best: Option<(usize, f64)> = None;
-    let mut diag_at = None;
+/// Which candidate the pivoting rule takes at step `j`, among `cand`
+/// (positions into it), with values `x[row]`. Any that is at least
+/// `PIVOT_TOLERANCE` of the largest, and not itself at roundoff level
+/// (`floor`), is large enough. Of those it takes the row on the diagonal of
+/// the ordering (`place[row] == j`, see [`Ordering::row_place`]) or, without
+/// it, the one whose place comes first. If none is large enough it takes the
+/// first of the largest. NaN counts as largest, so it is picked and then
+/// refused as a pivot.
+///
+/// Which row stands in for a small diagonal decides how much fills in. The
+/// row's entries spread to every row still to be eliminated with this column,
+/// and the rows placed last are those of the parts everything hangs on, such
+/// as the middle of a supply grid. In logic on a supply grid, a gate whose
+/// driver is off for one Newton iterate has no diagonal to speak of, but both
+/// the next gate and the grid depend on its voltage. Taking the largest there
+/// took grid rows for thousands of gates, and filled in the matrix. A row
+/// with an early place is near this one in the ordering, and shares most of
+/// its entries.
+fn choose_pivot<T: Scalar>(
+    cand: &[usize],
+    x: &[T],
+    place: &[usize],
+    j: usize,
+    floor: f64,
+) -> Option<usize> {
+    let size = |r: usize| x[r].to_f64().abs();
+    let mut largest: Option<(usize, f64)> = None;
+    let mut diagonal = None;
     for (p, &r) in cand.iter().enumerate() {
-        let v = x[r].to_f64().abs();
-        if r == diag {
-            diag_at = Some((p, v));
+        let v = size(r);
+        if place[r] == j {
+            diagonal = Some((p, v));
         }
-        match best {
-            Some((_, b)) if !(v > b || v.is_nan()) || b.is_nan() => {}
-            _ => best = Some((p, v)),
+        match largest {
+            Some((_, max)) if !(v > max || v.is_nan()) || max.is_nan() => {}
+            _ => largest = Some((p, v)),
         }
     }
-    let (p_max, max) = best?;
-    match diag_at {
-        Some((p, v)) if v >= PIVOT_TOLERANCE * max && v > floor => Some(p),
-        _ => Some(p_max),
+    let (p_max, max) = largest?;
+    let large_enough = |v: f64| v >= PIVOT_TOLERANCE * max && v > floor;
+    match diagonal {
+        Some((p, v)) if large_enough(v) => Some(p),
+        _ => (0..cand.len())
+            .filter(|&p| large_enough(size(cand[p])))
+            .min_by_key(|&p| place[cand[p]])
+            .or(Some(p_max)),
     }
 }
 
@@ -1219,6 +1346,7 @@ impl<T: Scalar> SparseLu<T> {
         let mut lu = SparseLu {
             n,
             col_perm: order.perm.clone(),
+            row_place: order.row_place.clone(),
             pivot_row: vec![NONE; n],
             row_step: vec![NONE; n],
             cand_ptr: Vec::with_capacity(n + 1),
@@ -1311,7 +1439,7 @@ impl<T: Scalar> SparseLu<T> {
                 }
             }
             let floor = SINGULAR_PIVOT * T::EPSILON * colmax;
-            let pivot = choose_pivot(&lu.cand[start..], &x, c, floor)
+            let pivot = choose_pivot(&lu.cand[start..], &x, &lu.row_place, j, floor)
                 .map(|p| lu.cand[start + p])
                 .filter(|&r| x[r].to_f64().abs() > 0.0 && x[r].to_f64().abs() > floor);
             let Some(pr) = pivot else {
@@ -1333,6 +1461,11 @@ impl<T: Scalar> SparseLu<T> {
             rows.clear();
         }
         lu.cand_step = lu.cand.iter().map(|&r| lu.row_step[r]).collect();
+        let (l, u) = lu.nnz();
+        Work::count(|w| {
+            w.fresh_factorizations += 1;
+            w.most_entries = w.most_entries.max(l + u);
+        });
         Ok(lu)
     }
 
@@ -1369,7 +1502,7 @@ impl<T: Scalar> SparseLu<T> {
             let cand = &self.cand[self.cand_ptr[j]..self.cand_ptr[j + 1]];
             let floor = SINGULAR_PIVOT * T::EPSILON * colmax;
             let pr = self.pivot_row[j];
-            if choose_pivot(cand, &x, c, floor).map(|p| cand[p]) != Some(pr) {
+            if choose_pivot(cand, &x, &self.row_place, j, floor).map(|p| cand[p]) != Some(pr) {
                 return Ok(false);
             }
             let d = x[pr];
@@ -1398,7 +1531,6 @@ impl<T: Scalar> SparseLu<T> {
     }
 
     /// The number of entries in `L` (with its unit diagonal) and `U`.
-    #[cfg(test)]
     fn nnz(&self) -> (usize, usize) {
         (self.cand.len(), self.u_step.len() + self.n)
     }
@@ -1658,15 +1790,18 @@ fn solve_cached(
     if sys.n == 0 {
         return Err(SolveError::Empty);
     }
-    let (pattern, last_lu, draft) = match LAST.with(|last| last.borrow_mut().take()) {
-        Some(c) if c.pattern.matches(sys) => {
-            if c.solver == solver {
-                (c.pattern, c.lu, c.draft)
-            } else {
-                (c.pattern, None, None)
-            }
-        }
-        _ => (Pattern::of(sys), None, None),
+    let last = LAST
+        .with(|last| last.borrow_mut().take())
+        .and_then(|mut c| match c.pattern.fit(sys) {
+            Fit::Same => Some(c),
+            // The draft's values are of the terms in their old order.
+            Fit::Restamped => Some(Cache { draft: None, ..c }),
+            Fit::Different => None,
+        });
+    let (pattern, last_lu, draft) = match last {
+        Some(c) if c.solver == solver => (c.pattern, c.lu, c.draft),
+        Some(c) => (c.pattern, None, None),
+        None => (Pattern::of(sys), None, None),
     };
     // A structure the block solver gave up on stays with the sparse one.
     let block = solver == LinearSolver::Block
@@ -3293,16 +3428,79 @@ mod sparse_tests {
     /// the largest candidate, and refused when they aren't.
     #[test]
     fn pivoting_prefers_the_diagonal_within_the_tolerance() {
-        let x = [0.5, 1.0, 1e-4];
-        assert_eq!(choose_pivot(&[0, 1, 2], &x, 0, 0.0), Some(0));
-        assert_eq!(choose_pivot(&[0, 1, 2], &x, 2, 0.0), Some(1));
-        assert_eq!(choose_pivot(&[0, 1, 2], &x, 7, 0.0), Some(1));
-        // A diagonal at roundoff level is never preferred.
-        assert_eq!(choose_pivot(&[0, 1, 2], &x, 0, 0.6), Some(1));
-        // Ties go to the first; NaN is taken (and then refused).
-        assert_eq!(choose_pivot(&[1, 0], &[1.0, 1.0], 7, 0.0), Some(0));
-        assert_eq!(choose_pivot(&[0, 1], &[1.0, f64::NAN], 7, 0.0), Some(1));
-        assert_eq!(choose_pivot(&[], &x, 0, 0.0), None);
+        // Rows 0 to 3 are on the diagonal at steps 5, 6, 7 and 4.
+        let place = [5, 6, 7, 4];
+        let x = [0.5, 1.0, 1e-4, 2e-3];
+        let pick = |cand: &[usize], j, floor| choose_pivot(cand, &x, &place, j, floor);
+        assert_eq!(pick(&[0, 1, 2], 5, 0.0), Some(0));
+        assert_eq!(pick(&[0, 1, 2, 3], 5, 0.0), Some(0));
+        // Without a large enough diagonal, the first in the order that is
+        // large enough, not the largest.
+        assert_eq!(pick(&[1, 0, 2], 7, 0.0), Some(1));
+        assert_eq!(pick(&[0, 1, 2, 3], 7, 0.0), Some(3));
+        assert_eq!(pick(&[1, 2], 7, 0.0), Some(0));
+        // One at roundoff level is never preferred.
+        assert_eq!(pick(&[0, 1, 2, 3], 5, 0.6), Some(1));
+        // If all are, it is the largest; NaN is taken. (Both are refused.)
+        assert_eq!(pick(&[0, 1, 2], 5, 2.0), Some(1));
+        let nan = [1.0, f64::NAN, 1.0, 1.0];
+        assert_eq!(choose_pivot(&[0, 1, 2], &nan, &place, 5, 0.0), Some(1));
+        assert_eq!(pick(&[], 5, 0.0), None);
+    }
+
+    /// The same matrix from the same stamps in another order: a transistor
+    /// whose drain and source trade places.
+    #[test]
+    fn restamping_keeps_the_factorization() {
+        let circuit = |swapped: bool, gm: f64| {
+            let (gate, drain, source) = (Some(0), Some(1), Some(2));
+            let mut s = System::new(3);
+            s.conductance(gate, None, 1.0);
+            s.conductance(gate, drain, 0.1);
+            s.conductance(drain, None, 1.0);
+            s.conductance(source, None, 2.0);
+            let (from, to) = if swapped {
+                (source, drain)
+            } else {
+                (drain, source)
+            };
+            s.controlled(from, to, [(gate, to, gm), (from, to, 0.3)].into_iter());
+            s.current(None, gate, 1.0);
+            s.current(None, drain, 1.0);
+            s
+        };
+        LAST.with(|last| last.borrow_mut().take());
+        let mut work = Work::NONE;
+        for (swapped, gm) in [(false, 0.5), (true, 0.6), (true, 0.7), (false, 0.5)] {
+            let sys = circuit(swapped, gm);
+            take_work();
+            let unverified = solve_unverified(&sys).unwrap();
+            let checked = solve(&sys);
+            let more = take_work();
+            work.orderings += more.orderings;
+            work.fresh_factorizations += more.fresh_factorizations;
+            assert_eq!(
+                exact(&checked),
+                exact(&solve_with_sparse_lu(&sys).map(|(s, _)| s)),
+                "{swapped} {gm}"
+            );
+            assert_eq!(exact_x(&unverified), exact_x(&checked.unwrap().x));
+        }
+        assert_eq!((work.orderings, work.fresh_factorizations), (1, 1));
+        // The same values in other places are another system: the answer
+        // kept from one is not given for the other.
+        let mut s = System::new(2);
+        s.add(Some(0), Some(0), 1.0);
+        s.add(Some(1), Some(1), 2.0);
+        s.add_rhs(Some(0), 1.0);
+        s.add_rhs(Some(1), 1.0);
+        let mut t = System::new(2);
+        t.add(Some(1), Some(1), 1.0);
+        t.add(Some(0), Some(0), 2.0);
+        t.add_rhs(Some(0), 1.0);
+        t.add_rhs(Some(1), 1.0);
+        assert_eq!(solve_unverified(&s).unwrap(), [1.0, 0.5]);
+        assert_eq!(solve(&t).unwrap().x, [0.5, 1.0]);
     }
 
     #[test]
@@ -3310,7 +3508,7 @@ mod sparse_tests {
         let mut s = System::new(2);
         s.conductance(Some(0), Some(1), 1.0);
         s.conductance(Some(1), None, 2.0);
-        let pattern = Pattern::of(&s);
+        let mut pattern = Pattern::of(&s);
         // The same stamps with other values match.
         let mut t = System::new(2);
         t.conductance(Some(0), Some(1), 5.0);
@@ -3331,6 +3529,19 @@ mod sparse_tests {
         w.conductance(Some(0), Some(1), 1.0);
         w.conductance(Some(1), None, 2.0);
         assert!(!pattern.matches(&w));
+        // It can be refitted where the matrix's entries are in the same
+        // places, and not where one is new or missing.
+        assert_eq!(pattern.fit(&t), Fit::Restamped);
+        assert_eq!(pattern.fit(&t), Fit::Same);
+        assert_eq!(pattern.fit(&u), Fit::Restamped);
+        assert_eq!(bits(&pattern.assemble(&u)), bits(&u.assemble()));
+        assert_eq!(pattern.fit(&w), Fit::Different);
+        let mut less = System::new(2);
+        less.conductance(Some(1), None, 2.0);
+        assert_eq!(pattern.fit(&less), Fit::Different);
+        assert_eq!(pattern.fit(&u), Fit::Same);
+        let mut pattern = Pattern::of(&less);
+        assert_eq!(pattern.fit(&u), Fit::Different);
     }
 
     #[test]
