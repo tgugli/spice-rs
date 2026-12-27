@@ -3,6 +3,7 @@
 //! may look across.
 
 use super::output::Samples;
+use super::ringing::Ringing;
 use crate::circuit::Circuit;
 use crate::past::Logs;
 use spice_devices::History;
@@ -19,6 +20,8 @@ pub(super) struct State {
     pub(super) peak: Vec<f64>,
     /// The largest magnitude so far of each state variable.
     pub(super) state_peak: Vec<f64>,
+    /// How each state variable rings. Empty if the circuit can't.
+    pub(super) ringing: Vec<Ringing>,
 }
 
 impl State {
@@ -38,6 +41,7 @@ impl State {
             t: 0.0,
             peak: vec![0.0; x.len()],
             state_peak: vec![0.0; hist.len()],
+            ringing: vec![Ringing::default(); if c.may_ring { hist.len() } else { 0 }],
             x,
             hist,
         };
@@ -132,6 +136,18 @@ impl Segment {
         samples.truncate(self.samples);
         logs.truncate(self.logged);
         self.start.clone()
+    }
+
+    /// Take the segment's last four points into how each state rings, once
+    /// there are four.
+    pub(super) fn track_ringing(&self, now: &mut State) {
+        let [a, b, c, d] = &self.points[..] else {
+            return;
+        };
+        let t = [d.t, c.t, b.t, a.t];
+        for (j, r) in now.ringing.iter_mut().enumerate() {
+            r.add(&t, &[d.y[j], c.y[j], b.y[j], a.y[j]]);
+        }
     }
 
     /// How many points it has, at most [`KEPT`].

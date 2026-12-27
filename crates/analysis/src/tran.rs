@@ -20,6 +20,7 @@
 //!   jump, switch and repair of the integration starts a new segment, in one
 //!   place ([`Stepper::restart`]).
 //! - `control`: whether a step is accurate enough, and the next one's length.
+//! - `ringing`: the correction of the integration formula's phase lag.
 //! - `cross`: jumps that no step is short enough to follow.
 //! - `breaks`: the times that steps must end at.
 //! - `output`: the reported samples.
@@ -38,6 +39,9 @@
 //!   sources) the currents ring by as much as the first derivative is off.
 //!   Backward Euler's is only first-order accurate, so the second step's
 //!   is corrected to second order before the trapezoidal rule takes over.
+//! - Both second-order formulas lag behind a circuit that rings, a little more
+//!   every step. Each state that rings has its derivative corrected for that
+//!   (see `ringing`), at no cost in steps.
 //! - Where a source jumps ([`spice_devices::Corner::jump`]), the run lands
 //!   on the breakpoint with the value from before the jump, then crosses it
 //!   in a step too short to see (`initial::settle`) and starts the next
@@ -71,6 +75,7 @@ mod breaks;
 mod control;
 mod cross;
 mod output;
+mod ringing;
 mod segment;
 
 use crate::circuit::Circuit;
@@ -337,6 +342,9 @@ impl<'a> Stepper<'a> {
     /// short.
     fn solve(&mut self, step: Step, hits: bool) -> Result<Option<Trial>, SimError> {
         let c = self.c;
+        for (h, r) in self.now.hist.iter_mut().zip(&self.now.ringing) {
+            r.correct(step.method, step.h, h);
+        }
         let hist = &self.now.hist;
         let lin = self.logs.stamps(c, &step, hist)?;
 
@@ -433,6 +441,7 @@ impl<'a> Stepper<'a> {
             self.healing = false;
         } else {
             self.segment.push(&self.now);
+            self.segment.track_ringing(&mut self.now);
         }
         Ok(())
     }

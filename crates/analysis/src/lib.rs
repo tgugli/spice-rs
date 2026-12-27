@@ -1076,9 +1076,9 @@ mod tests {
     fn tran_damped_tank_stays_in_phase() {
         // A current step into a parallel RLC (Q = 20) rings down as
         // I / (C wd) exp(-a t) sin(wd t). The trapezoidal rule's phase lag
-        // adds up over the ringing, which the amplitude alone doesn't show.
-        // The worst error is 1.04e-3 of the peak (2.7e-3 with an LTE_RELTOL of
-        // 1e-5).
+        // would add up over the ringing, which the amplitude alone doesn't
+        // show. The worst error is 4.0e-4 of the peak (1.04e-3 if the lag isn't
+        // corrected).
         let w = tran(
             "t\nI1 0 a PULSE(0 10m 0 1n)\nL1 a 0 100u\nC1 a 0 10n\nR1 a 0 2k\n\
              .tran 0.1u 200u\n.end\n",
@@ -1095,7 +1095,7 @@ mod tests {
                 continue;
             }
             let want = peak * (-a * s).exp() * (wd * s).sin();
-            assert!((v - want).abs() <= 1.5e-3 * peak, "t={t:e}: {v} vs {want}");
+            assert!((v - want).abs() <= 5e-4 * peak, "t={t:e}: {v} vs {want}");
         }
     }
 
