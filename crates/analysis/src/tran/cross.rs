@@ -28,14 +28,29 @@
 //! capacitance in it, and the voltages may move once more. That is another
 //! jump, crossed like the first.
 //!
+//! A circuit whose transistors feed back on each other (a multivibrator, a
+//! Schmitt trigger) jumps for another reason. It flips when the state it is in
+//! stops existing, with nothing nearby to go on from, and if the transistors
+//! have no capacitance it flips in no time at all. Newton-Raphson, starting
+//! from the old state, then has no solution to converge to, or only a far
+//! one. [`Stepper::fall`] finds the new state as the circuit itself does, by
+//! following it on its way there.
+//!
+//! Next to such a flip, rounding is all that decides which side of it a very
+//! short step lands on: the solution wanders about the edge, and each look
+//! ahead finds a small jump. So where one crossing doesn't get the run away,
+//! the next look is further ahead (up to [`STUCK_RES`]).
+//!
 //! Where a transistor's model gives it a negative capacitance (some BSIM
 //! cards do), there may be no solution nearby to go on from. Newton-Raphson
-//! doesn't converge then, nothing is crossed, and the run ends in an error as
-//! it would have.
+//! doesn't converge then. Following such a circuit leads to voltages that make
+//! no sense, back and forth without end, so a fall in which a device with a
+//! charge of its own moves is refused ([`Stepper::charges_held`]). Nothing is
+//! crossed, and the run ends in an error as it would have.
 
 use super::{Stepper, Trial};
 use crate::{newton, SimError};
-use spice_devices::{Method, Step};
+use spice_devices::{Lin, Method, Step};
 
 /// The step below which a jump is looked for, relative to the gap between the
 /// breakpoints around it, or to the largest step if that is shorter.
@@ -53,6 +68,24 @@ const KEPT: f64 = 0.5;
 /// between them. The circuits this is for take a few dozen at most; one that
 /// jumps on and on has no solution to follow.
 const MOST_CROSSINGS: usize = 50;
+/// How far ahead to look, relative to the largest step, where the run is stuck:
+/// where the last crossing didn't get it away, the step is about to fall below
+/// the smallest one, or there is no solution nearby at [`CROSS_RES`].
+const STUCK_RES: f64 = 1e-5;
+/// A fall's steps ([`Stepper::fall`]), as the conductance to ground that a
+/// node's capacitance comes to in one, S: in the first step, in the stiffest
+/// that is tried, and where the capacitances are dropped (a tenth of `gmin`).
+const FALL_START: f64 = 1.0;
+const FALL_STIFFEST: f64 = 1e6;
+const FALL_END: f64 = 1e-13;
+/// The furthest a node may move in one step of a fall, V. A step that moves
+/// one further is cut by `FALL_CUT`; after one that moves none by half as
+/// much, the next is twice as long.
+const FALL_MOVE: f64 = 0.1;
+const FALL_CUT: f64 = 4.0;
+/// The most steps of a fall, failed ones included. (The multivibrators this
+/// was tried on take up to about 300.)
+const MOST_FALL_STEPS: usize = 1000;
 
 impl Stepper<'_> {
     /// If the step has become too short to go on, and a voltage jumps just
@@ -64,13 +97,23 @@ impl Stepper<'_> {
         if self.h >= shortest || self.crossings == MOST_CROSSINGS {
             return Ok(false);
         }
+        // Next to a flip, small jumps follow each other: look further each time.
+        let stuck = self.crossings > 0 || self.h < LOOK_AHEAD * self.h_min;
+        let mut furthest = if stuck { STUCK_RES } else { CROSS_RES } * self.h_max;
         let mut long = LOOK_AHEAD * self.h.max(self.h_min);
+        for _ in 0..self.crossings {
+            long = (LOOK_AHEAD * long).min(furthest.max(long));
+        }
         // (Closer than that to a breakpoint, there is nothing left to cross.)
         while next - self.now.t >= 2.0 * long {
-            let Some(far) = self.leap(long)? else {
+            let Some((far, fell)) = self.leap(long)? else {
                 return Ok(false);
             };
-            let Some(near) = self.leap(long / SHORTER)? else {
+            if fell {
+                // The circuit flips before that: the next look ends past it.
+                furthest = furthest.max(STUCK_RES * self.h_max);
+            }
+            let Some((near, _)) = self.leap(long / SHORTER)? else {
                 return Ok(false);
             };
             if self.moved(&near) > KEPT * self.moved(&far) {
@@ -80,7 +123,7 @@ impl Stepper<'_> {
                 return Ok(true);
             }
             long *= LOOK_AHEAD;
-            if long > CROSS_RES * self.h_max {
+            if long > furthest {
                 break;
             }
         }
@@ -88,8 +131,9 @@ impl Stepper<'_> {
     }
 
     /// A backward Euler step of length `h` from the last accepted point, with
-    /// Newton-Raphson starting there, or `None` if that doesn't converge.
-    fn leap(&self, h: f64) -> Result<Option<Trial>, SimError> {
+    /// Newton-Raphson starting there, and whether the circuit had to fall to
+    /// its solution because that doesn't converge. `None` if it can't.
+    fn leap(&self, h: f64) -> Result<Option<(Trial, bool)>, SimError> {
         let (c, now) = (self.c, &self.now);
         let t = now.t + h;
         let step = Step {
@@ -107,22 +151,116 @@ impl Stepper<'_> {
             max_iterations: self.options.dc_max_iterations,
             ..self.newton_params(&step, &context)
         };
-        let solved = newton::solve(c, &lin, &mut x, &mut eval, &params).is_ok();
-        Ok(solved.then_some(Trial {
+        let fell = newton::solve(c, &lin, &mut x, &mut eval, &params).is_err();
+        if fell && !self.fall(&lin, &params, &mut x, &mut eval) {
+            return Ok(None);
+        }
+        let trial = Trial {
             step,
             hits: false,
             x,
             eval,
             event: false,
-        }))
+        };
+        Ok(Some((trial, fell)))
+    }
+
+    /// Solve the step with linear part `lin` where Newton-Raphson finds no
+    /// solution from the last accepted point: let the circuit fall to one.
+    /// Returns whether it got there, with the solution in `x` and `eval`.
+    ///
+    /// Any real circuit has some capacitance at every node, however small, and
+    /// that is what its voltages follow while it flips. So each node gets one
+    /// to ground, and backward Euler steps follow the voltages until they
+    /// settle. The step's own companion models hold the circuit's capacitors
+    /// and inductors as they are meanwhile. How large the capacitances are
+    /// only sets the time scale, which nothing here depends on. No node moves
+    /// by more than [`FALL_MOVE`] in a step, so that none can leap to a
+    /// solution the circuit wouldn't have come to.
+    ///
+    /// The last step is without them, so the answer solves the circuit's own
+    /// equations, to the usual tolerances.
+    fn fall(
+        &self,
+        lin: &[Lin],
+        params: &newton::Params,
+        x: &mut Vec<f64>,
+        eval: &mut Vec<f64>,
+    ) -> bool {
+        let nodes = self.c.u.node_count();
+        let params = &newton::Params {
+            max_iterations: self.options.tran_max_iterations,
+            ..*params
+        };
+        let mut held = lin.to_vec();
+        x.copy_from_slice(&self.now.x);
+        let mut g = FALL_START;
+        for _ in 0..MOST_FALL_STEPS {
+            held.truncate(lin.len());
+            if g > FALL_END {
+                for (node, &v) in x[..nodes].iter().enumerate() {
+                    held.push(Lin::G {
+                        a: Some(node),
+                        b: None,
+                        g,
+                    });
+                    held.push(Lin::I {
+                        from: None,
+                        to: Some(node),
+                        amps: g * v,
+                    });
+                }
+            }
+            let mut to = x.clone();
+            let mut points = self.eval_at(x);
+            let moved = match newton::solve(self.c, &held, &mut to, &mut points, params) {
+                Ok(_) => furthest(&to[..nodes], x),
+                Err(_) => f64::INFINITY,
+            };
+            if moved > FALL_MOVE {
+                g *= FALL_CUT;
+                if g > FALL_STIFFEST {
+                    return false;
+                }
+                continue;
+            }
+            *x = to;
+            if g <= FALL_END {
+                *eval = points;
+                return self.charges_held(eval);
+            }
+            if moved < FALL_MOVE / 2.0 {
+                g /= 2.0;
+            }
+        }
+        false
+    }
+
+    /// Whether every nonlinear device that stores charge is still where it was
+    /// at the last accepted point, going by its evaluation points `eval`.
+    ///
+    /// Nothing flips faster than a charge can move, so a device that has any
+    /// holds its voltages. If they move while its charge stays, its capacitance
+    /// is zero or negative, and where the fall ended means nothing.
+    fn charges_held(&self, eval: &[f64]) -> bool {
+        let before = self.eval_at(&self.now.x);
+        self.c.nonlinear().all(|(_, slot, states)| {
+            self.now.hist[states].iter().all(|h| h.y == 0.0)
+                || furthest(&eval[slot.clone()], &before[slot]) < FALL_MOVE
+        })
     }
 
     /// The furthest any node voltage moves in `trial`.
     fn moved(&self, trial: &Trial) -> f64 {
         let nodes = self.c.u.node_count();
-        let moves = trial.x.iter().zip(&self.now.x).take(nodes);
-        moves.map(|(a, b)| (a - b).abs()).fold(0.0, f64::max)
+        furthest(&trial.x[..nodes], &self.now.x)
     }
+}
+
+/// The largest difference between two sets of voltages.
+fn furthest(a: &[f64], b: &[f64]) -> f64 {
+    let moves = a.iter().zip(b).map(|(a, b)| (a - b).abs());
+    moves.fold(0.0, f64::max)
 }
 
 #[cfg(test)]
