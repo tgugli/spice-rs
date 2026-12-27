@@ -584,12 +584,14 @@ mod tests {
                     y: i(t0)[j],
                     dy: v[j],
                     y_prev: i(t0 - 2.0 * h)[j],
+                    ..History::default()
                 }]
             };
             let hk = [0, 1].map(|j| History {
                 y: i(t0)[j],
                 dy: 0.0,
                 y_prev: i(t0 - 2.0 * h)[j],
+                ..History::default()
             });
             let mut lin = Vec::new();
             b.devices[0].tran_linear(&step, &hl(0), &mut lin).unwrap();

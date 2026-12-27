@@ -60,16 +60,13 @@ use spice_devices::{Method, Quantity};
 /// The acceptance tolerance is 2e-3 of full scale for the whole waveform;
 /// errors from hundreds of steps add up, so each step gets far less.
 ///
-/// A ringing circuit sets the limit: the trapezoidal rule lags by
-/// `(w h)^3 / 12` radians a step and nothing damps the lag, so it grows for
-/// as long as the circuit rings. On a tank with a Q of 20, 1e-5 lets the
-/// error reach 2.7e-3 of full scale (4.8e-3 without the interpolation check),
-/// and 1e-6 keeps it at 1.0e-3 with or without that check.
-///
-/// The error grows with the Q, so this doesn't bound it for every circuit:
-/// from a Q of about 40 up, free ringing exceeds the 2e-3 acceptance tolerance
-/// (2.7e-3 of its peak at a Q of 50, 5.3e-3 at 100, 5.4e-2 at 1000), with no
-/// warning.
+/// This leaves out what adds up without limit: the phase lag of a circuit that
+/// rings, which `ringing` takes out. That isn't perfect. What is left are the
+/// first two periods, before a state's frequencies are known (up to 5e-4 of
+/// the peak), and states that ring for very long at more than two frequencies
+/// far apart. In 30 random networks of up to six tanks with Qs from 10 to
+/// 3000, the median error is 7e-4 of the peak and the worst 2%, with no warning
+/// (without the correction, 6.5e-3 and 12%).
 const LTE_RELTOL: f64 = 1e-6;
 /// Absolute floor of the allowed error, for states that stay near zero:
 /// volts for voltage states, amps for current states.

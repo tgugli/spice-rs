@@ -81,6 +81,9 @@ pub(crate) struct Circuit {
     pub states: Vec<Quantity>,
     /// Every state variable's device, and its index among that device's.
     pub state_owner: Vec<(usize, usize)>,
+    /// Whether it might ring. Resistors, capacitors, diodes and sources
+    /// alone can't: that takes an inductor or something that amplifies.
+    pub may_ring: bool,
     /// The netlist's `.ic` and `.nodeset` voltages (see [`crate::initial`]).
     pub ics: Vec<Hold>,
     pub nodesets: Vec<Hold>,
@@ -182,6 +185,10 @@ impl Circuit {
             eval_len,
             states,
             state_owner,
+            may_ring: netlist
+                .elements
+                .iter()
+                .any(|e| !matches!(e.letter(), 'r' | 'c' | 'd' | 'v' | 'i')),
             ics,
             nodesets,
         })

@@ -396,6 +396,9 @@ impl Step {
     ///   parabola through it and the last two accepted points. With `r` the
     ///   step ratio, `f = scale ((1 + 2 r) / (1 + r) y - (1 + r) y0 +
     ///   r^2 / (1 + r) y1) / h`.
+    ///
+    /// In the last two, a state that rings has its derivative corrected
+    /// ([`History::lag`]).
     pub fn companion(&self, scale: f64, h: &History) -> (f64, f64) {
         match self.method {
             Method::BackwardEuler => {
@@ -403,14 +406,14 @@ impl Step {
                 (a, -a * h.y)
             }
             Method::Trapezoidal => {
-                let a = 2.0 * scale / self.h;
-                (a, -a * h.y - h.dy)
+                let a = 2.0 * scale * (1.0 - h.lag) / self.h;
+                (a, -a * h.y - h.dy + 2.0 * scale * h.shift)
             }
             Method::Gear2 { ratio: r } => {
-                let s = scale / self.h;
+                let s = scale * (1.0 - h.lag) / self.h;
                 (
                     s * (1.0 + 2.0 * r) / (1.0 + r),
-                    s * (r * r / (1.0 + r) * h.y_prev - (1.0 + r) * h.y),
+                    s * (r * r / (1.0 + r) * h.y_prev - (1.0 + r) * h.y) + scale * h.shift,
                 )
             }
         }
@@ -446,6 +449,12 @@ pub struct History {
     /// `y` at the accepted point before that one. The transient analysis
     /// keeps it: a device leaves it alone (its own value is overwritten).
     pub y_prev: f64,
+    /// The correction of the trapezoidal or Gear formula's leading error in
+    /// `dy/dt`, where the state rings: `dy/dt` is `1 - lag` times what the
+    /// formula makes it, plus `shift`. Both zero elsewhere. The transient
+    /// analysis sets them for each step; a device leaves them alone.
+    pub lag: f64,
+    pub shift: f64,
 }
 
 /// What a state variable is, for its absolute error tolerance.
@@ -1002,6 +1011,7 @@ mod tests {
                     y: y(t0),
                     dy: f(t0),
                     y_prev: y(t0 - h_prev),
+                    ..History::default()
                 };
                 let (a, c) = step.companion(scale, &hist);
                 let error = (a * y(t0 + h) + c - f(t0 + h)).abs();
@@ -1011,6 +1021,55 @@ mod tests {
                     assert!(error > 1e-2, "{method:?} t^{degree}: {error:e}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_ringing_state_has_its_derivative_corrected() {
+        // With `D` what the formula alone makes of `dy/dt`, the correction
+        // makes it `(1 - lag) D + shift`.
+        let (h, scale, y) = (0.5, 3.0, 7.0);
+        let plain = History {
+            y: 2.0,
+            dy: 1.5,
+            y_prev: 1.0,
+            ..History::default()
+        };
+        let corrected = History {
+            lag: 0.01,
+            shift: 0.2,
+            ..plain
+        };
+        for method in [
+            Method::BackwardEuler,
+            Method::Trapezoidal,
+            Method::Gear2 { ratio: 0.5 },
+        ] {
+            let tran = Tran {
+                tstep: h,
+                tstop: 10.0,
+            };
+            let step = Step {
+                tran,
+                t: h,
+                h,
+                method,
+            };
+            // The derivative the formula speaks of: at the new point, or for
+            // the trapezoidal rule the mean of both ends.
+            let slope = |hist: &History| {
+                let (a, c) = step.companion(scale, hist);
+                match method {
+                    Method::Trapezoidal => (a * y + c + hist.dy) / 2.0,
+                    _ => a * y + c,
+                }
+            };
+            let want = match method {
+                Method::BackwardEuler => slope(&plain),
+                _ => 0.99 * slope(&plain) + 0.2 * scale,
+            };
+            let got = slope(&corrected);
+            assert!((got - want).abs() < 1e-12, "{method:?}: {got} vs {want}");
         }
     }
 }
