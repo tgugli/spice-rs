@@ -1,0 +1,277 @@
+//! Verilog-A models where the simulator has something of its own to get right,
+//! besides the corpus (`tests/golden/corpus/p9/`), against built-in devices and
+//! results that are known.
+
+use spice_analysis::{run_with, AcSweep, AnalysisResult, DcSweep, Engine, Options, Waveform};
+use std::path::PathBuf;
+
+/// Run `cards` with the Verilog-A file `source` (after the disciplines) as
+/// `m.va`. `test` names the directory they are in.
+fn results(
+    test: &str,
+    source: &str,
+    cards: &str,
+    engine: Engine,
+) -> Result<Vec<AnalysisResult>, String> {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{test}-{engine:?}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = format!("`include \"disciplines.vams\"\n{source}\n");
+    std::fs::write(dir.join("m.va"), source).unwrap();
+    let path = dir.join("t.cir");
+    std::fs::write(&path, format!("t\n.hdl \"m.va\"\n{cards}\n.end\n")).unwrap();
+    let netlist = spice_netlist::parse_file(&path).map_err(|e| e.to_string())?;
+    let mut options = Options::default();
+    options.engine = engine;
+    run_with(&netlist, &options).map_err(|e| e.to_string())
+}
+
+fn only(test: &str, source: &str, cards: &str) -> AnalysisResult {
+    let mut all = results(test, source, cards, Engine::Checked).unwrap();
+    assert_eq!(all.len(), 1);
+    all.remove(0)
+}
+
+fn op(test: &str, source: &str, cards: &str, node: &str) -> f64 {
+    match only(test, source, cards) {
+        AnalysisResult::Op(r) => r.voltages[node],
+        _ => panic!("not an operating point"),
+    }
+}
+
+fn dc(test: &str, source: &str, cards: &str) -> DcSweep {
+    match only(test, source, cards) {
+        AnalysisResult::Dc(r) => r,
+        _ => panic!("not a DC sweep"),
+    }
+}
+
+fn ac(test: &str, source: &str, cards: &str) -> AcSweep {
+    match only(test, source, cards) {
+        AnalysisResult::Ac(r) => r,
+        _ => panic!("not an AC sweep"),
+    }
+}
+
+fn tran(test: &str, source: &str, cards: &str, engine: Engine) -> Waveform {
+    match results(test, source, cards, engine).unwrap().pop() {
+        Some(AnalysisResult::Tran(r)) => r,
+        _ => panic!("not a transient result"),
+    }
+}
+
+/// `node` at time `t`.
+fn at(w: &Waveform, node: &str, t: f64) -> f64 {
+    let v = &w.voltages[node];
+    let k = w.time.partition_point(|&s| s < t).clamp(1, v.len() - 1);
+    let f = (t - w.time[k - 1]) / (w.time[k] - w.time[k - 1]);
+    v[k - 1] + f * (v[k] - v[k - 1])
+}
+
+fn near(got: f64, want: f64, within: f64) {
+    assert!((got - want).abs() <= within, "{got} is not {want}");
+}
+
+/// What a model works out in its first step only is there in every analysis that
+/// follows an operating point, and in the charges that a transient starts from.
+#[test]
+fn what_the_first_step_sets_stays() {
+    let source = "module cap(p, n); inout p, n; electrical p, n; parameter real c = 1n;\n\
+                  real inverse;\n\
+                  analog begin @(initial_step) inverse = 1 / c;\n\
+                  I(p, n) <+ ddt(V(p, n) / inverse); end endmodule";
+    let a = ac(
+        "first_ac",
+        source,
+        "V1 a 0 AC 1\nR1 a b 1k\nN1 b 0 cm\n.model cm cap\n.ac lin 1 159154.943 159154.943",
+    );
+    let b = a.voltages["b"][0];
+    near(b.re, 0.5, 1e-6);
+    near(b.im, -0.5, 1e-6);
+    for engine in [Engine::Checked, Engine::Fast] {
+        let cards = "V1 a 0 PWL(0 1 1u 1 1.001u 0)\nR1 a b 1k\nN1 b 0 cm\n.model cm cap\n\
+                     .tran 10n 3u";
+        let w = tran("first_tran", source, cards, engine);
+        near(at(&w, "b", 1e-6), 1.0, 1e-9);
+        near(at(&w, "b", 2.0005e-6), (-1.0_f64).exp(), 1e-4);
+    }
+}
+
+/// Parameters can make two terminals one, or leave nodes of the model's own
+/// without any use.
+#[test]
+fn parameters_can_take_nodes_away() {
+    let source = "module res(p, n); inout p, n; electrical p, n, unused, off;\n\
+                  parameter real r = 0; parameter integer on = 0;\n\
+                  analog begin\n\
+                  if (r > 0) I(p, n) <+ V(p, n) / r; else V(p, n) <+ 0;\n\
+                  if (on == 1) begin I(p, off) <+ V(p, off) / 1k; I(off) <+ V(off) / 1k; end\n\
+                  end endmodule";
+    let cards = "V1 a 0 2\nR1 a b 1k\nN1 b c rm\nR2 c 0 1k\n.op";
+    let run = |card: &str, node| {
+        op(
+            "nodes",
+            source,
+            &format!("{cards}\n.model rm res({card})"),
+            node,
+        )
+    };
+    near(run("r=0", "b"), 1.0, 1e-9);
+    near(run("r=0", "c"), 1.0, 1e-9);
+    near(run("r=2k", "b"), 1.5, 1e-9);
+    // 2k to ground at `b`, and `r` a short.
+    near(
+        run("on=1", "c"),
+        2.0 * (2.0 / 3.0) / (1.0 + 2.0 / 3.0),
+        1e-9,
+    );
+    let a = ac(
+        "nodes_ac",
+        source,
+        "V1 a 0 AC 1\nR1 a b 1k\nN1 b 0 rm\n.model rm res(r=1k)\n.ac lin 1 1k 1k",
+    );
+    near(a.voltages["b"][0].re, 0.5, 1e-9);
+}
+
+/// A sweep goes through the states of a model with hysteresis in its order.
+#[test]
+fn a_sweep_remembers() {
+    let source = "module schmitt(i, o); inout i, o; electrical i, o; integer high;\n\
+                  analog begin\n\
+                  if (V(i) > 0.5) high = 1; else if (V(i) < -0.5) high = 0;\n\
+                  V(o) <+ high; end endmodule";
+    let cards = "V1 i 0 0\nN1 i o sm\nR1 o 0 1k\n.model sm schmitt\n";
+    let up = dc("sweep_up", source, &format!("{cards}.dc V1 -1 1 0.25"));
+    let down = dc("sweep_down", source, &format!("{cards}.dc V1 1 -1 -0.25"));
+    assert_eq!(
+        up.voltages["o"],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0]
+    );
+    assert_eq!(
+        down.voltages["o"],
+        [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]
+    );
+}
+
+#[test]
+fn a_model_can_bound_the_steps() {
+    let source = "module res(p, n); inout p, n; electrical p, n;\n\
+                  analog begin I(p, n) <+ V(p, n) / 1k; $bound_step(1n); end endmodule";
+    let cards = "V1 a 0 1\nN1 a 0 rm\n.model rm res\n.tran 100n 1u";
+    let w = tran("bound", source, cards, Engine::Checked);
+    let longest = w.time.windows(2).map(|t| t[1] - t[0]).fold(0.0, f64::max);
+    assert!(longest <= 1.001e-9, "{longest:e}");
+}
+
+/// Without an operating point, the model's own unknowns start where its equations
+/// put them.
+#[test]
+fn a_start_without_an_operating_point() {
+    let source = "module int(i, o); inout i, o; electrical i, o, x;\n\
+                  analog begin V(x) <+ idt(1M * V(i), 0.25); I(o, x) <+ V(o, x) / 1; end endmodule";
+    let cards = "V1 i 0 1\nN1 i o im\nR1 o 0 1meg\n.model im int\n.tran 10n 1u uic";
+    let w = tran("uic", source, cards, Engine::Checked);
+    near(at(&w, "o", 0.5e-6), 0.75, 1e-5);
+}
+
+const COMPARATOR: &str = "module cmp(i, o); inout i, o; electrical i, o;\n\
+    parameter real td = 0; parameter real tr = 1n; parameter real tf = 1n;\n\
+    analog V(o) <+ transition(V(i) > 0.5 ? 1.0 : 0.0, td, tr, tf); endmodule";
+
+/// An input that turns back before the ramp is over: it goes down from where it
+/// is, with the slope of a whole ramp.
+#[test]
+fn a_transition_is_interrupted() {
+    let cards = "V1 i 0 PULSE(0 1 10n 2p 2p 50n)\nN1 i o cm\nR1 o 0 1k\n\
+                 .model cm cmp(td=5n tr=100n tf=200n)\n.tran 1n 200n";
+    for engine in [Engine::Checked, Engine::Fast] {
+        let w = tran("interrupted", COMPARATOR, cards, engine);
+        // Up from 15.001 ns, down from 65.003 ns.
+        near(at(&w, "o", 40.001e-9), 0.25, 1e-5);
+        near(at(&w, "o", 65.003e-9), 0.50002, 1e-5);
+        near(at(&w, "o", 115.003e-9), 0.25002, 1e-5);
+        near(at(&w, "o", 190e-9), 0.0, 1e-9);
+    }
+}
+
+#[test]
+fn a_transition_of_a_moving_input_is_refused() {
+    let source = COMPARATOR.replace("V(i) > 0.5 ? 1.0 : 0.0", "V(i)");
+    let cards = "V1 i 0 SIN(0 1 1meg)\nN1 i o cm\nR1 o 0 1k\n.model cm cmp\n.tran 10n 1u";
+    let e = results("moving", &source, cards, Engine::Checked)
+        .err()
+        .unwrap();
+    assert!(e.contains("n1") && e.contains("transition"), "{e}");
+}
+
+/// Two delays in one device, each with corners of its own.
+#[test]
+fn several_delays() {
+    let source = "module twice(i, o); inout i, o; electrical i, o;\n\
+                  analog V(o) <+ absdelay(V(i), 3n) + absdelay(V(i), 20n); endmodule";
+    let cards =
+        "V1 i 0 PULSE(0 1 5n 1n 1n 5n)\nN1 i o dm\nR1 o 0 1k\n.model dm twice\n.tran 1n 50n";
+    let w = tran("delays", source, cards, Engine::Checked);
+    for (t, v) in [
+        (8e-9, 0.0),
+        (8.5e-9, 0.5),
+        (12e-9, 1.0),
+        (14.75e-9, 0.25),
+        (25e-9, 0.0),
+    ] {
+        near(at(&w, "o", t), v, 1e-6);
+    }
+    for (t, v) in [(25.25e-9, 0.25), (28e-9, 1.0), (31.5e-9, 0.5), (40e-9, 0.0)] {
+        near(at(&w, "o", t), v, 1e-6);
+    }
+}
+
+/// A diode with the built-in limiting and charge, against the built-in diode, and
+/// one engine against the other.
+#[test]
+fn a_diode_is_the_built_in_one() {
+    let source = "module dio(a, c); inout a, c; electrical a, c;\n\
+        real v; real vt;\n\
+        analog begin vt = $vt; v = $limit(V(a, c), \"pnjlim\", vt, 0.7);\n\
+        I(a, c) <+ 1e-14 * (limexp(v / vt) - 1) + 1e-12 * V(a, c);\n\
+        I(a, c) <+ ddt(1p * v + 1n * 1e-14 * (limexp(v / vt) - 1)); end endmodule";
+    let cards = |d: &str| {
+        format!("V1 a 0 SIN(0 5 10meg)\nR1 a b 100\n{d}\nR2 o 0 1k\nC2 o 0 20p\n.tran 1n 300n")
+    };
+    let built_in = cards("D1 b o dm\nC1 b o 1p\n.model dm D(IS=1e-14 TT=1n)");
+    let own = cards("N1 b o dm\n.model dm dio");
+    let want = tran("diode", source, &built_in, Engine::Checked);
+    // (A model that depends on the time has to be evaluated in every step.)
+    let timed = source.replace("begin", "begin I(a, c) <+ 1f * sin(1M * $abstime);");
+    for (test, source) in [("diode", source), ("timed_diode", &timed)] {
+        for engine in [Engine::Checked, Engine::Fast] {
+            let got = tran(test, source, &own, engine);
+            assert!(
+                got.time.len() < 2 * want.time.len(),
+                "{} steps",
+                got.time.len()
+            );
+            for k in 0..300 {
+                let t = f64::from(k) * 1e-9;
+                near(at(&got, "o", t), at(&want, "o", t), 1e-3);
+            }
+        }
+    }
+}
+
+/// A resistor's own parameters: an instance's, in any case, and `m` and `temp`.
+#[test]
+fn parameters_of_an_instance() {
+    let source = "module res(p, n); inout p, n; electrical p, n;\n\
+        parameter real R = 1k from (0:inf); (* type = \"instance\" *) parameter real w = 1;\n\
+        analog I(p, n) <+ w * V(p, n) / R * ($temperature / 300.15); endmodule";
+    let run = |card: &str| {
+        let cards = format!("V1 a 0 1\nR1 a b 1k\nN1 b 0 rm {card}\n.model rm res(r=2k)\n.op");
+        op("instance", source, &cards, "b")
+    };
+    near(run(""), 2.0 / 3.0, 1e-9);
+    near(run("W=2"), 0.5, 1e-9);
+    near(run("m=2"), 0.5, 1e-9);
+    near(run("w=2 m=2"), 1.0 / 3.0, 1e-9);
+    near(run(&format!("temp={}", 2.0 * 300.15 - 273.15)), 0.5, 1e-9);
+    near(run("dtemp=300.15"), 0.5, 1e-9);
+}

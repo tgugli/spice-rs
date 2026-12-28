@@ -4,7 +4,8 @@ use crate::initial::Hold;
 use crate::newton::FastState;
 use crate::SimError;
 use spice_devices::{
-    registry, Bind, Build, Dc, DcMode, Device, Lin, Nonlinear, Quantity, Reactive, SETTLED,
+    registry, verilog_a::Modules, Approval, Bind, Build, Dc, DcMode, Device, Lin, Nonlinear,
+    Quantity, Reactive, SETTLED,
 };
 use spice_mna::{SolveError, System};
 use spice_netlist::{Netlist, NodeVoltage, GROUND};
@@ -104,11 +105,9 @@ pub(crate) struct Circuit {
 }
 
 impl Circuit {
-    pub fn compile(netlist: &Netlist) -> Result<Circuit, SimError> {
+    /// The circuit of `netlist`, whose Verilog-A modules are `modules`.
+    pub fn compile(netlist: &Netlist, modules: &Modules) -> Result<Circuit, SimError> {
         let _t = timing::enter(Phase::Build);
-        for (name, m) in &netlist.models {
-            registry::check_model(name, m)?;
-        }
         let mut u = Unknowns {
             nodes: Vec::new(),
             node_index: HashMap::new(),
@@ -122,7 +121,10 @@ impl Circuit {
         }
         let mut devices = {
             let node = |name: &str| u.node(name);
-            let b = Build::new(netlist, &node);
+            let b = Build::new(netlist, &node).with_modules(modules);
+            for (name, m) in &netlist.models {
+                registry::check(name, m, &b)?;
+            }
             netlist
                 .elements
                 .iter()
@@ -152,6 +154,8 @@ impl Circuit {
             .elements
             .iter()
             .zip(&branches)
+            // (A module can have several, none of them the element's own.)
+            .filter(|(e, _)| e.letter() != 'n')
             .filter_map(|(e, ks)| Some((e.name.as_str(), *ks.first()?)))
             .collect();
         let lookup = |name: &str| branch_of.get(name).copied();
@@ -223,6 +227,18 @@ impl Circuit {
             d.dc_linear(&Dc { mode }, &mut lin)?;
         }
         Ok(lin)
+    }
+
+    /// Have every device approve of the solution with evaluation points `eval`
+    /// (see [`Nonlinear::approve`]). Returns what they ask for together.
+    pub fn approve(&self, eval: &[f64]) -> Result<Approval, SimError> {
+        let mut all = Approval::default();
+        for (d, slot, _) in self.nonlinear() {
+            let one = d.approve(&eval[slot])?;
+            all.longest_step = all.longest_step.min(one.longest_step);
+            all.breakpoints.extend(one.breakpoints);
+        }
+        Ok(all)
     }
 
     /// The transient state of the devices that have any, each with its slice of

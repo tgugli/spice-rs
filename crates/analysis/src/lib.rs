@@ -68,6 +68,7 @@ pub use table::Table;
 use circuit::Circuit;
 use linear::Linearized;
 use newton::NewtonError;
+use spice_devices::verilog_a::Modules;
 use spice_devices::{DcMode, DeviceError, Tran};
 use spice_netlist::{Analysis, Netlist};
 use spice_timing::{self as timing, Phase, Size};
@@ -370,7 +371,8 @@ pub fn run_with(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResu
 
 fn run_all(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResult>, SimError> {
     let options = &options::apply(&netlist.options, options)?;
-    let circuit = Circuit::compile(netlist)?;
+    let modules = Modules::load(netlist)?;
+    let circuit = Circuit::compile(netlist, &modules)?;
     measure::check_signals(netlist, &circuit.u)?;
     let mut results = netlist
         .analyses
@@ -380,11 +382,12 @@ fn run_all(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResult>, 
             timing::size(Size::Devices, circuit.devices.len());
             match *a {
                 Analysis::Op => {
-                    let (x, _) = dc_solution(&circuit, options, DcMode::Op)?;
+                    let (x, eval) = dc_solution(&circuit, options, DcMode::Op)?;
+                    circuit.approve(&eval)?;
                     Ok(AnalysisResult::Op(op_point(&circuit, &x)))
                 }
                 Analysis::Dc(ref sweep) => {
-                    sweep::run(netlist, sweep, options).map(AnalysisResult::Dc)
+                    sweep::run(netlist, sweep, options, &modules).map(AnalysisResult::Dc)
                 }
                 Analysis::Tran {
                     tstep,

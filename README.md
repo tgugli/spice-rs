@@ -126,6 +126,39 @@ was developed by the UC Berkeley BSIM Research Group too. It is in
 `crates/bsim4`, under the Educational Community License, Version 2.0, a
 variant of the Apache License: see [crates/bsim4/LICENSE](crates/bsim4/LICENSE).
 
+## Verilog-A
+
+Models written in Verilog-A work once
+[OpenVAF-Reloaded](https://github.com/OpenVAF/OpenVAF-Reloaded) is installed, a
+compiler that is a separate program:
+
+    scripts/build-openvaf.sh
+
+builds the version that the tests use. Its released versions up to v24.0.3mob
+make models that are wrong without a message, so spice-rs checks what a compiler
+makes of a small model first, and refuses it then. `OPENVAF` names another
+compiler than `~/.local/openvaf-r/bin/openvaf-r` or the `openvaf-r` in `PATH`.
+
+    .hdl "psp103.va"
+    .model nch psp103va type=1
+    N1 d g s b nch w=1u l=0.1u
+
+`.hdl` names the file, whose modules are types for `.model`, and an `N` element
+is an instance. Compiled models are kept in `~/.cache/spice-rs/verilog-a`.
+`crates/devices/src/verilog_a.rs` says what is supported. What the compiler would
+leave out of a model without an error (such as `@(cross(...))`, `ac_stim` and
+`last_crossing`) is refused. It also loses noise that isn't just added to one
+branch, such as noise times a voltage, in a `ddt` or in two branches: such a model
+works, but not in `.noise`.
+
+A chain of 20 inverters for 4 ns takes, in seconds, with ngspice-47 at the same
+settings as above and the same compiled model:
+
+| Model | ngspice | `--engine fast` | default |
+|---|---|---|---|
+| PSP 103 | 8.0 | 1.7 | 5.2 |
+| BSIM-CMG | 3.9 | 1.6 | 6.1 |
+
 ## License
 
 Except for `crates/bsim3` and `crates/bsim4` (above), licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or

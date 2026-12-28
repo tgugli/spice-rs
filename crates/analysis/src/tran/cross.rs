@@ -279,7 +279,7 @@ mod tests {
         let body = "V1 in 0 PULSE(0 1 1u 1p 1p 1m 2m)\nR1 in a 1\nC1 a 0 1f\n\
                     D1 a 0 dm\n.model dm D(IS=1e-14)";
         let netlist = spice_netlist::parse(&format!("t\n{body}\n.end\n")).unwrap();
-        let c = Circuit::compile(&netlist).unwrap();
+        let c = Circuit::compile(&netlist, &Default::default()).unwrap();
         let options = Options::default();
         let tran = Tran {
             tstep: 1e-6,

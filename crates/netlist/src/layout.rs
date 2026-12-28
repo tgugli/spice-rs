@@ -21,6 +21,9 @@ pub struct Layout {
     /// `nodes` isn't a model name but the word after it is (a BJT's
     /// substrate node, as ngspice decides it).
     pub optional_node: Option<&'static str>,
+    /// Whether there may be any number of nodes after `nodes`: every word up to
+    /// the model name, which is the last one before the parameters.
+    pub open_nodes: bool,
     /// What the netlist calls each referenced element name, in order.
     pub refs: &'static [&'static str],
     /// Whether a model name follows the nodes and references.
@@ -46,6 +49,7 @@ const fn simple(nodes: &'static [&'static str], value: &'static [&'static str]) 
     Layout {
         nodes,
         optional_node: None,
+        open_nodes: false,
         refs: &[],
         model: false,
         value_or_model: false,
@@ -64,6 +68,7 @@ const fn with_model(
     Layout {
         nodes,
         optional_node: None,
+        open_nodes: false,
         refs,
         model: true,
         value_or_model: false,
@@ -154,6 +159,11 @@ pub fn layout(letter: char) -> Option<Layout> {
         't' => simple(PORTS, &[]),
         'o' => with_model(PORTS, &[], &[]),
         'u' => with_model(&["node", "node", "reference node"], &[], &[]),
+        // Nxxx nodes... model [parameter=value ...]: a Verilog-A module.
+        'n' => Layout {
+            open_nodes: true,
+            ..with_model(&["node"], &[], &[])
+        },
         _ => return None,
     })
 }

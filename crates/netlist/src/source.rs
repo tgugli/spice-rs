@@ -12,12 +12,15 @@
 //! is in. Only the netlist itself has a title line, and only it can have
 //! `.end`.
 //!
+//! `.hdl file` names a Verilog-A file, found the same way, which is not read
+//! here.
+//!
 //! Every statement keeps its line. The netlist's own lines are numbered from
 //! 1 and an included file's lines continue after everything read before it,
 //! so one number says which file and line a statement is from (see
 //! [`Included`]).
 
-use crate::{err, ParseError};
+use crate::{err, ParseError, VerilogA};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -80,7 +83,8 @@ impl Statement {
 fn without_comment(line: &str) -> &str {
     let first = line.split_whitespace().next().unwrap_or_default();
     // A path can hold `//`.
-    let slashes = !is_include(&first.to_ascii_lowercase()) && !first.eq_ignore_ascii_case(".lib");
+    let first = first.to_ascii_lowercase();
+    let slashes = !is_include(&first) && !matches!(first.as_str(), ".lib" | ".hdl");
     let mut quote = None;
     let mut before = ' ';
     for (i, c) in line.char_indices() {
@@ -167,6 +171,8 @@ fn arguments(st: &Statement) -> Result<Vec<String>, ParseError> {
 /// Reads a netlist and every file it pulls in.
 pub(crate) struct Loader {
     pub files: Vec<Included>,
+    /// The Verilog-A files, each once.
+    pub verilog_a: Vec<VerilogA>,
     /// The number the next file's first line gets.
     next_line: usize,
     /// The files being read, each with the section taken from it.
@@ -177,6 +183,7 @@ impl Loader {
     pub fn new() -> Loader {
         Loader {
             files: Vec::new(),
+            verilog_a: Vec::new(),
             next_line: 1,
             open: Vec::new(),
         }
@@ -209,7 +216,8 @@ impl Loader {
         Ok((title, out))
     }
 
-    /// Append `statements` to `out`, replacing each `.include` and `.lib`.
+    /// Append `statements` to `out`, replacing each `.include` and `.lib`, and
+    /// taking each `.hdl`.
     fn expand(
         &mut self,
         statements: Vec<Statement>,
@@ -223,7 +231,7 @@ impl Loader {
             }
             let keyword = st.keyword();
             let section = match keyword.as_str() {
-                k if is_include(k) => match &arguments(&st)?[..] {
+                k if is_include(k) || k == ".hdl" => match &arguments(&st)?[..] {
                     [_] => None,
                     other => {
                         let n = other.len();
@@ -253,7 +261,18 @@ impl Loader {
                     format!("{keyword}: a netlist given as text can't read files"),
                 );
             };
-            self.file(&dir.join(file), section, st.line, out)?;
+            let path = dir.join(file);
+            if keyword != ".hdl" {
+                self.file(&path, section, st.line, out)?;
+            } else if !path.is_file() {
+                return err(st.line, format!(".hdl: no file {}", path.display()));
+            } else {
+                let same = |v: &VerilogA| canonical(&v.path) == canonical(&path);
+                if !self.verilog_a.iter().any(same) {
+                    let line = st.line;
+                    self.verilog_a.push(VerilogA { path, line });
+                }
+            }
         }
         Ok(())
     }

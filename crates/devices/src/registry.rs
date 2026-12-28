@@ -7,7 +7,8 @@
 
 use crate::{
     behavioral, bjt, capacitor, cccs, ccvs, cswitch, diode, inductor, isource, jfet, ltra, mosfet,
-    mutual, resistor, tline, urc, vccs, vcvs, vsource, vswitch, Build, Device, DeviceError,
+    mutual, resistor, tline, urc, vccs, vcvs, verilog_a, vsource, vswitch, Build, Device,
+    DeviceError,
 };
 use spice_netlist::{Element, Model};
 
@@ -40,6 +41,7 @@ pub fn builder(letter: char) -> Option<Builder> {
         't' => tline::build,
         'o' => ltra::build,
         'u' => urc::build,
+        'n' => verilog_a::build,
         _ => return None,
     })
 }
@@ -76,7 +78,15 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
     }
 }
 
-/// Check `.model` `name`.
+/// Check `.model` `name` of the netlist that `b` is for.
+pub fn check(name: &str, m: &Model, b: &Build) -> Result<(), DeviceError> {
+    if !b.netlist.verilog_a.is_empty() && b.modules()?.is_module(&m.kind) {
+        return verilog_a::model(name, m, b).map(|_| ());
+    }
+    check_model(name, m)
+}
+
+/// Check `.model` `name`, of a built-in type.
 pub fn check_model(name: &str, m: &Model) -> Result<(), DeviceError> {
     match model_check(&m.kind) {
         Some(check) => check(name, m),
