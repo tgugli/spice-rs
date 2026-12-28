@@ -19,6 +19,7 @@
 use crate::circuit::Circuit;
 use crate::{dc_newton, dc_start, Options, SimError};
 use spice_devices::Lin;
+use spice_timing::{self as timing, Counter};
 
 /// The conductance the first gmin step is one factor below, S.
 const GMIN_START: f64 = 1e-2;
@@ -127,6 +128,7 @@ fn gmin_stepping(c: &Circuit, lin: &[Lin], max_iterations: usize, solve: &Solve)
             g: gmin,
         }));
         let mut p = good.clone();
+        timing::count(Counter::GminSteps, 1);
         match solve(&stamps, &mut p) {
             Some(iterations) => {
                 good = p;
@@ -183,6 +185,7 @@ fn source_stepping(
     for _ in 0..MAX_STEPS {
         let scale = f64::min(done + raise, 1.0);
         let mut p = good.clone();
+        timing::count(Counter::SourceSteps, 1);
         match solve(&scale_sources(lin, scale), &mut p) {
             Some(_) if scale == 1.0 => return Some(p),
             Some(iterations) => {
@@ -274,7 +277,12 @@ mod tests {
         // Twelve iterations aren't enough from scratch, but are for each step.
         let want = op(SCHMITT, 100, false, false).unwrap();
         for (gmin, source) in [(true, false), (false, true), (true, true)] {
+            timing::start();
             let got = op(SCHMITT, 12, gmin, source).unwrap();
+            let work = timing::stop().unwrap().total;
+            // (Gmin stepping goes first, and is enough.)
+            assert_eq!(work.count(Counter::GminSteps) > 0, gmin);
+            assert_eq!(work.count(Counter::SourceSteps) > 0, source && !gmin);
             assert!(
                 (got - want).abs() < 1e-9,
                 "{gmin} {source}: {got} vs {want}"

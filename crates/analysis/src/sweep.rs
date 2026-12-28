@@ -28,6 +28,7 @@ use crate::circuit::Circuit;
 use crate::{dc_newton, initial, op_point, DcSweep, Options, SimError};
 use spice_devices::{DcMode, ZERO_CELSIUS};
 use spice_netlist::{Netlist, OptionValue, SWEEP_TEMPERATURE};
+use spice_timing::{self as timing, Counter};
 
 /// What a sweep changes: an element, by its index in the netlist, or the
 /// temperature.
@@ -142,6 +143,7 @@ pub(crate) fn run(
         // The previous point's solution and evaluation points.
         let mut previous: Option<(Vec<f64>, Vec<f64>)> = None;
         for &value in &values {
+            timing::count(Counter::SweepPoints, 1);
             target.set(&mut at_value, value);
             let c = Circuit::compile(&at_value)?;
             let mut x = Vec::new();

@@ -19,6 +19,9 @@
 //! time is counted twice and the phases add up to the total. What nothing
 //! claims goes to [`Phase::Other`], where it can be seen.
 //!
+//! [`stop_clock`] goes on counting work without timing it, which costs next
+//! to nothing: it is what every `spice-rs` run does, for [`Report::counts`].
+//!
 //! With recording off, which is the default, each call only tests a flag.
 //! With it on, each `enter` reads the clock twice, so the phases are entered
 //! once per loop over the devices or per matrix operation, never per device
@@ -69,6 +72,12 @@ pub enum Phase {
 /// A count of work done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Counter {
+    /// Points of a DC sweep.
+    SweepPoints,
+    /// Steps of gmin stepping, failed ones included.
+    GminSteps,
+    /// Steps of source stepping, failed ones included.
+    SourceSteps,
     /// Newton-Raphson iterations at DC.
     DcIterations,
     /// Newton-Raphson iterations in transient steps.
@@ -213,6 +222,9 @@ impl Recorder {
 
     /// Charge the time since the last call to the current phase.
     fn charge(&mut self) {
+        if !CLOCK.get() {
+            return;
+        }
         let now = Instant::now();
         let time = now - self.since;
         self.since = now;
@@ -227,7 +239,9 @@ impl Recorder {
 }
 
 thread_local! {
+    /// Whether work is counted, and whether time is taken too.
     static ON: Cell<bool> = const { Cell::new(false) };
+    static CLOCK: Cell<bool> = const { Cell::new(false) };
     static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
 }
 
@@ -251,6 +265,12 @@ pub fn start() {
         outside: Tally::default(),
     }));
     ON.set(true);
+    CLOCK.set(true);
+}
+
+/// Go on counting work, but not time. Call it outside every phase.
+pub fn stop_clock() {
+    CLOCK.set(false);
 }
 
 /// Stop recording on this thread: what it recorded, or `None` if it wasn't.
@@ -258,6 +278,7 @@ pub fn stop() -> Option<Report> {
     ON.set(false);
     let mut r = RECORDER.take()?;
     r.charge();
+    CLOCK.set(false);
     let mut total = r.outside;
     for (_, tally) in &r.analyses {
         total.add(tally);
@@ -276,7 +297,7 @@ pub struct InPhase(Option<Phase>);
 #[inline]
 pub fn enter(phase: Phase) -> InPhase {
     let mut before = None;
-    if ON.get() {
+    if CLOCK.get() {
         with(|r| {
             r.charge();
             before = Some(std::mem::replace(&mut r.phase, phase));
@@ -305,7 +326,7 @@ pub struct InNewton(InPhase);
 /// in whichever phase, as a Newton-Raphson solve's. (They don't nest.)
 pub fn newton() -> InNewton {
     let phase = enter(Phase::Newton);
-    if ON.get() {
+    if CLOCK.get() {
         with(|r| r.in_newton = true);
     }
     InNewton(phase)
@@ -415,6 +436,9 @@ const WORK: &[(&str, Count)] = &[
         t.count(Counter::StepsUnconverged)
     }),
     ("  redone, switching", |t| t.count(Counter::StepsSwitching)),
+    ("DC sweep points", |t| t.count(Counter::SweepPoints)),
+    ("Gmin steps", |t| t.count(Counter::GminSteps)),
+    ("Source steps", |t| t.count(Counter::SourceSteps)),
     ("Newton iterations, DC", |t| t.count(Counter::DcIterations)),
     ("Newton iterations, tran", |t| {
         t.count(Counter::TranIterations)
@@ -435,6 +459,66 @@ const WORK: &[(&str, Count)] = &[
 
 const LABEL: usize = 26;
 const COLUMN: usize = 12;
+
+/// `n` of `what`, a plural in `s`: "1 step", "2 steps".
+fn number(n: u64, what: &str) -> String {
+    let what = match n {
+        1 => what.strip_suffix('s').unwrap_or(what),
+        _ => what,
+    };
+    format!("{n} {what}")
+}
+
+impl Tally {
+    /// The work at DC, and in a transient's steps if there are any.
+    fn work(&self) -> String {
+        let some = |counter, what| match self.count(counter) {
+            0 => None,
+            n => Some(number(n, what)),
+        };
+        let mut parts: Vec<String> = [
+            some(Counter::SweepPoints, "sweep points"),
+            some(Counter::GminSteps, "gmin steps"),
+            some(Counter::SourceSteps, "source steps"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        parts.push(number(
+            self.count(Counter::DcIterations),
+            "Newton iterations",
+        ));
+        let dc = parts.join(", ");
+        if self.count(Counter::TranIterations) == 0 {
+            return dc;
+        }
+        let mut steps = number(self.steps_kept(), "time steps");
+        let redone: Vec<String> = [
+            (Counter::StepsInaccurate, "inaccurate"),
+            (Counter::StepsUnconverged, "unconverged"),
+            (Counter::StepsSwitching, "switching"),
+        ]
+        .into_iter()
+        .filter(|&(counter, _)| self.count(counter) > 0)
+        .map(|(counter, why)| format!("{} {why}", self.count(counter)))
+        .collect();
+        if !redone.is_empty() {
+            steps += &format!(" (redone: {})", redone.join(", "));
+        }
+        let iterations = number(self.count(Counter::TranIterations), "Newton iterations");
+        format!("{steps}, {iterations}; DC start: {dc}")
+    }
+}
+
+impl Report {
+    /// The steps and iterations each analysis took, a line for each.
+    pub fn counts(&self) -> String {
+        self.analyses
+            .iter()
+            .map(|(name, t)| format!("{name}: {}\n", t.work()))
+            .collect()
+    }
+}
 
 impl fmt::Display for Report {
     /// The times, then the work. There is a column for each analysis if there
@@ -594,6 +678,46 @@ mod tests {
         assert_eq!(systems, [(".op", 2), (".tran", 4)]);
         assert_eq!(report.total.count(Counter::Systems), 7);
         assert_eq!(report.total.size(Size::Equations), 4);
+    }
+
+    #[test]
+    fn without_the_clock_only_work_is_recorded() {
+        start();
+        stop_clock();
+        {
+            let _a = analysis(".op");
+            let _n = newton();
+            count(Counter::DcIterations, 1);
+            sleep(TICK);
+        }
+        let report = stop().unwrap();
+        assert_eq!(report.total.total(), Duration::ZERO);
+        assert_eq!(report.counts(), ".op: 1 Newton iteration\n");
+    }
+
+    #[test]
+    fn counts_have_a_line_for_each_analysis() {
+        start();
+        {
+            let _a = analysis(".dc");
+            count(Counter::SweepPoints, 11);
+            count(Counter::GminSteps, 5);
+            count(Counter::DcIterations, 40);
+        }
+        {
+            let _a = analysis(".tran");
+            count(Counter::DcIterations, 9);
+            count(Counter::StepsTried, 100);
+            count(Counter::StepsInaccurate, 7);
+            count(Counter::StepsSwitching, 1);
+            count(Counter::TranIterations, 300);
+        }
+        assert_eq!(
+            stop().unwrap().counts(),
+            ".dc: 11 sweep points, 5 gmin steps, 40 Newton iterations\n\
+             .tran: 92 time steps (redone: 7 inaccurate, 1 switching), 300 Newton iterations; \
+             DC start: 9 Newton iterations\n"
+        );
     }
 
     #[test]
