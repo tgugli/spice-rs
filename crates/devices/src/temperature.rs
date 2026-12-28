@@ -171,14 +171,12 @@ impl Temps {
         if d.cj == 0.0 || self.nominal() {
             return Ok(d);
         }
-        Ok(Depletion {
-            vj: self.positive(&format!("{name}'s potential"), self.potential(d.vj))?,
-            cj: self.positive(
-                &format!("{name}'s capacitance"),
-                d.cj * self.capacitance_growth(d.vj, d.m),
-            )?,
-            ..d
-        })
+        let vj = self.positive(&format!("{name}'s potential"), self.potential(d.vj))?;
+        let cj = self.positive(
+            &format!("{name}'s capacitance"),
+            d.cj * self.capacitance_growth(d.vj, d.m),
+        )?;
+        Ok(Depletion::new(cj, vj, d.m, d.fc))
     }
 }
 
@@ -194,12 +192,7 @@ mod tests {
     }
 
     fn junction() -> Depletion {
-        Depletion {
-            cj: 2e-12,
-            vj: 0.7,
-            m: 0.4,
-            fc: 0.5,
-        }
+        Depletion::new(2e-12, 0.7, 0.4, 0.5)
     }
 
     #[test]
@@ -221,10 +214,7 @@ mod tests {
         let hot = temps(527.0, 27.0);
         let e = hot.depletion("j", junction()).unwrap_err();
         assert!(e.starts_with("j's potential is "), "{e}");
-        let none = Depletion {
-            cj: 0.0,
-            ..junction()
-        };
+        let none = Depletion::new(0.0, 0.7, 0.4, 0.5);
         assert_eq!(hot.depletion("j", none), Ok(none));
     }
 

@@ -354,9 +354,8 @@ impl<'a> Stepper<'a> {
     /// short.
     fn solve(&mut self, step: Step, hits: bool) -> Result<Option<Trial>, SimError> {
         let c = self.c;
-        for (h, r) in self.now.hist.iter_mut().zip(&self.now.ringing) {
-            r.correct(step.method, step.h, h);
-        }
+        let State { ringing, hist, .. } = &mut self.now;
+        ringing.correct(step.method, step.h, hist);
         let hist = &self.now.hist;
         let mut x = self.now.x.clone();
         if let Some([p0, p1]) = self.segment.last_two() {
@@ -465,7 +464,8 @@ impl<'a> Stepper<'a> {
             self.healing = false;
         } else {
             self.segment.push(&self.now);
-            self.segment.track_ringing(&mut self.now);
+            let known = self.control.differences();
+            self.segment.track_ringing(&mut self.now, &c.states, known);
         }
         Ok(())
     }

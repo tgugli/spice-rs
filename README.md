@@ -83,9 +83,9 @@ vntol=1e-10 abstol=1e-13 trtol=1`, where its voltages are about as accurate:
 
 | Circuit | ngspice | `--engine fast` | default |
 |---|---|---|---|
-| 200 inverters with wires, level 1, 0.3 ns | 0.73 | 0.54 | 2.12 |
-| The same with BSIM4 | 1.41 | 0.86 | 3.70 |
-| 2,000 inverters with wires, level 1, 0.04 ns | 1.46 | 2.04 | 7.29 |
+| 200 inverters with wires, level 1, 0.3 ns | 0.68 | 0.48 | 2.12 |
+| The same with BSIM4 | 1.38 | 0.66 | 3.64 |
+| 2,000 inverters with wires, level 1, 0.04 ns | 1.49 | 1.93 | 7.47 |
 
 The last one is slower because its steps are kept short enough to draw straight
 lines between the points: it writes 853 of them, and ngspice 235.

@@ -1,35 +1,36 @@
-//! What a transistor's model gave at the last voltages it was asked about.
+//! What a device's model gave at the last voltages it was asked about.
 
 use std::cell::{Cell, RefCell};
 
-/// The bits of `vgs`, `vds` and `vbs`, and what the model gave there.
-type Evaluated<T> = Option<([u64; 3], T)>;
+/// The bits of the voltages, and what the model gave there.
+type Evaluated<T, const N: usize> = Option<([u64; N], T)>;
 
-/// What a model gave at the last two voltages it was asked about.
+/// What a model of `N` voltages gave at the last two sets of them it was asked
+/// about.
 ///
 /// A Newton iteration works at two: it linearizes at one and checks the
 /// equations at the next, where the iteration after it linearizes. The step
 /// limiting goes back to the first, and the truncation error and the accepted
 /// step ask for the second again. A model depends on nothing but the
 /// voltages, so the answer is the same to the bit.
-pub(crate) struct Recent<T> {
+pub(crate) struct Recent<T, const N: usize = 3> {
     /// How far a voltage may be from one it was asked about, V, to be answered
     /// with the tangent there. 0 is not at all.
     within: Cell<f64>,
-    seen: [RefCell<Evaluated<T>>; 2],
+    seen: [RefCell<Evaluated<T, N>>; 2],
     /// Which of `seen` was asked about last.
     newer: Cell<usize>,
 }
 
 /// What a model gave at one bias, with its derivatives.
-pub(crate) trait Tangent: Sized {
+pub(crate) trait Tangent<const N: usize = 3>: Sized {
     /// The tangent at the voltages `from`, where this is from, followed to `to`
     /// close by. `None` if other equations hold there.
-    fn follow(&self, from: [f64; 3], to: [f64; 3]) -> Option<Self>;
+    fn follow(&self, from: [f64; N], to: [f64; N]) -> Option<Self>;
 }
 
-impl<T> Default for Recent<T> {
-    fn default() -> Recent<T> {
+impl<T, const N: usize> Default for Recent<T, N> {
+    fn default() -> Recent<T, N> {
         Recent {
             within: Cell::new(0.0),
             seen: [RefCell::new(None), RefCell::new(None)],
@@ -38,7 +39,7 @@ impl<T> Default for Recent<T> {
     }
 }
 
-impl<T: Tangent> Recent<T> {
+impl<T: Tangent<N>, const N: usize> Recent<T, N> {
     /// From here on, answer for a voltage up to `volts` from one of the last
     /// two that were evaluated with the tangent there. That is off by about
     /// `(volts / vt)^2 / 2` of a junction's current. 0 turns it off.
@@ -51,9 +52,9 @@ impl<T: Tangent> Recent<T> {
     #[inline]
     pub fn at<R>(
         &self,
-        v: [f64; 3],
+        v: [f64; N],
         enough: impl Fn(&T) -> bool,
-        eval: impl FnOnce([f64; 3]) -> T,
+        eval: impl FnOnce([f64; N]) -> T,
         then: impl FnOnce(&T) -> R,
     ) -> R {
         // To the bit: 0 and -0, which are equal, can give different signs.
@@ -69,7 +70,7 @@ impl<T: Tangent> Recent<T> {
                 if let Some((at, t)) = &*seen.borrow() {
                     let from = at.map(f64::from_bits);
                     let near = |k: usize| (from[k] - v[k]).abs() <= within;
-                    if enough(t) && (0..3).all(near) {
+                    if enough(t) && (0..N).all(near) {
                         if let Some(t) = t.follow(from, v) {
                             return then(&t);
                         }

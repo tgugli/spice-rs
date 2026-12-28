@@ -2,12 +2,12 @@
 //! place where a signal may have a corner or jump, which no error estimate
 //! may look across.
 
-use super::control::divided_differences;
+use super::control::divided_difference;
 use super::output::Samples;
-use super::ringing::{Middle, Ringing};
+use super::ringing::{Middle, Rings};
 use crate::circuit::Circuit;
 use crate::past::Logs;
-use spice_devices::History;
+use spice_devices::{History, Quantity};
 
 /// The state of the run at an accepted time point.
 #[derive(Clone)]
@@ -21,8 +21,8 @@ pub(super) struct State {
     pub(super) peak: Vec<f64>,
     /// The largest magnitude so far of each state variable.
     pub(super) state_peak: Vec<f64>,
-    /// How each state variable rings. Empty if the circuit can't.
-    pub(super) ringing: Vec<Ringing>,
+    /// How each state variable rings.
+    pub(super) ringing: Rings,
 }
 
 impl State {
@@ -42,7 +42,7 @@ impl State {
             t: 0.0,
             peak: vec![0.0; x.len()],
             state_peak: vec![0.0; hist.len()],
-            ringing: vec![Ringing::default(); if c.may_ring { hist.len() } else { 0 }],
+            ringing: Rings::new(if c.may_ring { hist.len() } else { 0 }),
             x,
             hist,
         };
@@ -123,10 +123,17 @@ impl Segment {
 
     /// Add the accepted point `now`.
     pub(super) fn push(&mut self, now: &State) {
-        self.points.push(now.point());
-        if self.points.len() > KEPT {
-            self.points.remove(0);
+        if self.points.len() < KEPT {
+            self.points.push(now.point());
+            return;
         }
+        // (The oldest one's memory serves again.)
+        self.points.rotate_left(1);
+        let last = &mut self.points[KEPT - 1];
+        last.t = now.t;
+        last.x.clone_from(&now.x);
+        last.y.clear();
+        last.y.extend(now.hist.iter().map(|h| h.y));
     }
 
     /// Forget every point after the first, in `samples` and `logs` too, and
@@ -140,19 +147,27 @@ impl Segment {
     }
 
     /// Take the segment's last four points into how each state rings, once
-    /// there are four.
-    pub(super) fn track_ringing(&self, now: &mut State) {
+    /// there are four. `known` has the divided differences of those of the
+    /// `states` that are tracked, if they are known.
+    pub(super) fn track_ringing(&self, now: &mut State, states: &[Quantity], known: &[f64]) {
         let [a, b, c, d] = &self.points[..] else {
             return;
         };
         if now.ringing.is_empty() {
             return;
         }
-        let differences = divided_differences([d.t, c.t, b.t, a.t], [&d.y, &c.y, &b.y, &a.y]);
+        let t = [d.t, c.t, b.t, a.t];
         let middle = Middle::new(c.t - b.t);
-        for (j, (r, difference)) in now.ringing.iter_mut().zip(differences).enumerate() {
-            r.add(&middle, c.y[j] - b.y[j], difference, now.state_peak[j]);
-        }
+        let peak = &now.state_peak;
+        let change = |j: usize| {
+            let difference = match known.get(j) {
+                _ if states[j] == Quantity::Kept => return None,
+                Some(&d) if states[j].is_tracked() => d,
+                _ => divided_difference(&t, &[d.y[j], c.y[j], b.y[j], a.y[j]]),
+            };
+            Some((c.y[j] - b.y[j], difference, peak[j]))
+        };
+        now.ringing.add(&middle, change, &mut now.hist);
     }
 
     /// How many points it has, at most [`KEPT`].

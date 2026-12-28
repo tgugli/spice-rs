@@ -147,12 +147,7 @@ impl Card {
         let part = |c: f64, grading: f64| {
             temps.depletion(
                 "the bulk junction",
-                Depletion {
-                    cj: c * m,
-                    vj: self.pb,
-                    m: grading,
-                    fc: self.fc,
-                },
+                Depletion::new(c * m, self.pb, grading, self.fc),
             )
         };
         let bulk = |given: Option<f64>, area: f64, perimeter: f64| {
@@ -185,6 +180,7 @@ impl Card {
         let [cgso, cgdo, cgbo] = self.overlap;
         Ok(Parts {
             recent: Recent::default(),
+            recent_stored: Recent::default(),
             vt: temps.vt(),
             rd: resistance(self.rd, x.nrd),
             rs: resistance(self.rs, x.nrs),

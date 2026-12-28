@@ -247,12 +247,7 @@ impl JfetModel {
     /// The depletion charge of a gate junction with zero-bias capacitance
     /// `cj`.
     fn depletion(&self, cj: f64) -> Depletion {
-        Depletion {
-            cj,
-            vj: self.pb,
-            m: 0.5,
-            fc: self.fc,
-        }
+        Depletion::new(cj, self.pb, 0.5, self.fc)
     }
 }
 

@@ -80,3 +80,29 @@ fn a_rectifier_and_an_amplifier() {
         1e-3,
     );
 }
+
+/// MOSFETs whose gate and bulk charges, and NPN and PNP transistors whose
+/// junction and substrate charges, are kept from one evaluation to the next.
+#[test]
+fn transistors_that_store_charge() {
+    let caps = "TOX=4n CGSO=0.3n CGDO=0.3n CGBO=0.1n CJ=1m CJSW=0.2n PB=0.8";
+    let models = MODELS.replace("LAMBDA=0.1", &format!("LAMBDA=0.1 {caps}"));
+    let mut body = format!("{models}VDD d 0 1.8\nVIN w0 0 PULSE(0 1.8 20p 50p 50p 0.5n 1n)\n");
+    let area = "AD=0.9p AS=0.9p PD=4.9u PS=4.9u";
+    for k in 0..4 {
+        let n = k + 1;
+        body += &format!(
+            "MP{k} o{n} w{k} d d pm L=0.18u W=2u {area}\nMN{k} o{n} w{k} 0 0 nm L=0.18u W=1u \
+             {area}\nR{k} o{n} w{n} 50\nC{k} w{n} 0 5f\n"
+        );
+    }
+    check(&format!("{body}.tran 5p 2n"), 1e-3);
+    check(
+        "VCC c 0 5\nV1 in 0 SIN(0 0.5 1meg)\nR1 in b 10k\nR2 c b 20k\nR3 b 0 10k\n\
+         Q1 q b e qn\nR4 c q 1k\nR5 e 0 500\nQ2 0 q f qp\nR6 c f 1k\n\
+         .model qn NPN(IS=1e-15 BF=100 VAF=50 RB=50 CJE=2p CJC=1p CJS=1p TF=0.3n PTF=20)\n\
+         .model qp PNP(IS=1e-15 BF=50 VAF=30 RC=5 CJE=2p CJC=1p CJS=1p TF=0.5n TR=2n)\n\
+         .tran 10n 3u",
+        1e-3,
+    );
+}
