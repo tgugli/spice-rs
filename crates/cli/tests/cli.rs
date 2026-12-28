@@ -342,6 +342,16 @@ fn block_solver_matches_the_golden_data() {
     }
 }
 
+/// And with the fast engine, which only transient runs use.
+#[test]
+fn fast_engine_matches_the_golden_data() {
+    let runs = DC_TRAN_AND_AC.iter().filter(|n| n.contains("tran"));
+    assert!(runs.clone().count() > 5);
+    for name in runs {
+        check_against_golden(name, &["--engine", "fast"]);
+    }
+}
+
 fn check_against_golden(name: &str, options: &[&str]) {
     let out = run_netlist(name, options);
     assert!(

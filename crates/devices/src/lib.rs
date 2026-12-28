@@ -67,7 +67,7 @@ pub mod vswitch;
 pub use constants::{thermal_voltage, BOLTZMANN, CHARGE, GMIN, T_NOMINAL};
 pub use device::{
     Ac, Bind, Build, Corner, Dc, DcMode, Delayed, Device, History, Method, Nonlinear, Past,
-    Quantity, Reactive, Step, Tran, Unknowns,
+    Quantity, Reactive, Step, Tran, Unknowns, SETTLED,
 };
 pub use diode::Diode;
 pub use temperature::{Temps, ZERO_CELSIUS};

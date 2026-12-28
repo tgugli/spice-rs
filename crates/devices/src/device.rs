@@ -546,6 +546,11 @@ pub trait Device {
         out: &mut Vec<Lin>,
     ) -> Result<(), DeviceError>;
 
+    /// Whether [`Device::tran_linear`] gives the same stamps at every step.
+    fn steady(&self) -> bool {
+        false
+    }
+
     /// The device's transient state; `None` for a memoryless device.
     fn reactive(&self) -> Option<&dyn Reactive>;
 
@@ -657,6 +662,15 @@ impl<'a> Past<'a> {
     }
 }
 
+/// How far a junction's voltage may be from where it was linearized, V, for the
+/// solution to stand. The next iteration would change its current by
+/// `(SETTLED / vt)^2 / 2` of it, 1e-7, and move the voltage by 2e-9 V.
+pub const SETTLED: f64 = 1e-5;
+/// The same for a quantity that isn't known to be a junction's voltage, relative
+/// and in its own unit.
+const SAME_REL: f64 = 1e-9;
+const SAME_ABS: f64 = 1e-13;
+
 /// The nonlinear part of a device.
 ///
 /// Newton-Raphson evaluates it at its own evaluation points (junction
@@ -690,6 +704,35 @@ pub trait Nonlinear {
     /// requires (SPICE's `pnjlim` and the like). Returns whether any point
     /// was limited: an iteration that limits has not converged.
     fn limit(&self, x: &[f64], eval: &mut [f64]) -> bool;
+
+    /// Whether the linearization at the evaluation points `at` is still good at
+    /// `now`. A junction may be up to [`SETTLED`] away. By default, no point may
+    /// move by more than rounding.
+    fn settled(&self, at: &[f64], now: &[f64]) -> bool {
+        at.iter()
+            .zip(now)
+            .all(|(a, b)| (a - b).abs() <= SAME_REL * a.abs().max(b.abs()) + SAME_ABS)
+    }
+
+    /// For an iteration that ends when no device moves: whether the new iterate
+    /// `x` is so far from the evaluation points `eval` that the device has to be
+    /// linearized again (see [`Nonlinear::settled`]). If so, this sets the next
+    /// ones as [`Nonlinear::limit`] does; if not, `eval` stays where the device
+    /// is linearized.
+    fn moves(&self, x: &[f64], eval: &mut [f64]) -> bool {
+        let old = eval.to_vec();
+        if self.limit(x, eval) || !self.settled(&old, eval) {
+            return true;
+        }
+        eval.copy_from_slice(&old);
+        false
+    }
+
+    /// From here on, let the device answer for a bias up to `volts` from one
+    /// where it was evaluated with the tangent there; 0 turns that off again.
+    /// A device that is quick to evaluate, or doesn't keep what it was
+    /// evaluated to, ignores it.
+    fn allow_tangents(&self, _volts: f64) {}
 
     /// Stamp the nonlinear part linearized at evaluation points `eval`, so
     /// that its stamped currents are exact there and tangent.

@@ -82,6 +82,7 @@ use crate::device::{voltage, Branch, Depletion, Extras};
 use crate::limiting::pnjlim;
 use crate::series::{self, Lead};
 use crate::temperature::{kelvin, Temps};
+use crate::SETTLED;
 use crate::{
     ac, noise, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node,
     NoiseSource, Nonlinear, Quantity, Reactive, Step, Tran, Unknowns, GMIN,
@@ -643,6 +644,18 @@ impl Nonlinear for DiodeDevice {
         let (next, limited) = self.model.limit(self.vj(x), eval[0]);
         eval[0] = next;
         limited
+    }
+
+    fn settled(&self, at: &[f64], now: &[f64]) -> bool {
+        (at[0] - now[0]).abs() <= SETTLED
+    }
+
+    fn moves(&self, x: &[f64], eval: &mut [f64]) -> bool {
+        let moves = !self.settled(eval, &[self.vj(x)]);
+        if moves {
+            self.limit(x, eval);
+        }
+        moves
     }
 
     fn load(&self, sys: &mut System, eval: &[f64]) {

@@ -284,6 +284,25 @@ pub struct Options {
     /// The linear solver. The default suits most circuits; the block solver
     /// is faster on large meshes and supply grids.
     pub solver: LinearSolver,
+    /// How transient steps are solved.
+    pub engine: Engine,
+}
+
+/// How the time points of a transient run are solved. (Everything else is
+/// always checked.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Engine {
+    /// Every solution is refined, its error is bounded, and the devices'
+    /// currents are evaluated at it to see that they balance. An answer that
+    /// can't be vouched for is refused.
+    #[default]
+    Checked,
+    /// Every system is solved once, and the iteration ends when no device is
+    /// far from where it was linearized, much as in ngspice. Faster, and as
+    /// accurate for most circuits, but an ill-conditioned one can give a wrong
+    /// answer without an error. A time point it can't solve is left to
+    /// [`Engine::Checked`].
+    Fast,
 }
 
 /// A transient integration method, as `.options method=` names it.
@@ -319,6 +338,7 @@ impl Default for Options {
             max_order: 2,
             vrefmin: 0.5,
             solver: LinearSolver::Sparse,
+            engine: Engine::Checked,
         }
     }
 }

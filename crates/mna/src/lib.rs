@@ -49,7 +49,10 @@
 mod block;
 mod extended;
 pub mod pencil;
+mod quick;
 mod sweep;
+
+pub use quick::{End, Entry, Fixed, Quick, Row};
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
@@ -1564,50 +1567,80 @@ impl<T: Scalar> SparseLu<T> {
         timing::size(Size::FactorEntries, l + u);
         let mut x = vec![T::default(); n];
         for j in 0..n {
-            let c = self.col_perm[j];
-            let mut colmax = 0.0_f64;
-            for k in a.col_ptr[c]..a.col_ptr[c + 1] {
-                let v = a.val[k];
-                colmax = larger(colmax, v.to_f64().abs());
-                x[a.row_idx[k]] = v;
-            }
-            for p in self.u_ptr[j]..self.u_ptr[j + 1] {
-                let k = self.u_step[p];
-                let pk = self.pivot_row[k];
-                let xk = x[pk];
-                self.u_val[p] = xk;
-                // This changes `x[pk]` too, which nothing reads again.
-                let l = self.cand_ptr[k]..self.cand_ptr[k + 1];
-                for (&r, &v) in self.cand[l.clone()].iter().zip(&self.l_val[l]) {
-                    x[r] -= v * xk;
-                }
-            }
-            let range = self.cand_ptr[j]..self.cand_ptr[j + 1];
-            let cand = &self.cand[range.clone()];
-            let floor = SINGULAR_PIVOT * T::EPSILON * colmax;
-            let pr = self.pivot_row[j];
-            if choose_pivot(cand, &x, &self.row_place, j, floor).map(|p| cand[p]) != Some(pr) {
+            if !self.refactor_column(a, j, &mut x)? {
                 return Ok(false);
             }
-            let d = x[pr];
-            if !(d.to_f64().abs() > 0.0 && d.to_f64().abs() > floor) {
-                return Err(SolveError::Singular { index: c });
+        }
+        if self.sweeps.is_none() {
+            self.sweeps = self.sweeps();
+        }
+        Ok(true)
+    }
+
+    /// Step `j` of [`SparseLu::refactor`]. `x` is zero before and after.
+    #[inline(always)]
+    fn refactor_column(&mut self, a: &Csc<T>, j: usize, x: &mut [T]) -> Result<bool, SolveError> {
+        let c = self.col_perm[j];
+        let mut colmax = 0.0_f64;
+        for k in a.col_ptr[c]..a.col_ptr[c + 1] {
+            let v = a.val[k];
+            colmax = larger(colmax, v.to_f64().abs());
+            x[a.row_idx[k]] = v;
+        }
+        for p in self.u_ptr[j]..self.u_ptr[j + 1] {
+            let k = self.u_step[p];
+            let pk = self.pivot_row[k];
+            let xk = x[pk];
+            self.u_val[p] = xk;
+            // This changes `x[pk]` too, which nothing reads again.
+            let l = self.cand_ptr[k]..self.cand_ptr[k + 1];
+            for (&r, &v) in self.cand[l.clone()].iter().zip(&self.l_val[l]) {
+                x[r] -= v * xk;
             }
-            self.u_diag[j] = d;
-            for (&r, l) in cand.iter().zip(&mut self.l_val[range]) {
-                *l = if r == pr { T::from(1.0) } else { x[r] / d };
+        }
+        let range = self.cand_ptr[j]..self.cand_ptr[j + 1];
+        let cand = &self.cand[range.clone()];
+        let floor = SINGULAR_PIVOT * T::EPSILON * colmax;
+        let pr = self.pivot_row[j];
+        if choose_pivot(cand, x, &self.row_place, j, floor).map(|p| cand[p]) != Some(pr) {
+            return Ok(false);
+        }
+        let d = x[pr];
+        if !(d.to_f64().abs() > 0.0 && d.to_f64().abs() > floor) {
+            return Err(SolveError::Singular { index: c });
+        }
+        self.u_diag[j] = d;
+        for (&r, l) in cand.iter().zip(&mut self.l_val[range]) {
+            *l = if r == pr { T::from(1.0) } else { x[r] / d };
+        }
+        // Clear every row this column touched: its own entries and everything
+        // its updates reached are its candidates or rows already pivoted (the
+        // pivots of its updates).
+        for p in self.u_ptr[j]..self.u_ptr[j + 1] {
+            x[self.pivot_row[self.u_step[p]]] = T::default();
+        }
+        for &r in cand {
+            x[r] = T::default();
+        }
+        Ok(true)
+    }
+
+    /// [`SparseLu::refactor`] where only the columns of `a` in `changed` differ
+    /// from the last time: a column of the factors that depends on none of them
+    /// stays as it is. `changed` is used up.
+    fn refactor_columns(&mut self, a: &Csc<T>, changed: &mut [bool]) -> Result<bool, SolveError> {
+        // From here on `changed` is by unknown whose column of the factors has
+        // changed.
+        let mut x = vec![T::default(); self.n];
+        for j in 0..self.n {
+            let c = self.col_perm[j];
+            let earlier = &self.u_step[self.u_ptr[j]..self.u_ptr[j + 1]];
+            if !changed[c] && !earlier.iter().any(|&k| changed[self.col_perm[k]]) {
+                continue;
             }
-            // Clear every row this column touched: its own entries and
-            // everything its updates reached are its candidates or rows
-            // already pivoted (the pivots of its updates).
-            for k in a.col_ptr[c]..a.col_ptr[c + 1] {
-                x[a.row_idx[k]] = T::default();
-            }
-            for p in self.u_ptr[j]..self.u_ptr[j + 1] {
-                x[self.pivot_row[self.u_step[p]]] = T::default();
-            }
-            for &r in cand {
-                x[r] = T::default();
+            changed[c] = true;
+            if !self.refactor_column(a, j, &mut x)? {
+                return Ok(false);
             }
         }
         if self.sweeps.is_none() {

@@ -1,12 +1,15 @@
 //! A netlist compiled to unknown indices and devices.
 
 use crate::initial::Hold;
+use crate::newton::FastState;
 use crate::SimError;
-use spice_devices::{registry, Bind, Build, Dc, DcMode, Device, Lin, Nonlinear, Quantity};
+use spice_devices::{
+    registry, Bind, Build, Dc, DcMode, Device, Lin, Nonlinear, Quantity, Reactive, SETTLED,
+};
 use spice_mna::{SolveError, System};
 use spice_netlist::{Netlist, NodeVoltage, GROUND};
 use spice_timing::{self as timing, Phase};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -77,6 +80,8 @@ pub(crate) struct Circuit {
     pub slots: Vec<Slots>,
     /// The devices with a nonlinear part, in order.
     pub nonlinear: Vec<usize>,
+    /// The devices with transient state, in order.
+    pub reactive: Vec<usize>,
     /// The length of the vector of evaluation points.
     pub eval_len: usize,
     /// Every state variable's quantity, in order.
@@ -89,6 +94,13 @@ pub(crate) struct Circuit {
     pub nodesets: Vec<Hold>,
     /// The memory of the last Newton iteration's system, for the next one.
     pub scratch: Cell<Option<System>>,
+    /// The same for the fast engine's (see [`crate::Engine::Fast`]).
+    pub quick: Cell<Option<Box<FastState>>>,
+    /// The linear stamps of every device whose stamps are the same at each
+    /// transient step ([`Device::steady`]), once they are needed.
+    pub steady: OnceCell<Vec<Lin>>,
+    /// See [`Circuit::allow_tangents`].
+    pub tangents: Cell<bool>,
 }
 
 impl Circuit {
@@ -149,12 +161,16 @@ impl Circuit {
 
         let mut slots = Vec::with_capacity(devices.len());
         let mut nonlinear = Vec::new();
+        let mut reactive = Vec::new();
         let mut states = Vec::new();
         let mut eval_len = 0;
         for (i, d) in devices.iter().enumerate() {
             let points = d.nonlinear().map_or(0, |nl| nl.eval_points());
             if d.nonlinear().is_some() {
                 nonlinear.push(i);
+            }
+            if d.reactive().is_some() {
+                reactive.push(i);
             }
             let first_state = states.len();
             let quantities = d.reactive().map_or(&[][..], |r| r.states());
@@ -183,6 +199,7 @@ impl Circuit {
             devices,
             slots,
             nonlinear,
+            reactive,
             eval_len,
             states,
             may_ring: netlist
@@ -192,6 +209,9 @@ impl Circuit {
             ics,
             nodesets,
             scratch: Cell::new(None),
+            quick: Cell::new(None),
+            steady: OnceCell::new(),
+            tangents: Cell::new(false),
         })
     }
 
@@ -203,6 +223,27 @@ impl Circuit {
             d.dc_linear(&Dc { mode }, &mut lin)?;
         }
         Ok(lin)
+    }
+
+    /// The transient state of the devices that have any, each with its slice of
+    /// the state variables.
+    pub fn reactive(&self) -> impl Iterator<Item = (&dyn Reactive, Range<usize>)> + '_ {
+        self.reactive.iter().map(|&i| {
+            let r = self.devices[i]
+                .reactive()
+                .expect("listed devices are reactive");
+            (r, self.slots[i].states.clone())
+        })
+    }
+
+    /// Whether the devices may answer for a bias near one where they were
+    /// evaluated with the tangent there, which only the fast engine allows for.
+    pub fn allow_tangents(&self, allow: bool) {
+        if self.tangents.replace(allow) != allow {
+            for (d, _, _) in self.nonlinear() {
+                d.allow_tangents(if allow { SETTLED } else { 0.0 });
+            }
+        }
     }
 
     /// The nonlinear devices' nonlinear parts, each with its slice of the

@@ -106,6 +106,10 @@ impl Device for Vcvs {
         Some(vec![(Some(self.k), -voltage(x, self.cp, self.cn))])
     }
 
+    fn steady(&self) -> bool {
+        true
+    }
+
     fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {
         self.lin(out);
         Ok(())

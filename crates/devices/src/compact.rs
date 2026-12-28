@@ -2,11 +2,28 @@
 //! BSIM models), as [`Model`]s of the shared transistor.
 
 use crate::mosfet::{self, bias, limit, VOLTAGES};
-use crate::recent::Recent;
+use crate::recent::{Recent, Tangent};
 use crate::transistor::{End, Flow, Model};
 use crate::{History, Quantity};
 use spice_compact::{Compact, Evaluation, Terminals};
 use std::cell::Cell;
+
+impl Tangent for Evaluation {
+    fn follow(&self, from: [f64; 3], to: [f64; 3]) -> Option<Evaluation> {
+        let step: [f64; 3] = std::array::from_fn(|k| to[k] - from[k]);
+        let follow = |terminals: &Terminals| {
+            terminals.map(|mut i| {
+                i.v += i.d[0] * step[0] + i.d[1] * step[1] + i.d[2] * step[2];
+                i
+            })
+        };
+        Some(Evaluation {
+            currents: follow(&self.currents),
+            charges: self.charges.as_ref().map(follow),
+            von: self.von,
+        })
+    }
+}
 
 /// Such a model, which remembers what it was last asked.
 pub(crate) struct CompactModel {
@@ -67,6 +84,10 @@ impl Model for CompactModel {
 
     fn dc_start(&self, v: &mut [f64]) {
         v.copy_from_slice(&self.model.dc_start());
+    }
+
+    fn allow_tangents(&self, volts: f64) {
+        self.recent.allow(volts);
     }
 
     fn initial(&self, ic: &[f64], v: &mut [f64]) {

@@ -3,7 +3,7 @@
 //! of them later.
 
 use crate::circuit::Circuit;
-use spice_devices::{DeviceError, History, Lin, Past, Step};
+use spice_devices::{Device, DeviceError, History, Lin, Past, Step};
 use spice_timing::{self as timing, Phase};
 
 /// A corner in a signal comes back out of a delay as a breakpoint if it
@@ -213,6 +213,31 @@ impl Logs {
         step: &Step,
         hist: &[History],
     ) -> Result<Vec<Lin>, DeviceError> {
+        self.stamps_of(c, step, hist, |_| true)
+    }
+
+    /// The same for the devices that aren't [`Device::steady`] alone. The others'
+    /// are [`Circuit::steady`].
+    pub fn changing_stamps(
+        &self,
+        c: &Circuit,
+        step: &Step,
+        hist: &[History],
+    ) -> Result<Vec<Lin>, DeviceError> {
+        if c.steady.get().is_none() {
+            let steady = self.stamps_of(c, step, hist, |d| d.steady())?;
+            c.steady.get_or_init(|| steady);
+        }
+        self.stamps_of(c, step, hist, |d| !d.steady())
+    }
+
+    fn stamps_of(
+        &self,
+        c: &Circuit,
+        step: &Step,
+        hist: &[History],
+        wanted: impl Fn(&dyn Device) -> bool,
+    ) -> Result<Vec<Lin>, DeviceError> {
         let _t = timing::enter(Phase::LinearParts);
         let mut lin = Vec::with_capacity(c.devices.len() + hist.len());
         // At the start of a run the record's times are not the step's (see
@@ -224,6 +249,9 @@ impl Logs {
         };
         let mut logs = self.logs.iter();
         for (d, slot) in c.devices.iter().zip(&c.slots) {
+            if !wanted(&**d) {
+                continue;
+            }
             if let Some(d) = d.delayed() {
                 let log = logs.next().expect("one log for each delayed device");
                 let past = Past::new(&self.times, &log.values, &self.corners);

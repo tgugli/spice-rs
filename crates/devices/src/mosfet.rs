@@ -101,7 +101,7 @@
 use crate::compact::CompactModel;
 use crate::device::{Depletion, Extras};
 use crate::limiting::{fetlim, limvds, pnjlim};
-use crate::recent::Recent;
+use crate::recent::{Recent, Tangent};
 use crate::series::{channel_leads, siemens};
 use crate::temperature::{kelvin, Temps};
 use crate::transistor::{End, Flow, Instance, Model as TransistorModel, Noise, Place, Transistor};
@@ -423,6 +423,26 @@ pub struct MosEval {
     /// Bulk-drain junction current (bulk to drain) and conductance.
     pub cbd: f64,
     pub gbd: f64,
+}
+
+impl Tangent for MosEval {
+    fn follow(&self, from: [f64; 3], to: [f64; 3]) -> Option<MosEval> {
+        if (to[1] >= 0.0) != (self.mode > 0.0) {
+            return None;
+        }
+        let [gs, ds, bs] = std::array::from_fn(|k| to[k] - from[k]);
+        let [gx, dx, bx] = if self.mode > 0.0 {
+            [gs, ds, bs]
+        } else {
+            [gs - ds, -ds, bs - ds]
+        };
+        Some(MosEval {
+            cdrain: self.cdrain + self.gm * gx + self.gds * dx + self.gmbs * bx,
+            cbs: self.cbs + self.gbs * bs,
+            cbd: self.cbd + self.gbd * (bs - ds),
+            ..*self
+        })
+    }
 }
 
 impl Mos1 {
@@ -1047,6 +1067,10 @@ impl TransistorModel for Parts {
 
     fn dc_start(&self, v: &mut [f64]) {
         v.copy_from_slice(&self.model.dc_start());
+    }
+
+    fn allow_tangents(&self, volts: f64) {
+        self.recent.allow(volts);
     }
 
     fn initial(&self, ic: &[f64], v: &mut [f64]) {
