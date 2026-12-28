@@ -151,7 +151,7 @@ impl Segment {
         let differences = divided_differences([d.t, c.t, b.t, a.t], [&d.y, &c.y, &b.y, &a.y]);
         let middle = Middle::new(c.t - b.t);
         for (j, (r, difference)) in now.ringing.iter_mut().zip(differences).enumerate() {
-            r.add(&middle, c.y[j] - b.y[j], difference);
+            r.add(&middle, c.y[j] - b.y[j], difference, now.state_peak[j]);
         }
     }
 

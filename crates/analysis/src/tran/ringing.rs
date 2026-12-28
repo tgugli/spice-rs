@@ -40,6 +40,13 @@ const FIRST_FIT: u32 = 4;
 /// The fewest steps from one turn to the next. A state that turns sooner is
 /// not followed but jitters from step to step, as the trapezoidal rule can.
 const MIN_STEPS: u32 = 6;
+/// The least that a state changes from one turn to the next, relative to its
+/// largest magnitude: what the error control allows a step to be off by
+/// (`LTE_RELTOL`). Of a state that is as good as still, rounding errors and
+/// their echoes turn now and then too, and a fit to those says nothing about
+/// what it does next. (When such fits were used, they pushed the ends of a
+/// wire 0.8 mV past the 1.8 V supply that nothing else took them above.)
+const MIN_SWING: f64 = 1e-6;
 /// The most turns between two fits. The first few follow each other closely:
 /// they are the ones that the integrals' start still spoils.
 const FIT_GAP: u32 = 8;
@@ -111,8 +118,9 @@ pub(super) struct Ringing {
     turns: u32,
     /// The turn of the next fit.
     next_fit: u32,
-    /// Steps since the state last changed direction.
+    /// Steps since the state last changed direction, and its change over them.
     steps: u32,
+    swing: f64,
     /// Radians since the last turn.
     since: f64,
     /// The fit. Both zero if there is none.
@@ -123,8 +131,8 @@ pub(super) struct Ringing {
 impl Ringing {
     /// Take in the state's last four points: its change `dy` over the middle
     /// one of the three intervals, where the four points give `y'''`, and
-    /// their divided difference.
-    pub(super) fn add(&mut self, middle: &Middle, dy: f64, difference: f64) {
+    /// their divided difference. `peak` is its largest magnitude so far.
+    pub(super) fn add(&mut self, middle: &Middle, dy: f64, difference: f64, peak: f64) {
         let &Middle { h, weight } = middle;
         let d = 6.0 * difference;
         let p = dy / h;
@@ -157,12 +165,14 @@ impl Ringing {
             };
         } else if (dy > 0.0) != self.rising {
             self.rising = !self.rising;
-            if self.steps >= MIN_STEPS {
+            if self.steps >= MIN_STEPS && self.swing.abs() > MIN_SWING * peak {
                 self.since = 0.0;
                 self.turn();
             }
             self.steps = 0;
+            self.swing = 0.0;
         }
+        self.swing += dy;
     }
 
     /// The state has changed direction.
@@ -254,6 +264,7 @@ mod tests {
                 &Middle::new(t[1] - t[2]),
                 v[1] - v[2],
                 divided_difference(&t, &v),
+                t.map(|t| y(t).abs()).into_iter().fold(0.0, f64::max),
             );
             if k + steps > last {
                 let mut hist = History::default();
@@ -303,6 +314,25 @@ mod tests {
                 assert_eq!((hist.lag, hist.shift), (0.0, 0.0), "signal {k} at {t}");
             }
         }
+    }
+
+    #[test]
+    fn the_noise_on_a_still_state_is_not_a_ringing() {
+        // Whether or not the state moves later on. What is as large as the error
+        // control can tell is one.
+        let correction = |size: f64, edge: f64| {
+            let y = |t: f64| 1.8 + size * t.sin() - edge * (t - 39.0).max(0.0);
+            let points = corrected(y, 0.01, 40.0, 1000, Method::Trapezoidal);
+            points
+                .iter()
+                .fold(0.0, |most, (_, h)| h.lag.abs().max(h.shift.abs()).max(most))
+        };
+        for edge in [0.0, 1.0] {
+            for size in [1e-13, 1e-10, 5e-7] {
+                assert_eq!(correction(size, edge), 0.0, "{size:e}, {edge}");
+            }
+        }
+        assert!(correction(1e-5, 0.0) > 0.0);
     }
 
     #[test]
