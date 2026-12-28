@@ -33,9 +33,10 @@
 //! is faster on large resistor meshes and supply grids and slower on most
 //! other circuits. The default is `--solver sparse`.
 //!
-//! `--timing`, or `.options acct` in the netlist, writes where the time went
-//! and how much work was done to stderr after the run, even a failed one: see
-//! [`spice_timing`]. The CSV on stdout stays the same.
+//! Every run, even a failed one, writes how many steps and iterations each
+//! analysis took to stderr, a line for each. `.options noacct` in the netlist
+//! turns that off. `--timing`, or `.options acct`, writes a table of where the
+//! time went and how much work was done instead: see [`spice_timing`].
 //!
 //! Any parse or simulation error goes to stderr with a non-zero exit status
 //! and nothing on stdout, so a failed run can't be mistaken for a result. A
@@ -363,26 +364,40 @@ fn write_results(results: &[AnalysisResult], out: impl Write) -> Result<(), Stri
         .map_err(|e| format!("writing the output: {e}"))
 }
 
-/// Whether the netlist asks for the timing report, as ngspice's does.
-fn wants_timing(netlist: &Netlist) -> bool {
+/// What to write about the run to stderr.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Account {
+    Nothing,
+    /// Steps and iterations.
+    Counts,
+    /// Those, and the time everything took.
+    Timing,
+}
+
+/// What the netlist asks for, with ngspice's options.
+fn account(netlist: &Netlist) -> Account {
     let on = |name| match netlist.options.get(name) {
         None => false,
         Some(value) => !matches!(value, OptionValue::Number(n) if *n == 0.0),
     };
-    on("acct") && !on("noacct")
+    match (on("acct"), on("noacct")) {
+        (_, true) => Account::Nothing,
+        (true, false) => Account::Timing,
+        (false, false) => Account::Counts,
+    }
 }
 
-/// Run the netlist at `path`. `timing` is set if it asks for a report.
-fn run(path: &str, options: &Options, timing: &mut bool) -> Result<(), String> {
+/// Run the netlist at `path`. `wanted` is what to write about it, or `None` to
+/// go by the netlist, and receives what that asks for.
+fn run(path: &str, options: &Options, wanted: &mut Option<Account>) -> Result<(), String> {
     let parsing = spice_timing::enter(Phase::Parse);
     let netlist = spice_netlist::parse_file(path.as_ref()).map_err(|e| match e.line {
         0 => e.message,
         _ => format!("{path}:{e}"),
     })?;
     drop(parsing);
-    *timing |= wants_timing(&netlist);
-    if !*timing {
-        spice_timing::stop();
+    if *wanted.get_or_insert_with(|| account(&netlist)) != Account::Timing {
+        spice_timing::stop_clock();
     }
     if netlist.analyses.is_empty() {
         eprintln!("spice-rs: {path}: no analysis cards (.op, .dc, .tran, .ac); nothing to do");
@@ -430,12 +445,16 @@ fn main() -> ExitCode {
         eprintln!("usage: spice-rs [--solver sparse|block] [--timing] <file.cir>");
         return ExitCode::from(2);
     };
-    let mut timing = args.timing;
-    // The netlist can ask for the report too, but only once it has been read.
+    // The netlist has a say too, but only once it has been read.
+    let mut wanted = args.timing.then_some(Account::Timing);
     spice_timing::start();
-    let result = run(&args.path, &args.options, &mut timing);
-    if let Some(report) = spice_timing::stop().filter(|_| timing) {
-        eprint!("{report}");
+    let result = run(&args.path, &args.options, &mut wanted);
+    if let Some(report) = spice_timing::stop() {
+        match wanted {
+            Some(Account::Timing) => eprint!("{report}"),
+            Some(Account::Counts) => eprint!("{}", report.counts()),
+            Some(Account::Nothing) | None => {}
+        }
     }
     match result {
         Ok(()) => ExitCode::SUCCESS,

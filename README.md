@@ -4,11 +4,19 @@ A SPICE-style circuit simulator in Rust, verified against ngspice.
 
 Work in progress.
 
-## Timing
+## Steps, iterations and timing
+
+Every run prints the steps and iterations each analysis took to stderr:
+
+    .op: 9 Newton iterations
+    .tran: 4986 time steps (redone: 990 inaccurate), 16117 Newton iterations; DC start: 9 Newton iterations
+
+A DC sweep's line has its number of points, and gmin or source steps are there
+if any were needed. `.options noacct` in the netlist turns this off.
 
 `spice-rs --timing circuit.cir`, or `.options acct` in the netlist as in
-ngspice, prints where the time went and how much work was done. It goes to
-stderr after the run, so the results on stdout stay as they are. For 20 chains
+ngspice, prints a table of where the time went and how much work was done
+instead. It goes to stderr after the run, so the results on stdout stay as they are. For 20 chains
 of ten CMOS inverters with `.op` and `.tran`:
 
     Time (s)                           .op       .tran       total   share

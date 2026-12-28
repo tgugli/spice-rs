@@ -415,8 +415,15 @@ fn timing_goes_to_stderr_and_leaves_the_output_alone() {
     let path = |n: &TempNetlist| n.0.to_str().unwrap().to_owned();
 
     let quiet = spice_rs(&path(&plain));
-    assert!(quiet.status.success() && quiet.stderr.is_empty());
-    assert!(spice_rs(&path(&noacct)).stderr.is_empty());
+    assert!(quiet.status.success());
+    // Every run says how many steps and iterations it took.
+    let counts = String::from_utf8(quiet.stderr).unwrap();
+    let lines: Vec<&str> = counts.lines().collect();
+    assert_eq!(lines.len(), 2, "{counts}");
+    assert!(lines[0].starts_with(".op: ") && lines[0].ends_with(" Newton iterations"));
+    assert!(lines[1].starts_with(".tran: ") && lines[1].contains(" time steps"));
+    let silent = spice_rs(&path(&noacct));
+    assert!(silent.stderr.is_empty() && silent.stdout == quiet.stdout);
 
     for out in [
         spice_rs_with(&["--timing", &path(&plain)]),
@@ -437,6 +444,8 @@ fn timing_goes_to_stderr_and_leaves_the_output_alone() {
         assert!(iterations[0] > 1.0, "{report}");
         assert_eq!(iterations[2], iterations[0] + iterations[1], "{report}");
         let steps = row("Time steps kept");
+        let said = format!(".tran: {} time steps", steps[1]);
+        assert!(counts.contains(&said), "{counts}\n{report}");
         assert!(steps[0] == 0.0 && steps[1] > 100.0, "{report}");
         assert!(row("Newton iterations, tran")[1] >= steps[1], "{report}");
         assert!(row("Devices")[2] > 0.0, "{report}");
