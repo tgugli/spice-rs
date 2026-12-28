@@ -16,6 +16,7 @@ bsim3 = ["spice-analysis/bsim3"]
 [dependencies]
 spice-analysis = { version = "0.1.0", path = "../analysis" }
 spice-netlist = { version = "0.1.0", path = "../netlist" }
+spice-timing = { version = "0.1.0", path = "../timing" }
 
 [dev-dependencies]
 # Tests need every model. In a test of the whole workspace, this turns BSIM3

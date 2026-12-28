@@ -10,6 +10,7 @@
 use crate::linear::Linearized;
 use crate::{AcSweep, SimError};
 use num_complex::Complex64;
+use spice_timing::{self as timing, Phase};
 
 /// The AC sweep of a linearized circuit at `freqs`, in Hz.
 pub(crate) fn sweep(l: &Linearized, freqs: Vec<f64>) -> Result<AcSweep, SimError> {
@@ -26,6 +27,7 @@ pub(crate) fn sweep(l: &Linearized, freqs: Vec<f64>) -> Result<AcSweep, SimError
         let sys = l.system(2.0 * std::f64::consts::PI * f);
         solutions.push(l.solve(&sys, &format!("in the AC analysis at {f:e} Hz"))?);
     }
+    let _t = timing::enter(Phase::Results);
     let at =
         |k: usize| -> Vec<Complex64> { solutions.iter().map(|x| l.value(x, Some(k))).collect() };
     Ok(AcSweep {

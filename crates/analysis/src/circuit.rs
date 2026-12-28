@@ -5,6 +5,7 @@ use crate::SimError;
 use spice_devices::{registry, Bind, Build, Dc, DcMode, Device, Lin, Nonlinear, Quantity};
 use spice_mna::SolveError;
 use spice_netlist::{Netlist, NodeVoltage, GROUND};
+use spice_timing::{self as timing, Phase};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -91,6 +92,7 @@ pub(crate) struct Circuit {
 
 impl Circuit {
     pub fn compile(netlist: &Netlist) -> Result<Circuit, SimError> {
+        let _t = timing::enter(Phase::Build);
         for (name, m) in &netlist.models {
             registry::check_model(name, m)?;
         }
@@ -196,6 +198,7 @@ impl Circuit {
 
     /// Every device's linear stamps at DC, in a DC solution of `mode`.
     pub fn dc_stamps(&self, mode: DcMode) -> Result<Vec<Lin>, SimError> {
+        let _t = timing::enter(Phase::LinearParts);
         let mut lin = Vec::with_capacity(self.devices.len());
         for d in &self.devices {
             d.dc_linear(&Dc { mode }, &mut lin)?;

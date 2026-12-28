@@ -43,6 +43,7 @@ const HARMLESS: &[&str] = &[
     "pivtol",
     "klu",
     "sparse",
+    // (The command line reads this one, and prints its timing report.)
     "acct",
     "noacct",
     "list",

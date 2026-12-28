@@ -874,6 +874,7 @@ dependencies = [
  "spice-devices",
  "spice-mna",
  "spice-netlist",
+ "spice-timing",
 ]
 
 [[package]]
@@ -907,6 +908,7 @@ dependencies = [
  "spice-acceptance",
  "spice-analysis",
  "spice-netlist",
+ "spice-timing",
 ]
 
 [[package]]
@@ -934,10 +936,15 @@ version = "0.1.0"
 dependencies = [
  "faer",
  "proptest",
+ "spice-timing",
 ]
 
 [[package]]
 name = "spice-netlist"
+version = "0.1.0"
+
+[[package]]
+name = "spice-timing"
 version = "0.1.0"
 
 [[package]]
