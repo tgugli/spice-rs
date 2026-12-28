@@ -36,6 +36,7 @@ use crate::circuit::{solve_error, Circuit};
 use crate::SimError;
 use spice_devices::{History, Lin, Step};
 use spice_mna::{LinearSolver, System};
+use spice_timing::{self as timing, Counter, Phase};
 
 /// Relative convergence tolerance on updates and on equation residuals.
 /// Far tighter than ngspice's default 1e-3 (and the golden data's 1e-6), so
@@ -155,6 +156,7 @@ fn residual(c: &Circuit, lin: &[Lin], x: &[f64], charges: Charges) -> Residual {
             }
         }
     }
+    let _t = timing::enter(Phase::Currents);
     for (d, _, states) in c.nonlinear() {
         let mut add = |k: Option<usize>, i: f64, rounding: f64| node(k, i, rounding, &mut r);
         d.currents(x, &mut add);
@@ -168,6 +170,7 @@ fn residual(c: &Circuit, lin: &[Lin], x: &[f64], charges: Charges) -> Residual {
 /// The circuit linearized at `eval`, transposed: its solution for an output
 /// at one unknown is how far that unknown moves per unit in each equation.
 fn adjoint(c: &Circuit, lin: &[Lin], eval: &[f64], charges: Charges) -> System {
+    let _t = timing::enter(Phase::Linearize);
     let mut sys = System::new(c.u.len());
     let mut ends = Vec::new();
     for l in lin {
@@ -241,6 +244,22 @@ pub(crate) fn solve(
     eval: &mut [f64],
     p: &Params,
 ) -> Result<usize, NewtonError> {
+    let _t = timing::newton();
+    let result = iterate(c, lin, x, eval, p);
+    if result.is_err() {
+        timing::count(Counter::NewtonFailures, 1);
+    }
+    result
+}
+
+/// What [`solve`] does.
+fn iterate(
+    c: &Circuit,
+    lin: &[Lin],
+    x: &mut [f64],
+    eval: &mut [f64],
+    p: &Params,
+) -> Result<usize, NewtonError> {
     let Params {
         max_iterations,
         context,
@@ -250,13 +269,19 @@ pub(crate) fn solve(
         charges,
         solver,
     } = *p;
+    let iterations = match charges {
+        Some(_) => Counter::TranIterations,
+        None => Counter::DcIterations,
+    };
     let n = c.u.len();
     // The linear part is the same in every iteration: stamp it once, and
     // go back to it before stamping each new linearization.
     let mut sys = System::new(n);
+    let stamping = timing::enter(Phase::LinearParts);
     for l in lin {
         l.stamp(&mut sys);
     }
+    drop(stamping);
     let linear_part = sys.mark();
     // Solve the circuit linearized at `eval`, with every check of
     // `spice_mna::solve` if `verified`, or without the condition estimate
@@ -265,6 +290,7 @@ pub(crate) fn solve(
     // when the full solve accepts it with the same arithmetic.
     let mut linear_solve =
         |eval: &[f64], verified: bool, solver: LinearSolver| -> Result<Vec<f64>, NewtonError> {
+            let loading = timing::enter(Phase::Linearize);
             sys.reset(&linear_part);
             for (d, slot, states) in c.nonlinear() {
                 d.load(&mut sys, &eval[slot.clone()]);
@@ -272,6 +298,7 @@ pub(crate) fn solve(
                     d.load_charges(&mut sys, &eval[slot], step, &hist[states]);
                 }
             }
+            drop(loading);
             let x = if verified {
                 spice_mna::solve_with_solver(&sys, solver).map(|s| s.x)
             } else {
@@ -280,6 +307,7 @@ pub(crate) fn solve(
             x.map_err(|e| NewtonError::Solve(solve_error(e, &c.u, context, dc_hint)))
         };
     if c.nonlinear.is_empty() {
+        timing::count(iterations, 1);
         x.copy_from_slice(&linear_solve(eval, true, solver)?);
         return Ok(1);
     }
@@ -293,6 +321,7 @@ pub(crate) fn solve(
     // The evaluation points each iteration's system was linearized at.
     let mut used = eval.to_vec();
     for iteration in 1..=max_iterations {
+        timing::count(iterations, 1);
         used.copy_from_slice(eval);
         let full = linear_solve(eval, false, solver)?;
 
@@ -312,9 +341,11 @@ pub(crate) fn solve(
         }
 
         limited = false;
+        let limiting = timing::enter(Phase::EvalPoints);
         for (d, slot, _) in c.nonlinear() {
             limited |= d.limit(&x_new, &mut eval[slot]);
         }
+        drop(limiting);
 
         let res = residual(c, lin, &x_new, charges);
 

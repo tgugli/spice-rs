@@ -51,6 +51,7 @@
 use super::{Stepper, Trial};
 use crate::{newton, SimError};
 use spice_devices::{Lin, Method, Step};
+use spice_timing::{self as timing, Counter};
 
 /// The step below which a jump is looked for, relative to the gap between the
 /// breakpoints around it, or to the largest step if that is shorter.
@@ -119,6 +120,7 @@ impl Stepper<'_> {
             if self.moved(&near) > KEPT * self.moved(&far) {
                 self.crossings += 1;
                 self.healing = true;
+                timing::count(Counter::StepsTried, 1);
                 self.accept(near, shortest, false)?;
                 return Ok(true);
             }

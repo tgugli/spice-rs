@@ -4,6 +4,65 @@ A SPICE-style circuit simulator in Rust, verified against ngspice.
 
 Work in progress.
 
+## Timing
+
+`spice-rs --timing circuit.cir`, or `.options acct` in the netlist as in
+ngspice, prints where the time went and how much work was done. It goes to
+stderr after the run, so the results on stdout stay as they are. For 20 chains
+of ten CMOS inverters with `.op` and `.tran`:
+
+    Time (s)                           .op       .tran       total   share
+    Read netlist                     0.000       0.000       0.005    0.1%
+    Build circuit                    0.000       0.000       0.001    0.0%
+    Devices                          0.001       2.767       2.768   29.3%
+      linear parts                   0.000       0.608       0.608    6.4%
+      linearize and stamp            0.000       1.240       1.240   13.1%
+      currents and charges           0.001       0.640       0.641    6.8%
+      limiting                       0.000       0.278       0.278    2.9%
+    Matrix                           0.003       3.288       3.291   34.8%
+      assemble and scale             0.002       1.568       1.570   16.6%
+      order                          0.000       0.000       0.000    0.0%
+      factor, new pivots             0.000       0.000       0.000    0.0%
+      factor, same pivots            0.000       0.463       0.463    4.9%
+      solve and refine               0.001       1.257       1.258   13.3%
+    Accuracy checks                  0.000       1.287       1.287   13.6%
+    Newton-Raphson                   0.000       0.535       0.535    5.7%
+    Step control                     0.000       0.774       0.774    8.2%
+    Results                          0.000       0.000       0.782    8.3%
+    Everything else                  0.000       0.000       0.001    0.0%
+    Total                            0.005       8.651       9.444  100.0%
+
+    Work                               .op       .tran       total
+    Devices                           2222        2222        2222
+    Equations                         1004        1004        1004
+    Matrix entries                    3386        3386        3386
+    Factor entries                    4430        4430        4430
+    Time steps kept                      0        4986        4986
+      redone, inaccurate                 0         990         990
+    Newton iterations, DC                9           9          18
+    Newton iterations, tran              0       16117       16117
+    Systems solved                       9       16126       16135
+      orderings                          1           0           1
+      factored, new pivots               1           0           1
+      factored, same pivots              8       16126       16134
+      refinement steps                  19       32253       32272
+    Answers checked                      1        5977        5978
+    Time per iteration (us)        523.030     471.414     471.443
+
+Every moment is in exactly one row, so the rows add up to the total, and time
+that nothing accounts for shows up as "Everything else". Rows that are zero
+are left out. "Time per iteration" is the time inside Newton-Raphson solves
+per iteration: devices, matrix, accuracy checks and convergence test.
+
+Reading the clock costs time too. One such chain (52 nodes) took about
+2% longer with the option, and a rectifier with two nodes, whose time steps
+take microseconds, 30%. Without the option there is no measurable cost.
+
+ngspice's "load time" is the "Devices" group, except that ngspice evaluates a
+device once per iteration and this simulator also evaluates its currents at
+the new solution. Its "reorder", "factor" and "solve time" are rows of
+"Matrix", and its "trunc time" is part of "Step control".
+
 ## BSIM3
 
 The BSIM3v3.3 transistor model (`LEVEL=8` or `49`) isn't in a default build. To

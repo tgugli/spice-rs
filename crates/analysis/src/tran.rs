@@ -88,6 +88,7 @@ use control::{divided_difference, Control, Verdict};
 use output::Samples;
 use segment::{Point, Segment, State};
 use spice_devices::{History, Method, Quantity, Step, Tran};
+use spice_timing::{self as timing, Counter, Phase};
 
 /// The smallest step, relative to the largest (ngspice's `delmin`).
 const MIN_STEP_REL: f64 = 1e-11;
@@ -204,10 +205,12 @@ pub(crate) fn run(
             ..Waveform::default()
         });
     }
+    let _t = timing::enter(Phase::StepControl);
     let mut stepper = Stepper::new(c, start, tran, h_max, options)?;
     while let Some(next) = stepper.breaks.next() {
         stepper.step(next)?;
     }
+    let _t = timing::enter(Phase::Results);
     Ok(stepper.samples.into_waveform(c, tstart))
 }
 
@@ -255,6 +258,7 @@ impl<'a> Stepper<'a> {
             return Ok(());
         };
         if trial.event && step.h > EVENT_RES * self.h_max {
+            timing::count(Counter::StepsSwitching, 1);
             self.h = step.h / 2.0;
             return Ok(());
         }
@@ -264,17 +268,25 @@ impl<'a> Stepper<'a> {
                 .judge(&trial, &self.now, &mut self.segment, &self.logs, resolution);
         match verdict {
             Verdict::GoBack { h } => {
+                // This step, and the segment's first, or first two.
+                let kept = self.samples.len();
                 self.now = self.segment.go_back(&mut self.samples, &mut self.logs);
+                let undone = kept - self.samples.len();
+                timing::count(Counter::StepsInaccurate, 1 + undone as u64);
                 self.h = h;
             }
             // Start a new segment at the last point instead: its backward
             // Euler steps end the ringing.
             Verdict::Ringing => {
+                timing::count(Counter::StepsInaccurate, 1);
                 self.restart();
                 self.healing = true;
                 self.h = (HEAL * step.h).max(step.h.min(resolution));
             }
-            Verdict::Retry { h } => self.h = h,
+            Verdict::Retry { h } => {
+                timing::count(Counter::StepsInaccurate, 1);
+                self.h = h;
+            }
             Verdict::Accept { h, jumps } => {
                 if step.h > resolution {
                     self.crossings = 0;
@@ -359,7 +371,9 @@ impl<'a> Stepper<'a> {
         let eval_start = eval.clone();
         let context = format!("in the transient analysis at t={:e}", step.t);
         let params = self.newton_params(&step, &context);
+        timing::count(Counter::StepsTried, 1);
         if let Err(e) = newton::solve(c, &lin, &mut x, &mut eval, &params) {
+            timing::count(Counter::StepsUnconverged, 1);
             self.h = step.h / NEWTON_CUT;
             if self.h >= self.h_min {
                 return Ok(None);
@@ -392,6 +406,7 @@ impl<'a> Stepper<'a> {
     /// The nonlinear devices' evaluation points at `x`, after the last
     /// accepted point.
     fn eval_at(&self, x: &[f64]) -> Vec<f64> {
+        let _t = timing::enter(Phase::EvalPoints);
         let mut eval = vec![0.0; self.c.eval_len];
         for (d, slot, states) in self.c.nonlinear() {
             d.eval_from(x, &self.now.hist[states], &mut eval[slot]);

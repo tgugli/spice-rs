@@ -33,6 +33,10 @@
 //! is faster on large resistor meshes and supply grids and slower on most
 //! other circuits. The default is `--solver sparse`.
 //!
+//! `--timing`, or `.options acct` in the netlist, writes where the time went
+//! and how much work was done to stderr after the run, even a failed one: see
+//! [`spice_timing`]. The CSV on stdout stays the same.
+//!
 //! Any parse or simulation error goes to stderr with a non-zero exit status
 //! and nothing on stdout, so a failed run can't be mistaken for a result. A
 //! result the CSV can't represent faithfully is an error too: a signal whose
@@ -43,6 +47,8 @@ use spice_analysis::{
     AcSweep, AnalysisResult, Complex64, DcSweep, FourierSeries, LinearSolver, Measurements,
     OpPoint, Options, PolesZeros, Table, Waveform,
 };
+use spice_netlist::{Netlist, OptionValue};
+use spice_timing::Phase;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -348,6 +354,7 @@ fn results_csv<W: Write>(results: &[AnalysisResult], out: &mut Csv<W>) -> Result
 /// fails the whole output, and then nothing is written: every value is
 /// checked before the first byte goes out.
 fn write_results(results: &[AnalysisResult], out: impl Write) -> Result<(), String> {
+    let _t = spice_timing::enter(Phase::Results);
     results_csv(results, &mut Csv::new(io::sink(), true))?;
     let mut csv = Csv::new(io::BufWriter::new(out), false);
     results_csv(results, &mut csv)?;
@@ -356,11 +363,27 @@ fn write_results(results: &[AnalysisResult], out: impl Write) -> Result<(), Stri
         .map_err(|e| format!("writing the output: {e}"))
 }
 
-fn run(path: &str, options: &Options) -> Result<(), String> {
+/// Whether the netlist asks for the timing report, as ngspice's does.
+fn wants_timing(netlist: &Netlist) -> bool {
+    let on = |name| match netlist.options.get(name) {
+        None => false,
+        Some(value) => !matches!(value, OptionValue::Number(n) if *n == 0.0),
+    };
+    on("acct") && !on("noacct")
+}
+
+/// Run the netlist at `path`. `timing` is set if it asks for a report.
+fn run(path: &str, options: &Options, timing: &mut bool) -> Result<(), String> {
+    let parsing = spice_timing::enter(Phase::Parse);
     let netlist = spice_netlist::parse_file(path.as_ref()).map_err(|e| match e.line {
         0 => e.message,
         _ => format!("{path}:{e}"),
     })?;
+    drop(parsing);
+    *timing |= wants_timing(&netlist);
+    if !*timing {
+        spice_timing::stop();
+    }
     if netlist.analyses.is_empty() {
         eprintln!("spice-rs: {path}: no analysis cards (.op, .dc, .tran, .ac); nothing to do");
     }
@@ -369,11 +392,18 @@ fn run(path: &str, options: &Options) -> Result<(), String> {
     write_results(&results, io::stdout().lock()).map_err(|e| format!("{path}: {e}"))
 }
 
-/// The netlist path and options on the command line, `None` if it isn't
-/// one netlist and options that exist.
-fn parse_args(args: impl Iterator<Item = String>) -> Option<(String, Options)> {
+/// The command line.
+struct Args {
+    path: String,
+    options: Options,
+    timing: bool,
+}
+
+/// The command line, `None` if it isn't one netlist and options that exist.
+fn parse_args(args: impl Iterator<Item = String>) -> Option<Args> {
     let mut args = args;
     let mut path = None;
+    let mut timing = false;
     let mut options = Options::default();
     while let Some(arg) = args.next() {
         if arg == "--solver" {
@@ -382,19 +412,32 @@ fn parse_args(args: impl Iterator<Item = String>) -> Option<(String, Options)> {
                 "block" => LinearSolver::Block,
                 _ => return None,
             };
+        } else if arg == "--timing" {
+            timing = true;
         } else if arg.starts_with("--") || path.replace(arg).is_some() {
             return None;
         }
     }
-    Some((path?, options))
+    Some(Args {
+        path: path?,
+        options,
+        timing,
+    })
 }
 
 fn main() -> ExitCode {
-    let Some((path, options)) = parse_args(std::env::args().skip(1)) else {
-        eprintln!("usage: spice-rs [--solver sparse|block] <file.cir>");
+    let Some(args) = parse_args(std::env::args().skip(1)) else {
+        eprintln!("usage: spice-rs [--solver sparse|block] [--timing] <file.cir>");
         return ExitCode::from(2);
     };
-    match run(&path, &options) {
+    let mut timing = args.timing;
+    // The netlist can ask for the report too, but only once it has been read.
+    spice_timing::start();
+    let result = run(&args.path, &args.options, &mut timing);
+    if let Some(report) = spice_timing::stop().filter(|_| timing) {
+        eprint!("{report}");
+    }
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("spice-rs: {e}");
@@ -599,9 +642,10 @@ mod tests {
     #[test]
     fn arguments() {
         let parse = |args: &[&str]| {
-            parse_args(args.iter().map(|a| a.to_string())).map(|(p, o)| (p, o.solver))
+            parse_args(args.iter().map(|a| a.to_string()))
+                .map(|a| (a.path, a.options.solver, a.timing))
         };
-        let ok = |solver| Some(("a.cir".to_string(), solver));
+        let ok = |solver| Some(("a.cir".to_string(), solver, false));
         assert_eq!(parse(&["a.cir"]), ok(LinearSolver::Sparse));
         assert_eq!(
             parse(&["--solver", "sparse", "a.cir"]),
@@ -614,6 +658,10 @@ mod tests {
         assert_eq!(
             parse(&["a.cir", "--solver", "block"]),
             ok(LinearSolver::Block)
+        );
+        assert_eq!(
+            parse(&["--timing", "a.cir"]),
+            Some(("a.cir".to_string(), LinearSolver::Sparse, true))
         );
         for bad in [
             &[][..],

@@ -7,6 +7,7 @@ use num_complex::Complex64;
 use spice_devices::{Ac, DcMode, Node};
 use spice_mna::{LinearSolver, SolveError, System};
 use spice_netlist::{Netlist, Output};
+use spice_timing::{self as timing, Phase};
 
 /// A circuit and its operating point.
 pub(crate) struct Linearized<'a> {
@@ -49,6 +50,7 @@ impl Linearized<'_> {
     /// sources' `AC` values: a real system of twice the size, as
     /// [`spice_devices::ac`] lays it out.
     pub fn system(&self, omega: f64) -> System {
+        let _t = timing::enter(Phase::Linearize);
         let mut sys = System::new(2 * self.c.u.len());
         for (i, d) in self.c.devices.iter().enumerate() {
             d.load_ac(&mut sys, &self.ac(i, omega));
@@ -62,6 +64,7 @@ impl Linearized<'_> {
     /// equation's right-hand side (complex conjugated), so one solve gives
     /// the effect of any number of sources.
     pub fn adjoint_system(&self, omega: f64) -> System {
+        let _t = timing::enter(Phase::Linearize);
         let mut sys = System::new(2 * self.c.u.len());
         let mut ends = Vec::with_capacity(self.c.devices.len());
         for (i, d) in self.c.devices.iter().enumerate() {

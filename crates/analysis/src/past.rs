@@ -4,6 +4,7 @@
 
 use crate::circuit::Circuit;
 use spice_devices::{DeviceError, History, Lin, Past, Step};
+use spice_timing::{self as timing, Phase};
 
 /// A corner in a signal comes back out of a delay as a breakpoint if it
 /// moves the signal by more than this in one full step, relative to the
@@ -212,6 +213,7 @@ impl Logs {
         step: &Step,
         hist: &[History],
     ) -> Result<Vec<Lin>, DeviceError> {
+        let _t = timing::enter(Phase::LinearParts);
         let mut lin = Vec::with_capacity(c.devices.len() + hist.len());
         // At the start of a run the record's times are not the step's (see
         // `initial::release`), so its end is measured from the last of them.

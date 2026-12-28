@@ -70,6 +70,7 @@ use linear::Linearized;
 use newton::NewtonError;
 use spice_devices::{DcMode, DeviceError, Tran};
 use spice_netlist::{Analysis, Netlist};
+use spice_timing::{self as timing, Phase, Size};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -348,46 +349,54 @@ fn run_all(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResult>, 
     let mut results = netlist
         .analyses
         .iter()
-        .map(|a| match *a {
-            Analysis::Op => {
-                let (x, _) = dc_solution(&circuit, options, DcMode::Op)?;
-                Ok(AnalysisResult::Op(op_point(&circuit, &x)))
-            }
-            Analysis::Dc(ref sweep) => sweep::run(netlist, sweep, options).map(AnalysisResult::Dc),
-            Analysis::Tran {
-                tstep,
-                tstop,
-                tstart,
-                tmax,
-                uic,
-            } => {
-                let tran = Tran { tstep, tstop };
-                let h_max = tran::largest_step(&circuit, &tran, tstart, tmax);
-                let start = initial::start(&circuit, options, tran, h_max, uic)?;
-                tran::run(&circuit, start, tran, tstart, h_max, options).map(AnalysisResult::Tran)
-            }
-            Analysis::Ac(ref sweep) => {
-                Linearized::at_op(&circuit, options, |l| ac::sweep(l, sweep.frequencies()))
-                    .map(AnalysisResult::Ac)
-            }
-            Analysis::Tf(ref card) => {
-                Linearized::at_op(&circuit, options, |l| tf::run(netlist, l, card))
-                    .map(AnalysisResult::Tf)
-            }
-            Analysis::Sens(ref card) => {
-                Linearized::at_op(&circuit, options, |l| sens::run(netlist, l, card))
-                    .map(AnalysisResult::Sens)
-            }
-            Analysis::Noise(ref card) => {
-                Linearized::at_op(&circuit, options, |l| noise::run(netlist, l, card))
-                    .map(AnalysisResult::Noise)
-            }
-            Analysis::Pz(ref card) => {
-                Linearized::at_op(&circuit, options, |l| pz::run(netlist, l, card))
-                    .map(AnalysisResult::Pz)
+        .map(|a| {
+            let _t = timing::analysis(card_name(a));
+            timing::size(Size::Devices, circuit.devices.len());
+            match *a {
+                Analysis::Op => {
+                    let (x, _) = dc_solution(&circuit, options, DcMode::Op)?;
+                    Ok(AnalysisResult::Op(op_point(&circuit, &x)))
+                }
+                Analysis::Dc(ref sweep) => {
+                    sweep::run(netlist, sweep, options).map(AnalysisResult::Dc)
+                }
+                Analysis::Tran {
+                    tstep,
+                    tstop,
+                    tstart,
+                    tmax,
+                    uic,
+                } => {
+                    let tran = Tran { tstep, tstop };
+                    let h_max = tran::largest_step(&circuit, &tran, tstart, tmax);
+                    let start = initial::start(&circuit, options, tran, h_max, uic)?;
+                    tran::run(&circuit, start, tran, tstart, h_max, options)
+                        .map(AnalysisResult::Tran)
+                }
+                Analysis::Ac(ref sweep) => {
+                    Linearized::at_op(&circuit, options, |l| ac::sweep(l, sweep.frequencies()))
+                        .map(AnalysisResult::Ac)
+                }
+                Analysis::Tf(ref card) => {
+                    Linearized::at_op(&circuit, options, |l| tf::run(netlist, l, card))
+                        .map(AnalysisResult::Tf)
+                }
+                Analysis::Sens(ref card) => {
+                    Linearized::at_op(&circuit, options, |l| sens::run(netlist, l, card))
+                        .map(AnalysisResult::Sens)
+                }
+                Analysis::Noise(ref card) => {
+                    Linearized::at_op(&circuit, options, |l| noise::run(netlist, l, card))
+                        .map(AnalysisResult::Noise)
+                }
+                Analysis::Pz(ref card) => {
+                    Linearized::at_op(&circuit, options, |l| pz::run(netlist, l, card))
+                        .map(AnalysisResult::Pz)
+                }
             }
         })
         .collect::<Result<Vec<_>, SimError>>()?;
+    let _t = timing::enter(Phase::Results);
     let measured = (!netlist.measures.is_empty())
         .then(|| measure::run(netlist, &results).map(AnalysisResult::Meas))
         .transpose()?;
@@ -399,6 +408,20 @@ fn run_all(netlist: &Netlist, options: &Options) -> Result<Vec<AnalysisResult>, 
     results.extend(measured);
     results.extend(series);
     Ok(results)
+}
+
+/// The name of an analysis's card.
+fn card_name(a: &Analysis) -> &'static str {
+    match a {
+        Analysis::Op => ".op",
+        Analysis::Dc(_) => ".dc",
+        Analysis::Tran { .. } => ".tran",
+        Analysis::Ac(_) => ".ac",
+        Analysis::Tf(_) => ".tf",
+        Analysis::Sens(_) => ".sens",
+        Analysis::Noise(_) => ".noise",
+        Analysis::Pz(_) => ".pz",
+    }
 }
 
 /// The DC operating point, as a vector of every unknown (internal nodes
@@ -423,6 +446,7 @@ pub(crate) fn dc_solution(
 /// Every nonlinear device's starting evaluation points for a DC solution
 /// from scratch.
 pub(crate) fn dc_start(c: &Circuit) -> Vec<f64> {
+    let _t = timing::enter(Phase::EvalPoints);
     let mut eval = vec![0.0; c.eval_len];
     for (d, slot, _) in c.nonlinear() {
         d.dc_start(&mut eval[slot]);
@@ -465,6 +489,7 @@ pub(crate) fn dc_newton(
 
 /// The reported part of a DC solution.
 fn op_point(c: &Circuit, x: &[f64]) -> OpPoint {
+    let _t = timing::enter(Phase::Results);
     OpPoint {
         voltages: c
             .u

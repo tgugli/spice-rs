@@ -61,6 +61,7 @@ use faer::sparse::SymbolicSparseColMatRef;
 
 use block::BlockLu;
 use extended::{Double, Scalar};
+use spice_timing::{self as timing, Counter, Phase, Size};
 
 /// The largest accepted 1-norm condition number of the equilibrated matrix.
 /// Refinement converges while `condition * f64::EPSILON` is well below 1
@@ -733,6 +734,8 @@ impl Pattern {
     /// first use: the block solver has its own.
     fn order(&self, a: &Csc) -> &Ordering {
         self.order.get_or_init(|| {
+            let _t = timing::enter(Phase::Order);
+            timing::count(Counter::Orderings, 1);
             Work::count(|w| w.orderings += 1);
             Ordering::of(a)
         })
@@ -1466,6 +1469,7 @@ impl<T: Scalar> SparseLu<T> {
             w.fresh_factorizations += 1;
             w.most_entries = w.most_entries.max(l + u);
         });
+        timing::size(Size::FactorEntries, l + u);
         Ok(lu)
     }
 
@@ -1478,6 +1482,8 @@ impl<T: Scalar> SparseLu<T> {
     fn refactor(&mut self, a: &Csc<T>) -> Result<bool, SolveError> {
         let n = self.n;
         debug_assert_eq!(a.n, n);
+        let (l, u) = self.nnz();
+        timing::size(Size::FactorEntries, l + u);
         let mut x = vec![T::default(); n];
         for j in 0..n {
             let c = self.col_perm[j];
@@ -1790,6 +1796,7 @@ fn solve_cached(
     if sys.n == 0 {
         return Err(SolveError::Empty);
     }
+    let _t = timing::enter(Phase::Assemble);
     let last = LAST
         .with(|last| last.borrow_mut().take())
         .and_then(|mut c| match c.pattern.fit(sys) {
@@ -1872,6 +1879,10 @@ fn solve_once(
             }
         }
     }
+    timing::count(Counter::Systems, 1);
+    if solver == LinearSolver::Extended {
+        timing::count(Counter::Extended, 1);
+    }
     let mut lu = None;
     let refined = refine(
         sys,
@@ -1916,6 +1927,18 @@ fn solve_once(
     Solved { result, lu, draft }
 }
 
+/// Time a factorization that chooses its pivots.
+fn factoring() -> timing::InPhase {
+    timing::count(Counter::Factorizations, 1);
+    timing::enter(Phase::Factor)
+}
+
+/// Time a factorization with the last one's pivots.
+fn refactoring() -> timing::InPhase {
+    timing::count(Counter::Refactorizations, 1);
+    timing::enter(Phase::Refactor)
+}
+
 /// Factor `a`, which has structure `pattern`, with `solver`, reusing what it
 /// can of `last_lu`, that solver's factorization of a matrix with the same
 /// structure.
@@ -1927,8 +1950,14 @@ fn factor(
 ) -> Result<Factors, SolveError> {
     if solver == LinearSolver::Block {
         let lu = match last_lu {
-            Some(Factors::Block(mut lu)) => lu.refactor(a).map(|()| lu),
-            _ => BlockLu::factor(a).map(Box::new),
+            Some(Factors::Block(mut lu)) => {
+                let _t = refactoring();
+                lu.refactor(a).map(|()| lu)
+            }
+            _ => {
+                let _t = factoring();
+                BlockLu::factor(a).map(Box::new)
+            }
         };
         // This error is never reported: `solve_cached` goes on to the
         // sparse solver.
@@ -1939,11 +1968,14 @@ fn factor(
             });
     }
     if let Some(Factors::Sparse(mut lu)) = last_lu {
+        let _t = refactoring();
         if lu.refactor(a)? {
             return Ok(Factors::Sparse(lu));
         }
     }
-    SparseLu::factor(a, pattern.order(a)).map(|lu| Factors::Sparse(Box::new(lu)))
+    let order = pattern.order(a);
+    let _t = factoring();
+    SparseLu::factor(a, order).map(|lu| Factors::Sparse(Box::new(lu)))
 }
 
 /// The factorization of `sys` in double-double, assembled from its terms and
@@ -1963,11 +1995,14 @@ fn factor_extended(
         }
     }
     if let Some(Factors::Extended(mut lu)) = last_lu {
+        let _t = refactoring();
         if lu.refactor(&exact)? {
             return Ok(Factors::Extended(lu));
         }
     }
-    let lu = SparseLu::factor(&exact, pattern.order(a))?;
+    let order = pattern.order(a);
+    let _t = factoring();
+    let lu = SparseLu::factor(&exact, order)?;
     Ok(Factors::Extended(Box::new(lu)))
 }
 
@@ -2012,6 +2047,7 @@ impl Refined {
     /// one. (The block solver can't even see one that is nothing else, as
     /// [`SparseLu`] does.)
     fn settled<F: Factorization>(&mut self, sys: &System, lu: &F) -> bool {
+        let _t = timing::enter(Phase::Check);
         // Refinement can stop at its step limit with `x` still changing in
         // the last digits. The correction is kept for `verify`.
         let correction = self
@@ -2092,7 +2128,11 @@ fn refine<F: Factorization>(
         }
     }
 
+    timing::size(Size::Equations, n);
+    timing::size(Size::MatrixEntries, scaled.val.len());
+
     let lu: &F = keep.insert(factor(&scaled, &rs, &cs)?);
+    let _t = timing::enter(Phase::Solve);
     let solve_scaled = |rhs: &[f64]| solve_scaled(lu, &rs, &cs, rhs);
     let mut x = solve_scaled(b);
     // Iterative refinement with the residual computed in double-double
@@ -2106,6 +2146,7 @@ fn refine<F: Factorization>(
     // exactly the correction the error estimate below needs.
     let mut correction = None;
     for _ in 0..MAX_REFINEMENT_STEPS {
+        timing::count(Counter::Refinements, 1);
         let dx = solve_scaled(&sys.residual(&x));
         let step = dx.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
         if !step.is_finite() || step >= last_step {
@@ -2142,6 +2183,8 @@ fn verify<F: Factorization>(
     r: Refined,
     lu: &F,
 ) -> Result<(Solution, Vec<f64>), SolveError> {
+    let _t = timing::enter(Phase::Check);
+    timing::count(Counter::Checks, 1);
     let Refined {
         scaled,
         rs,

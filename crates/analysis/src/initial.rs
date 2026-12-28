@@ -31,6 +31,7 @@ use crate::past::Logs;
 use crate::stepping::dc_solve;
 use crate::{dc_newton, dc_start, Options, SimError};
 use spice_devices::{DcMode, History, Lin, Method, Step, Tran};
+use spice_timing::{self as timing, Phase};
 
 /// The conductance that holds a node at its voltage, S (ngspice's).
 const HOLD_G: f64 = 1e10;
@@ -306,6 +307,7 @@ pub(crate) fn settle(
 /// accepted solution `x` and its history. The points the last solve ended
 /// at won't do: a switch's hold its state from before that solve.
 fn restart(c: &Circuit, x: &[f64], hist: &[History], eval: &mut [f64]) {
+    let _t = timing::enter(Phase::EvalPoints);
     for (d, slot, states) in c.nonlinear() {
         d.eval_from(x, &hist[states], &mut eval[slot]);
     }
@@ -313,6 +315,7 @@ fn restart(c: &Circuit, x: &[f64], hist: &[History], eval: &mut [f64]) {
 
 /// Record an accepted step in the history.
 pub(crate) fn accept(c: &Circuit, step: &Step, x: &[f64], eval: &[f64], hist: &mut [History]) {
+    let _t = timing::enter(Phase::Currents);
     let before: Vec<f64> = hist.iter().map(|h| h.y).collect();
     for (d, slot) in c.devices.iter().zip(&c.slots) {
         if let Some(r) = d.reactive() {
