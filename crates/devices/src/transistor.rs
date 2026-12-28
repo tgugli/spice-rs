@@ -15,13 +15,13 @@ use crate::{
     Quantity, Reactive, Step, Tran, Unknowns, SETTLED,
 };
 use spice_compact::Polarity;
-use spice_mna::System;
+use spice_mna::{Block, System, ENDS};
 
 /// One of a transistor's ends, as its model numbers them.
 pub(crate) type End = usize;
 
 /// The most ends a model numbers.
-const MOST_ENDS: usize = 5;
+const MOST_ENDS: usize = ENDS;
 /// The most voltages a model is evaluated at, or that control one flow.
 const MOST_VOLTAGES: usize = 4;
 /// The most state variables a model has.
@@ -68,6 +68,11 @@ pub(crate) trait Model {
 
     /// State variable `j` at `v`.
     fn state(&self, j: usize, v: &[f64]) -> f64;
+
+    /// Add every state variable at `v` at the end of `out`.
+    fn all_states(&self, v: &[f64], out: &mut Vec<f64>) {
+        out.extend((0..self.states().len()).map(|j| self.state(j, v)));
+    }
 
     /// Hand every charge at `v` to `f`, as `f(j, charge, rounding)`: `j` is
     /// the charge's state variable, and `rounding` the size of the terms it
@@ -327,6 +332,10 @@ impl<M: Model> Reactive for Transistor<M> {
         self.at(x, |v| self.model.state(j, v))
     }
 
+    fn all_states(&self, x: &[f64], out: &mut Vec<f64>) {
+        self.at(x, |v| self.model.all_states(v, out));
+    }
+
     fn tran_init(&self, x_op: &[f64], hist: &mut [History]) {
         self.at(x_op, |v| self.rest(v, hist));
     }
@@ -403,6 +412,22 @@ impl<M: Model> Nonlinear for Transistor<M> {
 
     fn allow_tangents(&self, volts: f64) {
         self.model.allow_tangents(volts);
+    }
+
+    fn ends(&self) -> Option<&[Node]> {
+        Some(&self.ends)
+    }
+
+    fn load_block(&self, eval: &[f64], charges: Option<(&Step, &[History])>, block: &mut Block) {
+        let sign = self.sign();
+        let mut add = |flow: &Flow, (a, c): (f64, f64)| {
+            let controls = flow.controls.iter().map(|&(p, n, v, d)| (p, n, v, a * d));
+            block.current((flow.from, flow.to), sign, a * flow.value + c, controls);
+        };
+        self.model.currents(eval, |flow| add(flow, (1.0, 0.0)));
+        if let Some((step, hist)) = charges {
+            self.charge_currents_at(eval, step, hist, |flow, by, _| add(flow, by));
+        }
     }
 
     fn load(&self, sys: &mut System, eval: &[f64]) {

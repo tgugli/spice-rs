@@ -107,7 +107,7 @@ fn lte_abstol(q: Quantity, options: &Options) -> f64 {
         Quantity::Current => LTE_ABSTOL_I.min(options.abstol),
         Quantity::Charge => LTE_ABSTOL_Q,
         // No error control: any error is allowed.
-        Quantity::Untracked => f64::INFINITY,
+        Quantity::Untracked | Quantity::Kept => f64::INFINITY,
     }
 }
 
@@ -208,8 +208,8 @@ pub(super) fn divided_difference(z: &[f64], f: &[f64]) -> f64 {
 }
 
 /// [`divided_difference`] at the times `z`, for each of many signals: `f` has
-/// the values of all of them at each time.
-pub(super) fn divided_differences<const M: usize>(z: [f64; M], f: [&[f64]; M]) -> Vec<f64> {
+/// the values of all of them at each time. They are left in `out`.
+fn divided_differences<const M: usize>(z: [f64; M], f: [&[f64]; M], out: &mut Vec<f64>) {
     let n = f[0].len();
     let f = f.map(|f| &f[..n]);
     // (Lengths and times known beforehand let the compiler work on several
@@ -217,7 +217,7 @@ pub(super) fn divided_differences<const M: usize>(z: [f64; M], f: [&[f64]; M]) -
     let gaps: [[f64; M]; M] = std::array::from_fn(|k| {
         std::array::from_fn(|i| if i + k < M { z[i + k] - z[i] } else { 0.0 })
     });
-    let mut out = vec![0.0; n];
+    out.resize(n, 0.0);
     for (j, out) in out.iter_mut().enumerate() {
         let mut dd: [f64; M] = std::array::from_fn(|i| f[i][j]);
         for (k, gaps) in gaps.iter().enumerate().skip(1) {
@@ -227,7 +227,6 @@ pub(super) fn divided_differences<const M: usize>(z: [f64; M], f: [&[f64]; M]) -
         }
         *out = dd[0];
     }
-    out
 }
 
 /// Whether a signal has gone up and down with every one of its last steps,
@@ -304,6 +303,11 @@ pub(super) struct Control<'a> {
     /// How many times what is allowed an error has to be for the step to be
     /// taken again.
     rejects_above: f64,
+    /// See [`Control::differences`].
+    differences: Vec<f64>,
+    /// The divided difference of each unknown over the last interval that
+    /// [`Control::interpolation`] judged (kept for its memory).
+    signal_differences: Vec<f64>,
 }
 
 impl<'a> Control<'a> {
@@ -318,6 +322,8 @@ impl<'a> Control<'a> {
         Control {
             state_bins: c.states.iter().map(state_bin).collect(),
             states: Vec::new(),
+            differences: Vec::new(),
+            signal_differences: Vec::new(),
             rejects_above: match options.engine {
                 Engine::Checked => 1.0,
                 Engine::Fast => FAST_REJECT,
@@ -344,11 +350,12 @@ impl<'a> Control<'a> {
         let step = trial.step.h;
         self.states.clear();
         for (r, _) in self.c.reactive() {
-            let values = (0..r.states().len()).map(|j| r.state(j, &trial.x));
-            self.states.extend(values);
+            r.all_states(&trial.x, &mut self.states);
         }
         self.fill_bins(trial, now);
-        let truncation = self.truncation(trial, now, segment);
+        let mut differences = std::mem::take(&mut self.differences);
+        let truncation = self.truncation(trial, now, segment, &mut differences);
+        self.differences = differences;
         // The delayed devices' records, once there are three points without
         // a corner between them.
         let (delayed, delayed_first) = if segment.len() >= 2 && !trial.event {
@@ -458,8 +465,15 @@ impl<'a> Control<'a> {
     }
 
     /// The local truncation error of every state. The second step after a
-    /// breakpoint also judges the first.
-    fn truncation(&self, trial: &Trial, now: &State, segment: &Segment) -> Truncation {
+    /// breakpoint also judges the first. `differences` is set to what
+    /// [`Control::differences`] gives.
+    fn truncation(
+        &self,
+        trial: &Trial,
+        now: &State,
+        segment: &Segment,
+        differences: &mut Vec<f64>,
+    ) -> Truncation {
         let c = self.c;
         let step = trial.step.h;
         let mut errors = Truncation {
@@ -472,32 +486,39 @@ impl<'a> Control<'a> {
         let (t, new) = (trial.step.t, &self.states[..]);
         let mut old = segment.newest_first();
         let (Some(a), Some(b)) = (old.next(), old.next()) else {
+            differences.clear();
             return errors;
         };
-        let differences = match trial.step.method {
-            Method::BackwardEuler => divided_differences([t, a.t, b.t], [new, &a.y, &b.y]),
-            Method::Trapezoidal | Method::Gear2 { .. } => {
-                let Some(c) = old.next() else {
-                    return errors;
-                };
-                divided_differences([t, a.t, b.t, c.t], [new, &a.y, &b.y, &c.y])
+        // What a state's divided difference times this is its error.
+        let scale = match trial.step.method {
+            Method::BackwardEuler => step * step,
+            Method::Trapezoidal => step * step * step / 2.0,
+            Method::Gear2 { ratio } => {
+                let p = step / ratio;
+                step * step * (step + p) * (step + p) / (2.0 * step + p)
             }
         };
-        let first = (segment.len() == 2).then(|| segment.first_step());
-        for (j, (&y_new, dd)) in new.iter().zip(differences).enumerate() {
-            let dd = dd.abs();
-            let lte = match trial.step.method {
-                Method::BackwardEuler => step * step * dd,
-                Method::Trapezoidal => step * step * step / 2.0 * dd,
-                Method::Gear2 { ratio } => {
-                    let p = step / ratio;
-                    step * step * (step + p) * (step + p) / (2.0 * step + p) * dd
-                }
+        if trial.step.method == Method::BackwardEuler {
+            divided_differences([t, a.t, b.t], [new, &a.y, &b.y], differences);
+        } else {
+            let Some(c) = old.next() else {
+                differences.clear();
+                return errors;
             };
+            let values = [new, &a.y, &b.y, &c.y];
+            divided_differences([t, a.t, b.t, c.t], values, differences);
+        }
+        let first = (segment.len() == 2).then(|| segment.first_step());
+        for (j, (&y_new, dd)) in new.iter().zip(&*differences).enumerate() {
+            if !c.states[j].is_tracked() {
+                continue;
+            }
+            let dd = dd.abs();
+            let lte = scale * dd;
             let peak = y_new.abs().max(now.state_peak[j]);
             let reference = match c.states[j] {
                 Quantity::Voltage => self.bins.reference(self.state_bins[j], peak),
-                Quantity::Current | Quantity::Charge | Quantity::Untracked => peak,
+                _ => peak,
             };
             let allowed = self.lte_reltol * reference + lte_abstol(c.states[j], self.options);
             if lte / allowed > errors.ratio {
@@ -508,7 +529,17 @@ impl<'a> Control<'a> {
                 errors.first = errors.first.max(h1 * h1 * dd / allowed);
             }
         }
+        if trial.step.method == Method::BackwardEuler {
+            differences.clear();
+        }
         errors
+    }
+
+    /// The divided difference of each state that is tracked over the last step
+    /// that was judged and the three points before it. Empty if there weren't
+    /// three.
+    pub(super) fn differences(&self) -> &[f64] {
+        &self.differences
     }
 
     /// The second step's own interpolation error of the branch currents,
@@ -531,7 +562,12 @@ impl<'a> Control<'a> {
     /// it belongs to: from the second divided difference over the last three
     /// points of the segment (none yet right after a breakpoint, where a
     /// kink at a sample point is represented exactly anyway).
-    fn interpolation(&self, trial: &Trial, now: &State, segment: &Segment) -> (f64, Option<usize>) {
+    fn interpolation(
+        &mut self,
+        trial: &Trial,
+        now: &State,
+        segment: &Segment,
+    ) -> (f64, Option<usize>) {
         let nodes = self.c.u.nodes.len();
         let step = trial.step.h;
         let Some([p0, p1]) = segment.last_two() else {
@@ -545,7 +581,9 @@ impl<'a> Control<'a> {
             2 => &self.reported[..nodes],
             _ => &self.reported[..],
         };
-        let differences = divided_differences([trial.step.t, p1.t, p0.t], [&trial.x, &p1.x, &p0.x]);
+        let times = [trial.step.t, p1.t, p0.t];
+        let differences = &mut self.signal_differences;
+        divided_differences(times, [&trial.x, &p1.x, &p0.x], differences);
         let (mut interp, mut worst): (f64, _) = (0.0, None);
         for &(k, abstol) in settled {
             let dd = differences[k];
@@ -660,8 +698,9 @@ mod tests {
         let t = [0.4, 0.3, 0.1, -0.2];
         let y: [Vec<f64>; 4] =
             std::array::from_fn(|i| (0..5).map(|j| (t[i] * j as f64).sin()).collect());
-        let all = divided_differences(t, y.each_ref().map(|y| &y[..]));
-        let first = divided_differences([t[0], t[1], t[2]], [&y[0], &y[1], &y[2]]);
+        let (mut all, mut first) = (Vec::new(), vec![1.0; 7]);
+        divided_differences(t, y.each_ref().map(|y| &y[..]), &mut all);
+        divided_differences([t[0], t[1], t[2]], [&y[0], &y[1], &y[2]], &mut first);
         for j in 0..5 {
             let of = y.each_ref().map(|y| y[j]);
             assert_eq!(all[j], divided_difference(&t, &of));

@@ -130,6 +130,7 @@
 
 use crate::device::{Depletion, Extras};
 use crate::limiting::pnjlim;
+use crate::recent::{Recent, Tangent};
 use crate::series::{siemens, Lead};
 use crate::temperature::{kelvin, Temps};
 use crate::transistor::{
@@ -372,25 +373,10 @@ impl BjtModel {
             gmin: GMIN,
             rbm,
             inv_irb: inverse_or_zero(irb),
-            depl_be: Depletion {
-                cj: cje,
-                vj: vje,
-                m: mje,
-                fc,
-            },
-            depl_bc: Depletion {
-                cj: cjc,
-                vj: vjc,
-                m: mjc,
-                fc,
-            },
+            depl_be: Depletion::new(cje, vje, mje, fc),
+            depl_bc: Depletion::new(cjc, vjc, mjc, fc),
             // ngspice's substrate capacitance is linear from zero bias up.
-            depl_sub: Depletion {
-                cj: cjs,
-                vj: vjs,
-                m: mjs,
-                fc: 0.0,
-            },
+            depl_sub: Depletion::new(cjs, vjs, mjs, 0.0),
             xcjc,
             tf,
             xtf,
@@ -576,9 +562,12 @@ impl BjtModel {
     /// internal collector voltage `vbx` (all NPN-normalized) and substrate
     /// junction voltage `vsub`, as ngspice's `bjtload.c` computes them.
     pub fn charges(&self, vbe: f64, vbc: f64, vbx: f64, vsub: f64) -> Charges {
-        let tr = self.transport(vbe, vbc);
+        self.charges_of(&self.transport(vbe, vbc), vbe, vbc, vbx, vsub)
+    }
+
+    fn charges_of(&self, tr: &Transport, vbe: f64, vbc: f64, vbx: f64, vsub: f64) -> Charges {
         let (qe, ce) = self.depl_be.eval(vbe);
-        let (qd, cde, cdc) = self.forward_diffusion(&tr, vbe, vbc);
+        let (qd, cde, cdc) = self.forward_diffusion(tr, vbe, vbc);
         let (qc, cc) = self.depl_bc.eval(vbc);
         let (qx, cx) = self.depl_bc.eval(vbx);
         let outside = 1.0 - self.xcjc;
@@ -769,6 +758,45 @@ struct Bjt {
     /// Scaled for the area factors and the multiplier.
     model: BjtModel,
     vcrit: f64,
+    recent: Recent<Evaluation, 4>,
+}
+
+/// What the model gives at one set of voltages.
+#[derive(Clone, Copy)]
+struct Evaluation {
+    transport: Transport,
+    op: OpPoint,
+    /// The substrate's as the circuit has it. `None` if only the currents were
+    /// asked for.
+    charges: Option<Charges>,
+}
+
+impl Tangent<4> for Evaluation {
+    fn follow(&self, from: [f64; 4], to: [f64; 4]) -> Option<Evaluation> {
+        let [be, bc, bb, sub] = std::array::from_fn(|k| to[k] - from[k]);
+        let (tr, op) = (&self.transport, &self.op);
+        let along = |(q, c): (f64, f64), dv: f64| (q + c * dv, c);
+        Some(Evaluation {
+            transport: Transport {
+                cbe: tr.cbe + tr.gbe * be,
+                cbc: tr.cbc + tr.gbc * bc,
+                qb: tr.qb + tr.dqbdve * be + tr.dqbdvc * bc,
+                ..*tr
+            },
+            op: OpPoint {
+                transport: op.transport + (op.gm + op.go) * be - op.go * bc,
+                ibe: op.ibe + op.gpi * be,
+                ibc: op.ibc + op.gmu * bc,
+                ..*op
+            },
+            charges: self.charges.map(|q| Charges {
+                be: (q.be.0 + q.be.1 * be + q.be.2 * bc, q.be.1, q.be.2),
+                bc: along(q.bc, bc),
+                bx: along(q.bx, bb + bc),
+                sub: along(q.sub, sub),
+            }),
+        })
+    }
 }
 
 /// The ends, as [`Bjt`] numbers them: the internal nodes, then the base's
@@ -852,7 +880,14 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
         ic: e.card.ic.clone(),
     };
     let vcrit = model.vcrit();
-    Ok(Box::new(Transistor::new(instance, Bjt { model, vcrit })))
+    Ok(Box::new(Transistor::new(
+        instance,
+        Bjt {
+            model,
+            vcrit,
+            recent: Recent::default(),
+        },
+    )))
 }
 
 impl Bjt {
@@ -866,16 +901,34 @@ impl Bjt {
         }
     }
 
+    /// What `then` makes of the model at `v`, with the charges if they are `needed`.
+    fn at<R>(&self, v: &[f64], needed: bool, then: impl FnOnce(&Evaluation) -> R) -> R {
+        let eval = |[vbe, vbc, vbb, vsub]: [f64; 4]| {
+            let transport = self.model.transport(vbe, vbc);
+            Evaluation {
+                transport,
+                op: self.model.currents(&transport, vbe, vbc),
+                charges: needed.then(|| {
+                    // The substrate junction is the same way round for either
+                    // polarity: its voltage and charge are the circuit's.
+                    let sign = self.model.polarity.sign();
+                    // The base terminal to the internal collector is across the
+                    // base resistance and the B-C junction.
+                    let (vbx, vsub) = (vbb + vbc, sign * vsub);
+                    let mut q = self.model.charges_of(&transport, vbe, vbc, vbx, vsub);
+                    q.sub.0 *= sign;
+                    q
+                }),
+            }
+        };
+        let v = [v[VBE], v[VBC], v[VBB], v[VSUB]];
+        let enough = |e: &Evaluation| !needed || e.charges.is_some();
+        self.recent.at(v, enough, eval, then)
+    }
+
     fn charges_at(&self, v: &[f64]) -> Charges {
-        // The substrate junction is the same way round for either polarity:
-        // its voltage and charge are the circuit's.
-        let sign = self.model.polarity.sign();
-        // The base terminal to the internal collector is across the base
-        // resistance and the B-C junction.
-        let vbx = v[VBB] + v[VBC];
-        let mut q = self.model.charges(v[VBE], v[VBC], vbx, sign * v[VSUB]);
-        q.sub.0 *= sign;
-        q
+        self.at(v, true, |e| e.charges)
+            .expect("they were asked for")
     }
 
     /// Excess phase in the transient: the forward transport current `i`
@@ -916,6 +969,10 @@ impl TransistorModel for Bjt {
         v[VBE] = self.vcrit;
     }
 
+    fn allow_tangents(&self, volts: f64) {
+        self.recent.allow(volts);
+    }
+
     /// `ic=` gives `vbe` and `vce`.
     fn initial(&self, ic: &[f64], v: &mut [f64]) {
         let vce = ic.get(1).copied().unwrap_or(v[VBE] - v[VBC]);
@@ -943,7 +1000,7 @@ impl TransistorModel for Bjt {
     /// connected.)
     fn currents(&self, v: &[f64], mut f: impl FnMut(&Flow)) {
         let (vbe, vbc) = (v[VBE], v[VBC]);
-        let op = self.model.eval(vbe, vbc);
+        let op = self.at(v, self.model.stores_charge(), |e| e.op);
         f(&Flow {
             from: COLLECTOR,
             to: EMITTER,
@@ -990,17 +1047,25 @@ impl TransistorModel for Bjt {
     }
 
     fn states(&self) -> &'static [Quantity] {
-        use Quantity::{Charge, Untracked};
+        use Quantity::{Charge, Kept};
         if self.model.stores_charge() {
-            &[Charge, Charge, Charge, Charge, Untracked]
+            &[Charge, Charge, Charge, Charge, Kept]
         } else {
             &[]
         }
     }
 
     fn state(&self, j: usize, v: &[f64]) -> f64 {
+        if j == DELAY {
+            return 0.0;
+        }
         let q = self.charges_at(v);
-        [q.be.0, q.bc.0, q.bx.0, q.sub.0, 0.0][j]
+        [q.be.0, q.bc.0, q.bx.0, q.sub.0][j]
+    }
+
+    fn all_states(&self, v: &[f64], out: &mut Vec<f64>) {
+        let q = self.charges_at(v);
+        out.extend([q.be.0, q.bc.0, q.bx.0, q.sub.0, 0.0]);
     }
 
     fn charges(&self, v: &[f64], _: &[History], mut f: impl FnMut(usize, &Flow, f64)) {

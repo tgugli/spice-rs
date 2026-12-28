@@ -11,7 +11,7 @@
 use super::Params;
 use crate::circuit::Circuit;
 use spice_devices::{Lin, Nonlinear};
-use spice_mna::{End, Entry, Fixed, Quick, Row, System};
+use spice_mna::{Block, End, Entry, Fixed, Quick, Row, System};
 use spice_timing::{self as timing, Counter, Phase};
 use std::ops::Range;
 
@@ -86,6 +86,18 @@ impl FastState {
             }
         };
         let mut one = self.one.take().unwrap_or_else(|| System::new(c.u.len()));
+        let replace = |quick: &mut Quick, one: &mut System, k: usize, part: Part, eval: &[f64]| {
+            let (d, slot, states) = part;
+            if d.ends().is_some() {
+                let charges = (!states.is_empty()).then(|| (step, &hist[states]));
+                let mut block = Block::default();
+                d.load_block(&eval[slot], charges, &mut block);
+                return quick.replace_block(k + 1, &block);
+            }
+            one.clear();
+            stamp(one, (d, slot, states), eval);
+            quick.replace(k + 1, one)
+        };
         let mut fits = self.loaded && self.load_linear(lin);
         if fits {
             let _t = timing::enter(Phase::Linearize);
@@ -96,9 +108,7 @@ impl FastState {
                     continue;
                 }
                 at.copy_from_slice(now);
-                one.clear();
-                stamp(&mut one, part, eval);
-                fits = fits && self.quick.replace(k + 1, &one);
+                fits = fits && replace(&mut self.quick, &mut one, k, part, eval);
             }
         } else {
             self.points.clear();
@@ -109,6 +119,11 @@ impl FastState {
             timing::count(Counter::TranIterations, 1);
             if !fits {
                 self.load(c, lin, stamp);
+                for (k, part) in c.nonlinear().enumerate() {
+                    if part.0.ends().is_some() {
+                        replace(&mut self.quick, &mut one, k, part, &self.points).then_some(())?;
+                    }
+                }
             }
             let x = self.quick.solve().ok()?;
             let _t = timing::enter(Phase::Linearize);
@@ -119,10 +134,7 @@ impl FastState {
                     continue;
                 }
                 settled = false;
-                one.clear();
-                stamp(&mut one, part, &self.points);
-                // (A transistor whose drain and source trade places doesn't fit.)
-                fits = fits && self.quick.replace(k + 1, &one);
+                fits = fits && replace(&mut self.quick, &mut one, k, part, &self.points);
             }
             if settled {
                 self.one = Some(one);
@@ -152,7 +164,8 @@ impl FastState {
             self.ends.push(all.end());
         }
         drop(linearizing);
-        self.quick.load(all, &self.ends);
+        let blocks: Vec<_> = c.nonlinear().map(|(d, _, _)| d.ends()).collect();
+        self.quick.load(all, &self.ends, &blocks);
         let mut fixed = self.quick.fixed();
         for l in steady {
             Slots::of(l, &fixed).add(l, l, &mut fixed);

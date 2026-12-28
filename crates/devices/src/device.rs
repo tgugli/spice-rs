@@ -32,7 +32,7 @@
 
 use crate::temperature::{kelvin, thermal_voltage_at, Temps};
 use crate::{DeviceError, Lin, Node, NoiseSource, T_NOMINAL};
-use spice_mna::System;
+use spice_mna::{Block, System};
 use spice_netlist::{layout, Element, Model, Netlist, OptionValue};
 
 /// The error for an element whose device is registered but not implemented
@@ -466,6 +466,15 @@ pub enum Quantity {
     /// History the device keeps for itself, with no error control of its
     /// own: [`Reactive::state`] isn't meaningful for it (return 0).
     Untracked,
+    /// The same, but the device doesn't integrate it either.
+    Kept,
+}
+
+impl Quantity {
+    /// Whether the step control judges its error.
+    pub fn is_tracked(self) -> bool {
+        !matches!(self, Quantity::Untracked | Quantity::Kept)
+    }
 }
 
 /// A circuit element as the analyses see it.
@@ -734,6 +743,17 @@ pub trait Nonlinear {
     /// evaluated to, ignores it.
     fn allow_tangents(&self, _volts: f64) {}
 
+    /// The nodes of the device's ends, if it has [`Nonlinear::load_block`].
+    fn ends(&self) -> Option<&[Node]> {
+        None
+    }
+
+    /// Add everything that [`Nonlinear::load`] stamps to `block` instead, and
+    /// what [`Nonlinear::load_charges`] does with `charges`.
+    fn load_block(&self, _eval: &[f64], _charges: Option<(&Step, &[History])>, _block: &mut Block) {
+        unreachable!("the device has no ends");
+    }
+
     /// Stamp the nonlinear part linearized at evaluation points `eval`, so
     /// that its stamped currents are exact there and tangent.
     fn load(&self, sys: &mut System, eval: &[f64]);
@@ -791,6 +811,11 @@ pub trait Reactive {
 
     /// The value of state `j` in solution `x`.
     fn state(&self, j: usize, x: &[f64]) -> f64;
+
+    /// Add the values of all states in solution `x` at the end of `out`.
+    fn all_states(&self, x: &[f64], out: &mut Vec<f64>) {
+        out.extend((0..self.states().len()).map(|j| self.state(j, x)));
+    }
 
     /// The state history at the transient run's operating point `x_op`:
     /// each state at its value there, with a zero derivative (capacitors
@@ -872,38 +897,54 @@ impl<C: Iterator<Item = (Node, Node, f64, f64)> + Clone> Branch<C> {
 /// v / VJ)^-M` below `FC VJ`, and its tangent line above.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Depletion {
-    /// Zero-bias capacitance, F.
+    /// Zero-bias capacitance, F. (The others can't be changed: `edge` depends on
+    /// them.)
     pub cj: f64,
     /// Junction potential, V. Positive.
-    pub vj: f64,
+    pub(crate) vj: f64,
     /// Grading coefficient, in [0, 1).
-    pub m: f64,
+    pub(crate) m: f64,
     /// Where the tangent line takes over, relative to `vj`; in [0, 1).
-    pub fc: f64,
+    pub(crate) fc: f64,
+    /// [`Depletion::powers`] there.
+    edge: (f64, f64),
 }
 
 impl Depletion {
+    /// With zero-bias capacitance `cj`, F, junction potential `vj`, V, grading
+    /// coefficient `m`, and the tangent line from `fc vj` up.
+    pub fn new(cj: f64, vj: f64, m: f64, fc: f64) -> Depletion {
+        let mut d = Depletion {
+            cj,
+            vj,
+            m,
+            fc,
+            edge: (0.0, 1.0),
+        };
+        d.edge = d.powers(fc * vj);
+        d
+    }
+
+    /// `(1 - v / vj)^(1 - m) - 1` and `(1 - v / vj)^-m`: the first without its
+    /// cancellation near zero. Divided by a short time step, that rounding
+    /// would be a current no Newton iteration can balance.
+    fn powers(&self, v: f64) -> (f64, f64) {
+        let ln = (-v / self.vj).ln_1p();
+        (((1.0 - self.m) * ln).exp_m1(), (-self.m * ln).exp())
+    }
+
     /// The charge, C (0 at `v = 0`), and the capacitance, F.
     pub fn eval(&self, v: f64) -> (f64, f64) {
-        let Depletion { cj, vj, m, fc } = *self;
+        let Depletion { cj, vj, m, fc, .. } = *self;
         if cj == 0.0 {
             return (0.0, 0.0);
         }
-        let below = |v: f64| {
-            // `1 - (1 - v / vj)^(1 - m)` without its cancellation near zero:
-            // divided by a short time step, that rounding would be a current
-            // no Newton iteration can balance.
-            let ln = (-v / vj).ln_1p();
-            (
-                -vj * cj * ((1.0 - m) * ln).exp_m1() / (1.0 - m),
-                cj * (-m * ln).exp(),
-            )
-        };
+        let below = |(q, c): (f64, f64)| (-vj * cj * q / (1.0 - m), cj * c);
         let vf = fc * vj;
         if v < vf {
-            return below(v);
+            return below(self.powers(v));
         }
-        let (q0, c0) = below(vf);
+        let (q0, c0) = below(self.edge);
         let slope = c0 * m / (vj * (1.0 - fc));
         let dv = v - vf;
         (q0 + dv * (c0 + 0.5 * slope * dv), c0 + slope * dv)
@@ -983,12 +1024,7 @@ mod tests {
     #[test]
     fn depletion_capacitance_is_the_derivative_and_continuous() {
         for (m, fc) in [(0.5, 0.5), (0.33, 0.8), (0.45, 0.0), (0.0, 0.5)] {
-            let d = Depletion {
-                cj: 2e-12,
-                vj: 0.7,
-                m,
-                fc,
-            };
+            let d = Depletion::new(2e-12, 0.7, m, fc);
             assert_eq!(d.eval(0.0).0, 0.0);
             assert!((d.eval(0.0).1 - 2e-12).abs() < 1e-26);
             for v in [-10.0, -1.0, -0.1, 0.2, 0.34, 0.36, 0.6, 0.8, 2.0] {

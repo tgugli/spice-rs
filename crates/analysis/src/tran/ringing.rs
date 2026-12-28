@@ -104,7 +104,7 @@ impl Middle {
 
 /// How a state rings.
 #[derive(Clone, Copy, Default)]
-pub(super) struct Ringing {
+struct Ringing {
     sums: Sums,
     /// `y` without its constant part, and its first and second integrals, as
     /// of the last point but one. All three forget at the rate `leak`, 1/s.
@@ -128,11 +128,64 @@ pub(super) struct Ringing {
     b: f64,
 }
 
+/// How every state of a circuit rings.
+#[derive(Clone, Default)]
+pub(super) struct Rings {
+    /// Each state. Empty if the circuit can't ring.
+    each: Vec<Ringing>,
+    /// The states that have a fit: the only ones whose history is corrected.
+    fitted: Vec<usize>,
+}
+
+impl Rings {
+    pub(super) fn new(states: usize) -> Rings {
+        Rings {
+            each: vec![Ringing::default(); states],
+            fitted: Vec::new(),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.each.is_empty()
+    }
+
+    /// Set the corrections in the states' history `hist` for a step of `h` by
+    /// `method`.
+    pub(super) fn correct(&self, method: Method, h: f64, hist: &mut [History]) {
+        for &j in &self.fitted {
+            self.each[j].correct(method, h, &mut hist[j]);
+        }
+    }
+
+    /// Take in the last four points of every state that `change` gives
+    /// something for: what [`Ringing::add`] needs of it. `hist` is no longer
+    /// corrected where that ends a fit.
+    pub(super) fn add(
+        &mut self,
+        middle: &Middle,
+        change: impl Fn(usize) -> Option<(f64, f64, f64)>,
+        hist: &mut [History],
+    ) {
+        for j in self.fitted.drain(..) {
+            (hist[j].lag, hist[j].shift) = (0.0, 0.0);
+        }
+        for (j, r) in self.each.iter_mut().enumerate() {
+            let Some((dy, difference, peak)) = change(j) else {
+                continue;
+            };
+            r.add(middle, dy, difference, peak);
+            if (r.a, r.b) != (0.0, 0.0) {
+                self.fitted.push(j);
+            }
+        }
+    }
+}
+
 impl Ringing {
     /// Take in the state's last four points: its change `dy` over the middle
     /// one of the three intervals, where the four points give `y'''`, and
     /// their divided difference. `peak` is its largest magnitude so far.
-    pub(super) fn add(&mut self, middle: &Middle, dy: f64, difference: f64, peak: f64) {
+    fn add(&mut self, middle: &Middle, dy: f64, difference: f64, peak: f64) {
         let &Middle { h, weight } = middle;
         let d = 6.0 * difference;
         let p = dy / h;
@@ -218,7 +271,7 @@ impl Ringing {
 
     /// Set the correction in the state's history `hist` for a step of `h` by
     /// `method`.
-    pub(super) fn correct(&self, method: Method, h: f64, hist: &mut History) {
+    fn correct(&self, method: Method, h: f64, hist: &mut History) {
         (hist.lag, hist.shift) = (0.0, 0.0);
         if (self.a, self.b) == (0.0, 0.0) || (self.a * h * h).abs() > MAX_ANGLE2 {
             return;

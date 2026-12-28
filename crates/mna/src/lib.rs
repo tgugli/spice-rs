@@ -52,7 +52,7 @@ pub mod pencil;
 mod quick;
 mod sweep;
 
-pub use quick::{End, Entry, Fixed, Quick, Row};
+pub use quick::{Block, End, Entry, Fixed, Quick, Row, ENDS};
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;

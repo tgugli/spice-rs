@@ -293,12 +293,7 @@ impl MosModel {
     /// The depletion charge of a bulk junction, or part of one, with
     /// zero-bias capacitance `cj` and grading coefficient `m`.
     fn depletion(&self, cj: f64, m: f64) -> Depletion {
-        Depletion {
-            cj,
-            vj: self.pb,
-            m,
-            fc: self.fc,
-        }
+        Depletion::new(cj, self.pb, m, self.fc)
     }
 
     /// The bottom and sidewall depletion charges of a bulk junction with
@@ -698,11 +693,40 @@ pub(crate) struct Layout {
     pub m: f64,
 }
 
+/// What the charges at one bias are made of.
+#[derive(Clone, Copy)]
+pub(crate) struct Stored {
+    /// Half of Meyer's capacitances (see [`Mos1::meyer`]).
+    half: [(f64, [f64; 3]); 3],
+    /// The bulk-source and bulk-drain charges, and their capacitances.
+    bulk: [(f64, f64); 2],
+}
+
+impl Tangent for Stored {
+    fn follow(&self, from: [f64; 3], to: [f64; 3]) -> Option<Stored> {
+        // Source and drain change places.
+        if (from[1] >= 0.0) != (to[1] >= 0.0) {
+            return None;
+        }
+        let step: [f64; 3] = std::array::from_fn(|k| to[k] - from[k]);
+        let [_, ds, bs] = step;
+        let [(qs, cs), (qd, cd)] = self.bulk;
+        Some(Stored {
+            half: self.half.map(|(h, dh)| {
+                let rise = dh[0] * step[0] + dh[1] * step[1] + dh[2] * step[2];
+                (h + rise, dh)
+            }),
+            bulk: [(qs + cs * bs, cs), (qd + cd * (bs - ds), cd)],
+        })
+    }
+}
+
 /// What a level's equations and an instance's dimensions come to.
 pub(crate) struct Parts {
     pub model: Box<dyn Intrinsic>,
     /// What it gave last.
     pub recent: Recent<MosEval>,
+    pub recent_stored: Recent<Stored>,
     /// Drain and source resistance, ohms.
     pub rd: f64,
     pub rs: f64,
@@ -732,6 +756,7 @@ impl MosModel {
                 ..Mos1::new(&p, l, w * m)
             }),
             recent: Recent::default(),
+            recent_stored: Recent::default(),
             vt: p.vt,
             rd: p.rd / m,
             rs: p.rs / m,
@@ -1030,14 +1055,27 @@ impl Parts {
         [vgs, vgs - vds, vgs - vbs]
     }
 
+    fn stored(&self, v: [f64; 3]) -> Stored {
+        let eval = |v: [f64; 3]| {
+            let [_, vds, vbs] = v;
+            Stored {
+                half: if self.has_gate_capacitance() {
+                    self.model.meyer(v, self.cox)
+                } else {
+                    Default::default()
+                },
+                bulk: [self.qbs.eval(vbs), self.qbd.eval(vbs - vds)],
+            }
+        };
+        self.recent_stored.at(v, |_| true, eval, |s| *s)
+    }
+
     /// The bulk junctions' charges at bias `v`: for source then drain, the
     /// end, the junction voltage, the charge and the capacitance.
     fn bulk_charges(&self, v: [f64; 3]) -> [(End, f64, f64, f64); 2] {
         let [_, vds, vbs] = v;
-        [(SOURCE, vbs, &self.qbs), (DRAIN, vbs - vds, &self.qbd)].map(|(end, v, charge)| {
-            let (q, c) = charge.eval(v);
-            (end, v, q, c)
-        })
+        let [(qs, cs), (qd, cd)] = self.stored(v).bulk;
+        [(SOURCE, vbs, qs, cs), (DRAIN, vbs - vds, qd, cd)]
     }
 
     /// The charge each gate capacitance has moved by the end of a step from
@@ -1046,7 +1084,7 @@ impl Parts {
     fn gate_charges(&self, v: [f64; 3], hist: &[History]) -> [(f64, [f64; 3]); 3] {
         // Each voltage's own derivatives.
         const ALONG: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [1.0, -1.0, 0.0], [1.0, 0.0, -1.0]];
-        let half = self.model.meyer(v, self.cox);
+        let half = self.stored(v).half;
         let volts = Self::gate_voltages(v);
         std::array::from_fn(|k| {
             let (h, dh) = half[k];
@@ -1071,6 +1109,7 @@ impl TransistorModel for Parts {
 
     fn allow_tangents(&self, volts: f64) {
         self.recent.allow(volts);
+        self.recent_stored.allow(volts);
     }
 
     fn initial(&self, ic: &[f64], v: &mut [f64]) {
@@ -1116,13 +1155,13 @@ impl TransistorModel for Parts {
     }
 
     fn states(&self) -> &'static [Quantity] {
-        use Quantity::{Charge, Untracked, Voltage};
+        use Quantity::{Charge, Kept, Untracked, Voltage};
         if !self.has_gate_capacitance() && self.qbs.is_zero() && self.qbd.is_zero() {
             return &[];
         }
         &[
             Voltage, Voltage, Voltage, // V_GATE
-            Untracked, Untracked, Untracked, // HALF_CAP
+            Kept, Kept, Kept, // HALF_CAP
             Untracked, Untracked, Untracked, // Q_GATE
             Charge, Charge, // Q_BULK
         ]
@@ -1135,6 +1174,16 @@ impl TransistorModel for Parts {
             Q_BULK.. => self.bulk_charges(bias(v))[j - Q_BULK].2,
             _ => 0.0,
         }
+    }
+
+    fn all_states(&self, v: &[f64], out: &mut Vec<f64>) {
+        let gate = match self.has_gate_capacitance() {
+            true => Self::gate_voltages(bias(v)),
+            false => [0.0; 3],
+        };
+        out.extend(gate);
+        out.extend([0.0; Q_BULK - HALF_CAP]);
+        out.extend(self.stored(bias(v)).bulk.map(|(q, _)| q));
     }
 
     fn charges(&self, v: &[f64], hist: &[History], mut f: impl FnMut(usize, &Flow, f64)) {
@@ -1169,7 +1218,7 @@ impl TransistorModel for Parts {
         if !self.has_gate_capacitance() {
             return;
         }
-        let half = self.model.meyer(bias(v), self.cox);
+        let half = self.stored(bias(v)).half;
         let volts = Self::gate_voltages(bias(v));
         for k in 0..3 {
             hist[HALF_CAP + k].y = half[k].0;

@@ -234,8 +234,10 @@ pub(crate) mod testing {
     //! A minimal circuit harness for device unit tests: build devices from
     //! netlist text and number their unknowns as the analyses do.
 
-    use crate::{registry, Bind, Build, Device, History, Method, Node, Step, Tran};
-    use spice_mna::System;
+    use crate::{
+        registry, Bind, Build, Device, History, Method, Node, Nonlinear, Step, Tran, SETTLED,
+    };
+    use spice_mna::{Block, Quick, System};
     use spice_netlist::{parse, GROUND};
 
     pub struct Bench {
@@ -248,7 +250,7 @@ pub(crate) mod testing {
     /// a nearby bias: with its static part, what it stamps equals what it
     /// reports there, and the matrix is the derivative of the reported
     /// currents. And that from a steady state at `x` the charges carry no
-    /// current.
+    /// current. Its block and its tangents are checked too.
     pub fn assert_charges_consistent(d: &dyn Device, x: &[f64]) {
         let (nl, re) = (d.nonlinear().unwrap(), d.reactive().unwrap());
         let step = Step {
@@ -309,10 +311,90 @@ pub(crate) mod testing {
                 );
             }
         }
+        assert_block_is_the_stamps(nl, n, &eval, (&step, &hist));
+        assert_tangents_are_close(d, x, &currents);
         re.tran_init(x, &mut hist);
         nl.charge_currents(x, &step, &hist, &mut |_, i, _| {
             assert!(i.abs() < 1e-12 * scale, "{x:?}: {i:e}");
         });
+    }
+
+    /// Check that what `d` adds to a [`Block`] solves to the same as what it
+    /// stamps, with a conductance as large as its own from each of the `n`
+    /// unknowns to ground.
+    fn assert_block_is_the_stamps(
+        d: &dyn Nonlinear,
+        n: usize,
+        eval: &[f64],
+        charges: (&Step, &[History]),
+    ) {
+        for charges in [None, Some(charges)] {
+            let stamp = |sys: &mut System| {
+                d.load(sys, eval);
+                if let Some((step, hist)) = charges {
+                    d.load_charges(sys, eval, step, hist);
+                }
+            };
+            let mut own = System::new(n);
+            stamp(&mut own);
+            let own = own.matrix();
+            let g = (0..n).fold(1e-3, |m: f64, k| m.max(own.get(k, k).abs()));
+            let mut sys = System::new(n);
+            for k in 0..n {
+                sys.conductance(Some(k), None, g);
+                sys.add_rhs(Some(k), 1e-3 * g * k as f64);
+            }
+            let first = sys.end();
+            stamp(&mut sys);
+            let ends = [first, sys.end()];
+            let mut quick = Quick::default();
+            quick.load(&sys, &ends, &[]);
+            let want = quick.solve().unwrap();
+            quick.load(&sys, &ends, &[d.ends()]);
+            let mut block = Block::default();
+            d.load_block(eval, charges, &mut block);
+            assert!(quick.replace_block(1, &block));
+            let got = quick.solve().unwrap();
+            let largest = want.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() < 1e-11 * largest, "{eval:?}: {g:e} vs {w:e}");
+            }
+        }
+    }
+
+    /// Check that the states and `currents` of `d` close to `x`, from the
+    /// tangent there, are off by far less than they changed.
+    fn assert_tangents_are_close(d: &dyn Device, x: &[f64], currents: &dyn Fn(&[f64]) -> Vec<f64>) {
+        let (nl, re) = (d.nonlinear().unwrap(), d.reactive().unwrap());
+        // (Each voltage changes by its own amount, and by less than `SETTLED`.)
+        let near: Vec<f64> = (0..x.len())
+            .map(|k| x[k] + 1e-6 * [3.0, -2.0, 0.5, 1.2][k % 4])
+            .collect();
+        let at = |x: &[f64]| {
+            let mut states = Vec::new();
+            re.all_states(x, &mut states);
+            [currents(x), states]
+        };
+        let exact = at(&near);
+        // (Two others in between, so that what is known there is forgotten.)
+        for shift in [0.1, 0.2] {
+            at(&x
+                .iter()
+                .map(|v| v * (1.0 + shift) + shift)
+                .collect::<Vec<_>>());
+        }
+        let here = at(x);
+        nl.allow_tangents(SETTLED);
+        let tangent = at(&near);
+        nl.allow_tangents(0.0);
+        for ((exact, here), tangent) in exact.iter().zip(&here).zip(&tangent) {
+            let largest = |v: &[f64]| v.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let change: Vec<f64> = exact.iter().zip(here).map(|(a, b)| a - b).collect();
+            let allowed = 1e-3 * largest(&change) + 1e-12 * largest(exact);
+            for (j, (e, t)) in exact.iter().zip(tangent).enumerate() {
+                assert!((e - t).abs() <= allowed, "{x:?} {j}: {t:e} vs {e:e}");
+            }
+        }
     }
 
     pub fn bench(body: &str) -> Bench {

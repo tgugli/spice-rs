@@ -80,6 +80,7 @@
 
 use crate::device::{voltage, Branch, Depletion, Extras};
 use crate::limiting::pnjlim;
+use crate::recent::{Recent, Tangent};
 use crate::series::{self, Lead};
 use crate::temperature::{kelvin, Temps};
 use crate::SETTLED;
@@ -87,7 +88,7 @@ use crate::{
     ac, noise, thermal_voltage, Ac, Bind, Build, Dc, Device, DeviceError, History, Lin, Node,
     NoiseSource, Nonlinear, Quantity, Reactive, Step, Tran, Unknowns, GMIN,
 };
-use spice_mna::System;
+use spice_mna::{Block, System};
 use spice_netlist::{Element, Model};
 
 /// The junction of a diode, scaled for its area and multiplier: its current
@@ -269,10 +270,20 @@ impl Diode {
     /// voltage `v`: a conductance `g` in parallel with a current source of
     /// `i - g v`, so the stamped current is exact at `v` and tangent there.
     pub fn stamp(&self, sys: &mut System, anode: Option<usize>, cathode: Option<usize>, v: f64) {
-        let (i, g) = self.eval(v);
-        sys.conductance(anode, cathode, g);
-        sys.current(anode, cathode, i - g * v);
+        stamp(sys, anode, cathode, v, self.eval(v));
     }
+}
+
+/// See [`Diode::stamp`], where the junction gives `(i, g)` at `v`.
+fn stamp(
+    sys: &mut System,
+    anode: Option<usize>,
+    cathode: Option<usize>,
+    v: f64,
+    (i, g): (f64, f64),
+) {
+    sys.conductance(anode, cathode, g);
+    sys.current(anode, cathode, i - g * v);
 }
 
 /// High injection on a current `i > 0` with derivative `g` and knee current
@@ -452,12 +463,7 @@ impl DiodeModel {
 
     /// The depletion charge of junctions of total area factor `scale`.
     pub fn depletion(&self, scale: f64) -> Depletion {
-        Depletion {
-            cj: self.cjo * scale,
-            vj: self.vj,
-            m: self.m,
-            fc: self.fc,
-        }
+        Depletion::new(self.cjo * scale, self.vj, self.m, self.fc)
     }
 }
 
@@ -472,14 +478,35 @@ pub struct DiodeDevice {
     /// The anode's, to the junction.
     leads: [Lead; 1],
     cathode: Node,
+    /// The junction's own.
+    ends: [Node; 2],
     model: Diode,
     depletion: Depletion,
+    recent: Recent<Junction, 1>,
     /// Transit time, s.
     tt: f64,
     /// Whether a DC solution starts with the junction off.
     off: bool,
     /// `ic=`, V.
     ic: Option<f64>,
+}
+
+/// What the junction gives at one voltage: its current and conductance, and the
+/// charge and capacitance if they were asked for.
+#[derive(Clone, Copy)]
+struct Junction {
+    current: (f64, f64),
+    charge: Option<(f64, f64)>,
+}
+
+impl Tangent<1> for Junction {
+    fn follow(&self, [from]: [f64; 1], [to]: [f64; 1]) -> Option<Junction> {
+        let along = |(y, dy): (f64, f64)| (y + dy * (to - from), dy);
+        Some(Junction {
+            current: along(self.current),
+            charge: self.charge.map(along),
+        })
+    }
 }
 
 pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
@@ -514,11 +541,13 @@ pub fn build(e: &Element, b: &Build) -> Result<Box<dyn Device>, DeviceError> {
             ),
         )],
         cathode: b.node(&e.card.nodes[1]),
+        ends: [None; 2],
         model: Diode {
             gmin: b.gmin(),
             ..p.junction(area, m, temps.vt())
         },
         depletion: p.depletion(area * m),
+        recent: Recent::default(),
         tt: p.tt,
         off,
         ic: e.card.ic.first().copied(),
@@ -536,14 +565,34 @@ impl DiodeDevice {
         voltage(x, self.anode(), self.cathode)
     }
 
+    /// The junction at voltage `v`, with its charge if that is `needed`.
+    fn at(&self, v: f64, needed: bool) -> Junction {
+        let eval = |[v]: [f64; 1]| {
+            let (i, g) = self.model.eval(v);
+            let charge = needed.then(|| {
+                let (q, c) = self.depletion.eval(v);
+                if self.tt == 0.0 {
+                    (q, c)
+                } else {
+                    (q + self.tt * i, c + self.tt * g)
+                }
+            });
+            Junction {
+                current: (i, g),
+                charge,
+            }
+        };
+        let enough = |j: &Junction| !needed || j.charge.is_some();
+        self.recent.at([v], enough, eval, |j| *j)
+    }
+
     /// The junction's charge and capacitance at junction voltage `v`.
     fn charge(&self, v: f64) -> (f64, f64) {
-        let (q, c) = self.depletion.eval(v);
-        if self.tt == 0.0 {
-            return (q, c);
-        }
-        let (i, g) = self.model.eval(v);
-        (q + self.tt * i, c + self.tt * g)
+        self.at(v, true).charge.expect("it was asked for")
+    }
+
+    fn stores_charge(&self) -> bool {
+        self.tt != 0.0 || self.depletion.cj != 0.0
     }
 
     /// The current of the junction's charge over `step`, at junction voltage
@@ -573,6 +622,7 @@ impl Device for DiodeDevice {
 
     fn bind(&mut self, b: &Bind) -> Result<(), DeviceError> {
         series::bind(&mut self.leads, b.internal);
+        self.ends = [self.anode(), self.cathode];
         Ok(())
     }
 
@@ -602,6 +652,10 @@ impl Device for DiodeDevice {
         Some(out)
     }
 
+    fn steady(&self) -> bool {
+        true
+    }
+
     fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {
         series::linear(&self.leads, out);
         Ok(())
@@ -612,7 +666,7 @@ impl Device for DiodeDevice {
     }
 
     fn reactive(&self) -> Option<&dyn Reactive> {
-        (self.tt != 0.0 || self.depletion.cj != 0.0).then_some(self as &dyn Reactive)
+        self.stores_charge().then_some(self as &dyn Reactive)
     }
 
     fn uic_unknowns(&self, x: &mut [f64]) {
@@ -650,6 +704,10 @@ impl Nonlinear for DiodeDevice {
         (at[0] - now[0]).abs() <= SETTLED
     }
 
+    fn allow_tangents(&self, volts: f64) {
+        self.recent.allow(volts);
+    }
+
     fn moves(&self, x: &[f64], eval: &mut [f64]) -> bool {
         let moves = !self.settled(eval, &[self.vj(x)]);
         if moves {
@@ -658,13 +716,31 @@ impl Nonlinear for DiodeDevice {
         moves
     }
 
+    fn ends(&self) -> Option<&[Node]> {
+        Some(&self.ends)
+    }
+
+    fn load_block(&self, eval: &[f64], charges: Option<(&Step, &[History])>, block: &mut Block) {
+        let v = eval[0];
+        let junction = self.at(v, self.stores_charge());
+        let (mut i, mut g) = junction.current;
+        if let (Some((step, hist)), Some((q, cap))) = (charges, junction.charge) {
+            let (a, c) = step.derivative(&hist[0]);
+            i += a * q + c;
+            g += a * cap;
+        }
+        block.current((0, 1), 1.0, i, std::iter::once((0, 1, v, g)));
+    }
+
     fn load(&self, sys: &mut System, eval: &[f64]) {
-        self.model.stamp(sys, self.anode(), self.cathode, eval[0]);
+        let (v, anode) = (eval[0], self.anode());
+        let (i, g) = self.at(v, self.stores_charge()).current;
+        stamp(sys, anode, self.cathode, v, (i, g));
     }
 
     fn currents(&self, x: &[f64], add: &mut dyn FnMut(Node, f64, f64)) {
         let v = |n: Node| n.map_or(0.0, |i| x[i]);
-        let (i, g) = self.model.eval(self.vj(x));
+        let (i, g) = self.at(self.vj(x), self.stores_charge()).current;
         let rounding = g * (v(self.anode()).abs() + v(self.cathode).abs());
         add(self.anode(), i, rounding);
         add(self.cathode, -i, rounding);

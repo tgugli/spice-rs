@@ -117,6 +117,10 @@ impl Model for CompactModel {
         self.charges_at(v, |q| q[j].v)
     }
 
+    fn all_states(&self, v: &[f64], out: &mut Vec<f64>) {
+        self.charges_at(v, |q| out.extend(q.iter().map(|q| q.v)));
+    }
+
     /// Some charges are large at no bias at all (the bulk's under the gate),
     /// and are only known to their own rounding. Over a short step that is
     /// more current than the voltages' rounding accounts for.
