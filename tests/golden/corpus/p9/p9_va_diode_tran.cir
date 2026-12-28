@@ -1,0 +1,12 @@
+Rectifier with a Verilog-A diode that stores depletion charge
+* features: va res cap vsrc src_sin tran
+* golden: v(a) v(out) i(v1)
+.hdl "va/diode.va"
+V1 in 0 SIN(0 5 1meg)
+R1 in a 50
+N1 a out dm
+C1 out 0 1n
+R2 out 0 5k
+.model dm va_diode is=1e-14 vt=0.02585 rs=5 cj=20p vj=50
+.tran 5n 3u
+.end

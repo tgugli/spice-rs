@@ -1,0 +1,14 @@
+Verilog-A resistors: a value from the instance, the model and the default, at 85 C
+* features: va res vsrc op temp
+* golden: v(a) v(b) v(c) i(v1)
+.hdl "va/resistor.va"
+.temp 85
+V1 in 0 10
+R1 in a 1k
+N1 a b rm r=2k
+N2 b c rm
+N3 c 0 rd
+.model rm va_resistor r=3k tc1=2m
+.model rd va_resistor
+.op
+.end

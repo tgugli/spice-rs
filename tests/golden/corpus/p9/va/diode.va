@@ -1,0 +1,24 @@
+// A diode: an exponential junction with SPICE's step limiting and depletion
+// charge, and a series resistance whose internal node goes away at rs = 0.
+`include "disciplines.vams"
+module va_diode(a, c);
+  inout a, c;
+  electrical a, c, i;
+  parameter real is = 1e-14 from (0:inf);
+  parameter real vt = 0.02585 from (0:inf);
+  parameter real rs = 0.0 from [0:inf);
+  parameter real cj = 0.0 from [0:inf);
+  parameter real vj = 0.8 from (0:inf);
+  real vd, vcrit;
+  analog begin
+    vcrit = vt * ln(vt / (sqrt(2.0) * is));
+    vd = $limit(V(i, c), "pnjlim", vt, vcrit);
+    I(i, c) <+ is * (exp(vd / vt) - 1.0);
+    // Grading coefficient 1/2; only for reverse and small forward bias.
+    I(i, c) <+ ddt(2.0 * cj * vj * (1.0 - sqrt(1.0 - V(i, c) / vj)));
+    if (rs > 0.0)
+      I(a, i) <+ V(a, i) / rs;
+    else
+      V(a, i) <+ 0.0;
+  end
+endmodule

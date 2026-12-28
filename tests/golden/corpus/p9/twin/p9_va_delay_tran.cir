@@ -1,0 +1,10 @@
+The delay of p9_va_delay_tran.cir as a matched transmission line
+V1 in 0 PULSE(0 2 2n 1n 1n 10n 40n)
+R2 in x 50
+T1 x 0 y 0 Z0=50 TD=5n
+R3 y 0 50
+E1 a 0 y 0 1
+R1 a out 1k
+C1 out 0 2p
+.tran 0.2n 40n
+.end

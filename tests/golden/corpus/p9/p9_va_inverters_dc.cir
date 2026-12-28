@@ -1,0 +1,16 @@
+Transfer curve of an inverter of Verilog-A MOSFETs, and a pass transistor that conducts both ways
+* features: va res vsrc dc
+* golden: v(out) v(x) i(vdd)
+.hdl "va/mos.va"
+Vdd vdd 0 3
+V1 in 0 0
+N1 out in vdd vdd pm w=8u
+N2 out in 0 0 nm w=4u
+R1 out 0 100k
+N3 in vdd x 0 nm w=2u
+R2 x mid 20k
+Vm mid 0 1.5
+.model nm va_mos vto=0.7 kp=100u lambda=0.05
+.model pm va_mos pol=-1 vto=0.8 kp=50u lambda=0.05
+.dc V1 0 3 0.1
+.end

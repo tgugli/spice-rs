@@ -1,0 +1,6 @@
+The output of p9_va_comparator.cir as a PWL source: 0.5 V is crossed at 5 ns and 35 ns
+V1 cmp 0 PWL(0 0 6n 0 8n 2 36n 2 40n 0)
+R1 cmp out 1k
+C1 out 0 1p
+.tran 0.2n 60n
+.end

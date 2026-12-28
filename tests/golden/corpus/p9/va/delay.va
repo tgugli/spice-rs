@@ -1,0 +1,9 @@
+// A pure delay.
+`include "disciplines.vams"
+module va_delay(in, out);
+  inout in, out;
+  electrical in, out;
+  parameter real td = 1e-9 from (0:inf);
+  analog
+    V(out) <+ absdelay(V(in), td);
+endmodule

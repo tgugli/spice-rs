@@ -1,0 +1,10 @@
+The resistors of p9_va_hierarchy.cir
+V0 a 0 1
+V1 b 0 2
+V2 c 0 5
+R2 a out 1k
+R3 b out 2k
+R4 c out 4k
+R1 out 0 1k
+.op
+.end

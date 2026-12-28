@@ -1,0 +1,13 @@
+The transistors of p9_va_inverters_dc.cir as M elements
+Vdd vdd 0 3
+V1 in 0 0
+M1 out in vdd vdd pm W=8u L=1u
+M2 out in 0 0 nm W=4u L=1u
+R1 out 0 100k
+M3 in vdd x 0 nm W=2u L=1u
+R2 x mid 20k
+Vm mid 0 1.5
+.model nm NMOS(LEVEL=1 VTO=0.7 KP=100u LAMBDA=0.05 IS=1e-30)
+.model pm PMOS(LEVEL=1 VTO=-0.8 KP=50u LAMBDA=0.05 IS=1e-30)
+.dc V1 0 3 0.1
+.end

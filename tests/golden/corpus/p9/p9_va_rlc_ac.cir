@@ -1,0 +1,10 @@
+Verilog-A series RLC, whose inductor current is an unknown
+* features: va res vsrc ac
+* golden: v(out) i(v1)
+.hdl "va/rlc.va"
+V1 in 0 AC 1
+N1 in out rlc
+R1 out 0 50
+.model rlc va_rlc r=10 l=1m c=1u
+.ac dec 20 100 1meg
+.end

@@ -1,0 +1,22 @@
+// A diode with shot and flicker noise and a thermally noisy resistance in
+// series with it.
+`include "disciplines.vams"
+module va_noisy(a, c);
+  inout a, c;
+  electrical a, c, i;
+  parameter real is = 1e-14 from (0:inf);
+  parameter real vt = 0.02585 from (0:inf);
+  parameter real rs = 10.0 from (0:inf);
+  parameter real kf = 0.0 from [0:inf);
+  parameter real af = 1.0;
+  real id;
+  analog begin
+    id = is * (limexp(V(i, c) / vt) - 1.0);
+    I(i, c) <+ id;
+    I(a, i) <+ V(a, i) / rs;
+    // The elementary charge and Boltzmann's constant of CODATA 2018.
+    I(i, c) <+ white_noise(2.0 * 1.602176634e-19 * id, "shot");
+    I(i, c) <+ flicker_noise(kf * pow(id, af), 1.0, "flicker");
+    I(a, i) <+ white_noise(4.0 * 1.380649e-23 * $temperature / rs, "thermal");
+  end
+endmodule

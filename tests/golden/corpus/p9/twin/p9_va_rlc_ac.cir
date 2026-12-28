@@ -1,0 +1,8 @@
+The elements of p9_va_rlc_ac.cir
+V1 in 0 AC 1
+R2 in a 10
+L1 a b 1m
+C1 b out 1u
+R1 out 0 50
+.ac dec 20 100 1meg
+.end

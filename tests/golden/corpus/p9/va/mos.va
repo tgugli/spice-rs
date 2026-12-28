@@ -1,0 +1,39 @@
+// A square-law MOSFET that swaps drain and source, for either polarity, with
+// linear gate capacitances and gmin across the bulk junctions.
+`include "disciplines.vams"
+module va_mos(d, g, s, b);
+  inout d, g, s, b;
+  electrical d, g, s, b;
+  (* type = "instance" *) parameter real w = 1e-6 from (0:inf);
+  (* type = "instance" *) parameter real l = 1e-6 from (0:inf);
+  parameter integer pol = 1 from [-1:1] exclude 0;
+  parameter real vto = 0.7;
+  parameter real kp = 100e-6 from (0:inf);
+  parameter real lambda = 0.0 from [0:inf);
+  parameter real cgs = 0.0 from [0:inf);
+  parameter real cgd = 0.0 from [0:inf);
+  real vds, vgs, vov, ids, dir;
+  analog begin
+    if (pol * V(d, s) >= 0.0) begin
+      dir = pol;
+      vds = pol * V(d, s);
+      vgs = pol * V(g, s);
+    end else begin
+      dir = -pol;
+      vds = -pol * V(d, s);
+      vgs = pol * V(g, d);
+    end
+    vov = vgs - vto;
+    if (vov <= 0.0)
+      ids = 0.0;
+    else if (vds < vov)
+      ids = kp * w / l * (vov - 0.5 * vds) * vds * (1.0 + lambda * vds);
+    else
+      ids = 0.5 * kp * w / l * vov * vov * (1.0 + lambda * vds);
+    I(d, s) <+ dir * ids;
+    I(g, s) <+ ddt(cgs * V(g, s));
+    I(g, d) <+ ddt(cgd * V(g, d));
+    I(b, s) <+ $simparam("gmin") * V(b, s);
+    I(b, d) <+ $simparam("gmin") * V(b, d);
+  end
+endmodule

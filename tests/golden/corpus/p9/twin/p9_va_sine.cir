@@ -1,0 +1,6 @@
+The source of p9_va_sine.cir as a V element
+V1 in 0 SIN(0 2 1k)
+R1 in out 1k
+C1 out 0 1u
+.tran 5u 3m
+.end

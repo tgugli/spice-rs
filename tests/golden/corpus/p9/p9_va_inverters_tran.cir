@@ -1,0 +1,18 @@
+A chain of three like inverters of Verilog-A MOSFETs, in a subcircuit
+* features: va res cap vsrc src_pulse tran subckt
+* golden: v(a) v(b) v(out)
+.hdl "va/mos.va"
+Vdd vdd 0 3
+V1 in 0 PULSE(0 3 1n 0.2n 0.2n 10n 20n)
+.subckt inv in out vdd
+N1 out in vdd vdd pm w=8u
+N2 out in 0 0 nm w=4u
+C1 out 0 20f
+.ends
+X1 in a vdd inv
+X2 a b vdd inv
+X3 b out vdd inv
+.model nm va_mos vto=0.7 kp=100u lambda=0.05 cgs=5f cgd=2f
+.model pm va_mos pol=-1 vto=0.8 kp=50u lambda=0.05 cgs=10f cgd=4f
+.tran 0.05n 25n
+.end

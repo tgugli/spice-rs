@@ -3,3 +3,4 @@ ngspice-47 : Circuit level simulation program
 Xyce Release 7.10.0-opensource
 .options nonlin reltol=1e-6 abstol=1e-15
 .options timeint reltol=1e-6 abstol=1e-12
+OpenVAF-Reloaded at 041cb45b75d133da936a995e08a3a5c29741a0f4 and 9246615094e41d6d89989ce5e59f18f97557145e and 07c3a9c55475c4ef6cd1342fdc91ff127029be56

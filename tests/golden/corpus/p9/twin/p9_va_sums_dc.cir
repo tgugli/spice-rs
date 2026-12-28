@@ -1,0 +1,7 @@
+The conductance and current of p9_va_sums_dc.cir
+V1 in 0 0
+R1 in a 1k
+R2 a 0 1k
+I1 a 0 1m
+.dc V1 -5 5 1
+.end

@@ -1,0 +1,10 @@
+A Verilog-A resistor that heats itself after a current step
+* features: va res isrc src_pulse tran
+* golden: v(a) v(t)
+.hdl "va/thermal.va"
+I1 0 a PULSE(1m 20m 10u 1u 1u 1 2)
+N1 a 0 t th
+Rt t 0 1meg
+.model th va_thermal r=100 tc=5m rth=500 cth=0.1u
+.tran 2u 500u
+.end

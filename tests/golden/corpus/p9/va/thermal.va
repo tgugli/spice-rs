@@ -1,0 +1,19 @@
+// A resistor that heats itself: its temperature rise is a thermal node, with
+// a thermal resistance and capacitance to ambient.
+`include "disciplines.vams"
+module va_thermal(p, n, t);
+  inout p, n, t;
+  electrical p, n;
+  thermal t;
+  parameter real r = 100.0 from (0:inf);
+  parameter real tc = 5e-3;
+  parameter real rth = 50.0 from (0:inf);
+  parameter real cth = 1e-6 from [0:inf);
+  real g;
+  analog begin
+    g = 1.0 / (r * (1.0 + tc * Temp(t)));
+    I(p, n) <+ g * V(p, n);
+    Pwr(t) <+ -g * V(p, n) * V(p, n);
+    Pwr(t) <+ Temp(t) / rth + ddt(cth * Temp(t));
+  end
+endmodule

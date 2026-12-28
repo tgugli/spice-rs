@@ -1,0 +1,12 @@
+A Verilog-A delay in AC
+* features: va va_delay res cap vsrc ac
+* golden: v(a) v(out)
+* ngspice: twin, ngspice-47 ignores absdelay
+.hdl "va/delay.va"
+V1 in 0 AC 1
+N1 in a dl
+R1 a out 1k
+C1 out 0 2p
+.model dl va_delay td=5n
+.ac dec 10 1meg 1g
+.end

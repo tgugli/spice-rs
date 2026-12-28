@@ -1,0 +1,12 @@
+A Verilog-A switch that remembers its state between two thresholds
+* features: va va_state res vsrc src_sin tran
+* golden: v(out)
+* ngspice: twin, ngspice-47 keeps no variables from one time point to the next
+.hdl "va/hysteresis.va"
+V1 in 0 5
+Vc c 0 SIN(0.5 0.5 1k)
+R1 in out 1k
+N1 out 0 c 0 hy
+.model hy va_hysteresis von=0.7 voff=0.3 gon=10m goff=1u
+.tran 5u 3m
+.end

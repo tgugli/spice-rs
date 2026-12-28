@@ -8,7 +8,8 @@ file formats and the rules a reference must pass.
 
 Usage: tests/golden/corpus/generate.py [--no-xyce] [name ...]
 (default: every netlist). Needs ngspice-47 on PATH; Xyce is used if
-`Xyce` is on PATH or XYCE names it. Standard library only.
+`Xyce` is on PATH or XYCE names it. Netlists with Verilog-A models (`.hdl`)
+need `openvaf-r` on PATH, or named by OPENVAF. Standard library only.
 """
 
 import argparse
@@ -37,6 +38,9 @@ NGSPICE_TIGHT = [
     ".options reltol=3e-8 vntol=3e-11 abstol=1e-12 trtol=1",
 ]
 STABLE_FRACTION = 0.25
+# How far a netlist with Verilog-A models may be from the same circuit
+# without them, in units of the tolerance.
+TWIN_FRACTION = 0.5
 XYCE_OPTIONS = [
     ".options nonlin reltol=1e-6 abstol=1e-15",
     ".options timeint reltol=1e-6 abstol=1e-12",
@@ -54,6 +58,11 @@ STEPPING = {
     "gmin_stepping": re.compile(r"gmin stepping", re.I),
     "source_stepping": re.compile(r"source stepping", re.I),
 }
+
+
+# What would change a Verilog-A model's meaning, and is only a warning to
+# OpenVAF: operators and events that it ignores.
+VERILOG_A_DENY = ["hidden_state_operator", "unscheduled_event"]
 
 
 class Reject(Exception):
@@ -86,8 +95,11 @@ def directive(text, key):
 class Netlist:
     def __init__(self, path):
         self.path = path
-        self.name = path.stem
-        self.text = path.read_text()
+        self.read(path.read_text())
+
+    def read(self, text):
+        self.name = self.path.stem
+        self.text = text
         self.lines = logical_lines(self.text)
         self.features = " ".join(directive(self.text, "features")).split()
         self.vectors = " ".join(directive(self.text, "golden")).split()
@@ -100,6 +112,12 @@ class Netlist:
         self.four = [l for l in self.lines if l.split()[0] in (".four", ".fourier")]
         if self.kind in ("op", "dc", "tran", "ac", "noise", "sens") and not self.vectors:
             raise Reject("no `* golden:` line naming the vectors to record")
+        # The Verilog-A files it names (their names keep their case).
+        self.hdl = [
+            self.path.parent / m.group(1)
+            for l in self.text.splitlines()
+            if (m := re.match(r"\s*\.hdl\s+[\"']?([^\"']+?)[\"']?\s*$", l, re.I))
+        ]
 
     def kinds(self):
         k = [self.kind]
@@ -125,6 +143,25 @@ class Netlist:
             if not dropping:
                 out.append(line)
         return out
+
+
+def twin(n):
+    """The netlist of the same circuit without Verilog-A, for one that has
+    it: `twin/<name>.cir` next to it, whose results are recorded alike."""
+    path = n.path.parent / "twin" / n.path.name
+    if not path.is_file():
+        raise Reject(f"a netlist with .hdl needs the same circuit without it in {path}")
+    # The directives are the netlist's own.
+    t = Netlist.__new__(Netlist)
+    title, _, rest = path.read_text().partition("\n")
+    t.path = path
+    golden = f"* golden: {' '.join(n.vectors)}\n* features: {' '.join(n.features)}\n"
+    t.read(f"{title}\n{golden}{rest}")
+    if t.hdl:
+        raise Reject(f"{path} has .hdl itself")
+    if t.kinds() != n.kinds():
+        raise Reject(f"{path} runs {t.kinds()}, not {n.kinds()}")
+    return t
 
 
 def all_netlists():
@@ -209,6 +246,32 @@ def meas_names(meas_lines):
 OFF_FLAG = re.compile(r"^([dqjm]\S*\s.*?)\s+off\b", re.I)
 
 
+def openvaf():
+    """The Verilog-A compiler, and the commits it was built from: only the
+    build of scripts/build-openvaf.sh makes references."""
+    exe = os.environ.get("OPENVAF") or shutil.which("openvaf-r")
+    script = ROOT / "scripts/build-openvaf.sh"
+    version = Path(exe).resolve().parents[1] / "version" if exe else None
+    commits = version.read_text().split() if version and version.is_file() else []
+    if not commits or any(c not in script.read_text() for c in commits):
+        sys.exit("Verilog-A netlists need the openvaf-r that scripts/build-openvaf.sh builds")
+    return exe, commits
+
+
+def compile_verilog_a(n, work):
+    """The .osdi files of n's Verilog-A files, which ngspice loads."""
+    out = []
+    exe = openvaf()[0] if n.hdl else None
+    for va in n.hdl:
+        osdi = work / f"{va.stem}.osdi"
+        deny = [a for lint in VERILOG_A_DENY for a in ("--deny", lint)]
+        code, log = run([exe, *deny, str(va), "-o", str(osdi)], cwd=work)
+        if code != 0:
+            raise Reject(f"openvaf-r refused {va}:\n{log}")
+        out.append(osdi)
+    return out
+
+
 def ngspice(n, options, check_stepping=True, strip_off=False):
     """Run n through ngspice with `options`; returns the blocks. Unless
     `check_stepping` is off, the run must use gmin and source stepping
@@ -218,7 +281,8 @@ def ngspice(n, options, check_stepping=True, strip_off=False):
     with tempfile.TemporaryDirectory() as work:
         work = Path(work)
         data = work / "data.txt"
-        ctl = ["set wr_vecnames", "set wr_singlescale", "option numdgt=15", "run"]
+        ctl = [f"pre_osdi {osdi}" for osdi in compile_verilog_a(n, work)]
+        ctl += ["set wr_vecnames", "set wr_singlescale", "option numdgt=15", "run"]
         if n.kind in ("op", "dc", "tran", "ac"):
             ctl.append(f"wrdata {data} {' '.join(n.vectors)}")
         elif n.kind == "noise":
@@ -234,7 +298,7 @@ def ngspice(n, options, check_stepping=True, strip_off=False):
         for f in n.four:
             ctl.append("fourier " + " ".join(f.split()[1:]))
         deck = work / "deck.cir"
-        body = n.body(drop_cards=(".meas", ".measure", ".four", ".fourier"))
+        body = n.body(drop_cards=(".meas", ".measure", ".four", ".fourier", ".hdl"))
         if strip_off:
             body = [OFF_FLAG.sub(r"\1", l) for l in body]
         deck.write_text(
@@ -425,6 +489,8 @@ def xyce(n, exe, ref):
     skip = directive(n.text, "xyce")
     if skip:
         raise Reject(f"netlist says: xyce: {skip[0]}")
+    if n.hdl or n.path.parent.name == "twin":
+        raise Reject("Xyce comparison not set up for Verilog-A models")
     if n.kind not in XYCE_PRINT or n.four:
         raise Reject(f"Xyce comparison not set up for {n.kinds()}")
     with tempfile.TemporaryDirectory() as work:
@@ -647,7 +713,7 @@ def xcheck_row(n):
         status = "agree" if w <= 1.0 else "disagree"
         return [n.name, n.path.parent.name, status, f"{w:.3g}", where]
     if ng.is_file():
-        why = directive(n.text, "xyce")
+        why = directive(n.text, "xyce") or (["Verilog-A"] if n.hdl else [])
         return [n.name, n.path.parent.name, "ngspice-only", "", why[0] if why else ""]
     if xy.is_file():
         why = directive(n.text, "ngspice")
@@ -686,6 +752,19 @@ def main():
             print(f"{p.stem}: REJECTED: {e}", file=sys.stderr)
             continue
         skip = directive(n.text, "ngspice")
+        try:
+            same = twin(n) if n.hdl else None
+        except Reject as e:
+            failed.append(p.stem)
+            print(f"{p.stem}: REJECTED: {e}", file=sys.stderr)
+            continue
+        if skip and re.match(r"twin\b", skip[0]):
+            # ngspice gives the answer only for the twin.
+            if same is None:
+                failed.append(p.stem)
+                print(f"{p.stem}: REJECTED: `ngspice: twin` without .hdl", file=sys.stderr)
+                continue
+            n, same, skip = same, None, []
         if skip:
             # ngspice can't give this netlist's answer: Xyce alone, or nothing.
             p.with_suffix(".ngspice.csv").unlink(missing_ok=True)
@@ -729,6 +808,16 @@ def main():
                         " of the tolerance, and ngspice-47 reaches it only by gmin stepping"
                     )
                 msg += f", off-free run agrees ({w:.2g}) though ngspice-47 stepped gmin for off"
+            if same is not None:
+                # The same circuit without Verilog-A must give the same
+                # answer: ngspice loads what the compiler made of the model,
+                # so only this can show that the compiler is right.
+                w, where = blocks_worst(ngspice(same, NGSPICE_OPTIONS), ref)
+                if w > TWIN_FRACTION:
+                    raise Reject(
+                        f"its twin without Verilog-A differs at {where} by {w:.3g} of the tolerance"
+                    )
+                msg += f", twin agrees ({w:.2g})"
             write_reference(p.with_suffix(".ngspice.csv"), ref)
         except Reject as e:
             failed.append(p.stem)
@@ -757,6 +846,12 @@ def main():
     if xyce_exe:
         xv = subprocess.run([xyce_exe, "-v"], capture_output=True, text=True).stdout.strip()
         lines += [xv] + XYCE_OPTIONS
+    else:
+        # The Xyce references are still from the run before.
+        old = (HERE / "VERSIONS").read_text().splitlines()
+        lines += [l for l in old if l.startswith("Xyce ") or l in XYCE_OPTIONS]
+    if any(p.parent.name == "p9" for p in all_netlists()):
+        lines.append("OpenVAF-Reloaded at " + " and ".join(openvaf()[1]))
     (HERE / "VERSIONS").write_text("\n".join(lines) + "\n")
     if failed:
         sys.exit(f"{len(failed)} rejected: {' '.join(failed)}")

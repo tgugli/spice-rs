@@ -1,0 +1,10 @@
+The integrator of p9_va_integrator.cir as a charged capacitor
+V1 in 0 PULSE(0 1 10u 1u 1u 20u 50u)
+G1 0 b in 0 20u
+C1 b 0 1n
+R2 b 0 1e15
+Vs s 0 0.5
+B1 out 0 V=v(b)+v(s)
+R1 out 0 1k
+.tran 1u 100u
+.end

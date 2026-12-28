@@ -1,0 +1,10 @@
+// A follower whose output rises and falls no faster than set rates.
+`include "disciplines.vams"
+module va_slew(in, out);
+  inout in, out;
+  electrical in, out;
+  parameter real up = 1e6 from (0:inf);
+  parameter real down = 1e6 from (0:inf);
+  analog
+    V(out) <+ slew(V(in), up, -down);
+endmodule

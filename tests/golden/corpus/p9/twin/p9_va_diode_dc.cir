@@ -1,0 +1,11 @@
+The diodes of p9_va_diode_dc.cir as B sources
+V1 in 0 0
+R1 in a 1k
+B1 a 0 I=1e-14*(exp(v(a)/0.02585)-1)
+R2 in b 1k
+R4 b i 100
+B2 i 0 I=1e-14*(exp(v(i)/0.02585)-1)
+R3 in c 1k
+B3 c 0 I=1e-14*(exp(v(c)/0.02585)-1)
+.dc V1 -2 10 0.5
+.end

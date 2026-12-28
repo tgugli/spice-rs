@@ -1,0 +1,12 @@
+A Verilog-A module with a bus and submodules
+* features: va res vsrc op
+* golden: v(out) i(v0) i(v1) i(v2)
+.hdl "va/hierarchy.va"
+V0 a 0 1
+V1 b 0 2
+V2 c 0 5
+N1 a b c out lad
+R1 out 0 1k
+.model lad va_ladder r=1k
+.op
+.end

@@ -1,0 +1,8 @@
+The switch of p9_va_hysteresis.cir as an S element
+V1 in 0 5
+Vc c 0 SIN(0.5 0.5 1k)
+R1 in out 1k
+S1 out 0 c 0 hy
+.model hy SW(VT=0.5 VH=0.2 RON=100 ROFF=1meg)
+.tran 5u 3m
+.end

@@ -1,0 +1,6 @@
+The output of p9_va_slew.cir as a PWL source
+V1 sl 0 PWL(0 0 1u 0 2u 1 6u 1 8u 0)
+R1 sl out 1k
+C1 out 0 100p
+.tran 0.05u 10u
+.end

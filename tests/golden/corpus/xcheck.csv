@@ -164,3 +164,26 @@ p8_tline_matched,p8,agree,1.48e-11,tran: v(b) at row 1163
 p8_tline_reflections,p8,agree,7.97e-11,tran: v(b) at row 1988
 p8_tline_stub_ac,p8,ngspice-only,,skip, Xyce does not give the open stub notch that ngspice computes from F= and NL=
 p8_urc_line,p8,ngspice-only,,
+p9_va_amp_dc,p9,ngspice-only,,Verilog-A
+p9_va_comparator,p9,ngspice-only,,Verilog-A
+p9_va_delay_ac,p9,ngspice-only,,Verilog-A
+p9_va_delay_tran,p9,ngspice-only,,Verilog-A
+p9_va_diode_dc,p9,ngspice-only,,Verilog-A
+p9_va_diode_tran,p9,ngspice-only,,Verilog-A
+p9_va_filter_ac,p9,ngspice-only,,Verilog-A
+p9_va_filter_tran,p9,ngspice-only,,Verilog-A
+p9_va_hierarchy,p9,ngspice-only,,Verilog-A
+p9_va_hysteresis,p9,ngspice-only,,Verilog-A
+p9_va_integrator,p9,ngspice-only,,Verilog-A
+p9_va_inverters_dc,p9,ngspice-only,,Verilog-A
+p9_va_inverters_tran,p9,ngspice-only,,Verilog-A
+p9_va_noise,p9,ngspice-only,,Verilog-A
+p9_va_resistor,p9,ngspice-only,,Verilog-A
+p9_va_rlc_ac,p9,ngspice-only,,Verilog-A
+p9_va_rlc_tran,p9,ngspice-only,,Verilog-A
+p9_va_sine,p9,ngspice-only,,Verilog-A
+p9_va_slew,p9,ngspice-only,,Verilog-A
+p9_va_sums_ac,p9,ngspice-only,,Verilog-A
+p9_va_sums_dc,p9,ngspice-only,,Verilog-A
+p9_va_switch_dc,p9,ngspice-only,,Verilog-A
+p9_va_thermal,p9,ngspice-only,,Verilog-A
