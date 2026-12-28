@@ -56,6 +56,7 @@ mod mos3;
 mod mos_process;
 pub mod mosfet;
 pub mod mutual;
+mod recent;
 pub mod tline;
 mod transistor;
 pub mod urc;

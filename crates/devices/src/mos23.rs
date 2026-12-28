@@ -22,6 +22,7 @@ use crate::mos_process::{Channel, Process};
 use crate::mosfet::{
     limit, meyer_split, BulkCharge, Intrinsic, Layout, MosEval, Parts, MAX_EXP_ARG,
 };
+use crate::recent::Recent;
 use crate::temperature::{kelvin, Temps};
 use crate::DeviceError;
 use spice_compact::{Params, Polarity};
@@ -183,6 +184,7 @@ impl Card {
         };
         let [cgso, cgdo, cgbo] = self.overlap;
         Ok(Parts {
+            recent: Recent::default(),
             vt: temps.vt(),
             rd: resistance(self.rd, x.nrd),
             rs: resistance(self.rs, x.nrs),

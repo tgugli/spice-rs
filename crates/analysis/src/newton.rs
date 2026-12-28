@@ -85,7 +85,7 @@ pub(crate) enum NewtonError {
 
 /// The circuit's equations `F(x) = A x - b` (KCL rows: current leaving the
 /// node; branch rows: KVL), with the nonlinear devices evaluated exactly
-/// at `x`. Returns, per row:
+/// at `x`. For each row:
 /// - `F`;
 /// - the sum of the magnitudes of the device terms that make it up (per
 ///   device, as a device's terms move together), the scale its tolerance is
@@ -95,31 +95,28 @@ pub(crate) enum NewtonError {
 ///   can allow for the rounding of the unknowns themselves: a 1 S conductance
 ///   between two nodes near 1 kV carries a current known only to about
 ///   `ulp(1000) * 1 S`, 1e-13 A, however exact the solution.
+#[derive(Debug, Clone, Copy, Default)]
 struct Residual {
-    f: Vec<f64>,
-    scale: Vec<f64>,
-    rounding: Vec<f64>,
+    f: f64,
+    scale: f64,
+    rounding: f64,
 }
 
 /// A transient step's charge currents: the step, and every state variable's
 /// history at its start.
 type Charges<'a> = Option<(&'a Step, &'a [History])>;
 
-fn residual(c: &Circuit, lin: &[Lin], x: &[f64], charges: Charges) -> Residual {
-    let n = c.u.len();
-    let mut r = Residual {
-        f: vec![0.0; n],
-        scale: vec![0.0; n],
-        rounding: vec![0.0; n],
-    };
+fn residual(c: &Circuit, lin: &[Lin], x: &[f64], charges: Charges) -> Vec<Residual> {
+    let mut r = vec![Residual::default(); c.u.len()];
     let v = |k: Option<usize>| k.map_or(0.0, |i| x[i]);
     // Current `i` leaving node `k`, from a device whose current moves by
     // `rounding` when its node voltages move by one relative unit.
-    let node = |k: Option<usize>, i: f64, rounding: f64, r: &mut Residual| {
+    let node = |k: Option<usize>, i: f64, rounding: f64, r: &mut [Residual]| {
         if let Some(k) = k {
-            r.f[k] += i;
-            r.scale[k] += i.abs();
-            r.rounding[k] += rounding;
+            let row = &mut r[k];
+            row.f += i;
+            row.scale += i.abs();
+            row.rounding += rounding;
         }
     };
     for l in lin {
@@ -145,9 +142,10 @@ fn residual(c: &Circuit, lin: &[Lin], x: &[f64], charges: Charges) -> Residual {
                 node(neg, -x[k], x[k].abs(), &mut r);
                 let terms = [v(pos), -v(neg), -ohms * x[k], -volts];
                 let magnitude: f64 = terms.iter().map(|t| t.abs()).sum();
-                r.f[k] += terms.iter().sum::<f64>();
-                r.scale[k] += magnitude;
-                r.rounding[k] += magnitude;
+                let row = &mut r[k];
+                row.f += terms.iter().sum::<f64>();
+                row.scale += magnitude;
+                row.rounding += magnitude;
             }
             Lin::Terms { row, terms, rhs } => {
                 let parts = terms.map(|(u, coeff)| coeff * v(u));
@@ -197,7 +195,7 @@ fn adjoint(c: &Circuit, lin: &[Lin], eval: &[f64], charges: Charges) -> System {
 /// its own size says. So does whatever that current controls.
 fn only_rounding(
     updates: &[(usize, f64)],
-    rounding: &[f64],
+    residual: &[Residual],
     mut adjoint: System,
     solver: LinearSolver,
 ) -> bool {
@@ -207,7 +205,10 @@ fn only_rounding(
         let Ok(row) = spice_mna::solve_unverified_with_solver(&adjoint, solver) else {
             return false;
         };
-        let moves: f64 = row.iter().zip(rounding).map(|(w, r)| w.abs() * r).sum();
+        let moves: f64 = {
+            let rows = row.iter().zip(residual);
+            rows.map(|(w, r)| w.abs() * r.rounding).sum()
+        };
         size <= ROUNDING * moves
     })
 }
@@ -276,39 +277,40 @@ fn iterate(
     let n = c.u.len();
     // The linear part is the same in every iteration: stamp it once, and
     // go back to it before stamping each new linearization.
-    let mut sys = System::new(n);
+    let mut sys = c.scratch.take().unwrap_or_else(|| System::new(n));
+    sys.restart(n);
     let stamping = timing::enter(Phase::LinearParts);
     for l in lin {
         l.stamp(&mut sys);
     }
     drop(stamping);
     let linear_part = sys.mark();
-    // Solve the circuit linearized at `eval`, with every check of
-    // `spice_mna::solve` if `verified`, or without the condition estimate
-    // and error bound (`spice_mna::solve_unverified`) for an iterate that
-    // isn't being accepted. The two give the same answer, bit for bit,
-    // when the full solve accepts it with the same arithmetic.
-    let mut linear_solve =
-        |eval: &[f64], verified: bool, solver: LinearSolver| -> Result<Vec<f64>, NewtonError> {
-            let loading = timing::enter(Phase::Linearize);
-            sys.reset(&linear_part);
-            for (d, slot, states) in c.nonlinear() {
-                d.load(&mut sys, &eval[slot.clone()]);
-                if let (Some((step, hist)), false) = (charges, states.is_empty()) {
-                    d.load_charges(&mut sys, &eval[slot], step, &hist[states]);
-                }
+    // Linearize the circuit at `eval`.
+    let load = |sys: &mut System, eval: &[f64]| {
+        let _t = timing::enter(Phase::Linearize);
+        sys.reset(&linear_part);
+        for (d, slot, states) in c.nonlinear() {
+            d.load(sys, &eval[slot.clone()]);
+            if let (Some((step, hist)), false) = (charges, states.is_empty()) {
+                d.load_charges(sys, &eval[slot], step, &hist[states]);
             }
-            drop(loading);
-            let x = if verified {
-                spice_mna::solve_with_solver(&sys, solver).map(|s| s.x)
-            } else {
-                spice_mna::solve_unverified_with_solver(&sys, solver)
-            };
-            x.map_err(|e| NewtonError::Solve(solve_error(e, &c.u, context, dc_hint)))
-        };
+        }
+    };
+    let refused = |e| NewtonError::Solve(solve_error(e, &c.u, context, dc_hint));
+    // Solve that system with every check of `spice_mna::solve`.
+    // `spice_mna::solve_unverified`, for an iterate that isn't being accepted,
+    // leaves out the condition estimate and error bound. The two give the same
+    // answer, bit for bit, when the full solve accepts it with the same
+    // arithmetic.
+    let verified = |sys: &System, solver: LinearSolver| {
+        let solution = spice_mna::solve_with_solver(sys, solver);
+        solution.map(|s| s.x).map_err(refused)
+    };
     if c.nonlinear.is_empty() {
         timing::count(iterations, 1);
-        x.copy_from_slice(&linear_solve(eval, true, solver)?);
+        load(&mut sys, eval);
+        x.copy_from_slice(&verified(&sys, solver)?);
+        c.scratch.set(Some(sys));
         return Ok(1);
     }
 
@@ -323,7 +325,8 @@ fn iterate(
     for iteration in 1..=max_iterations {
         timing::count(iterations, 1);
         used.copy_from_slice(eval);
-        let full = linear_solve(eval, false, solver)?;
+        load(&mut sys, eval);
+        let full = spice_mna::solve_unverified_with_solver(&sys, solver).map_err(refused)?;
 
         let mut damped = false;
         let mut x_new = full.clone();
@@ -376,16 +379,15 @@ fn iterate(
         let delta = x_new[worst_at] - x[worst_at];
         x.copy_from_slice(&x_new);
 
-        let f = &res.f;
         let (mut worst_res, mut worst_res_at) = (0.0, 0);
-        for i in 0..n {
+        for (i, row) in res.iter().enumerate() {
             let abs = if i < nodes {
                 limits.abstol
             } else {
                 limits.vntol
             };
-            let tol = limits.reltol * res.scale[i] + ROUNDING * res.rounding[i] + abs;
-            let r = f[i].abs() / tol;
+            let tol = limits.reltol * row.scale + ROUNDING * row.rounding + abs;
+            let r = row.f.abs() / tol;
             if r.is_nan() || r > worst_res {
                 (worst_res, worst_res_at) = (r, i);
             }
@@ -397,19 +399,20 @@ fn iterate(
         // step makes larger.
         if !update_small && !shrinking && balanced && !damped && !limited {
             let adjoint = adjoint(c, lin, &used, charges);
-            update_small = only_rounding(&over, &res.rounding, adjoint, solver);
+            update_small = only_rounding(&over, &res, adjoint, solver);
         }
 
         if update_small && balanced && !damped && !limited {
             // Accept this iterate only as the fully checked solve of its
             // system answers it: that solve refuses an ill-conditioned or
             // inaccurate system, and otherwise gives this same answer.
-            let checked = linear_solve(&used, true, solver)?;
+            let checked = verified(&sys, solver)?;
             if checked
                 .iter()
                 .zip(&full)
                 .all(|(a, b)| a.to_bits() == b.to_bits())
             {
+                c.scratch.set(Some(sys));
                 return Ok(iteration);
             }
             // The check refused that answer, and solved the system again with
@@ -428,14 +431,14 @@ fn iterate(
                 ""
             },
             c.u.describe(worst_res_at),
-            f[worst_res_at],
+            res[worst_res_at].f,
             worst_res,
         );
     }
     // A refused solve says more than "no convergence": check the last
     // iteration's system as every iteration's used to be.
     if max_iterations > 0 {
-        linear_solve(&used, true, solver)?;
+        verified(&sys, solver)?;
     }
     Err(NewtonError::NoConvergence {
         iterations: max_iterations,
@@ -478,8 +481,8 @@ mod tests {
             "{x:?}"
         );
         let r = residual(&c, &lin, &x, None);
-        for (i, f) in r.f.iter().enumerate() {
-            let tol = RELTOL * r.scale[i] + ROUNDING * r.rounding[i] + ABSTOL;
+        for (i, r) in r.iter().enumerate() {
+            let (f, tol) = (r.f, RELTOL * r.scale + ROUNDING * r.rounding + ABSTOL);
             assert!(f.abs() <= tol, "row {i}: {f:e} vs {tol:e}");
         }
         // Off the solution, each row is A x - b.
@@ -489,9 +492,9 @@ mod tests {
         for i in 0..3 {
             let want = ay[i] - sys.rhs()[i];
             assert!(
-                (r.f[i] - want).abs() < 1e-15,
+                (r[i].f - want).abs() < 1e-15,
                 "row {i}: {} vs {want}",
-                r.f[i]
+                r[i].f
             );
         }
     }

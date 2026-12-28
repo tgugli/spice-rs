@@ -784,28 +784,28 @@ pub fn voltage(x: &[f64], a: Node, b: Node) -> f64 {
 ///
 /// Everything is in the device's own frame, where a p-type device's voltages
 /// and currents are the circuit's times `sign` = -1.
-pub struct Branch<'a> {
+pub struct Branch<C> {
     pub from: Node,
     pub to: Node,
     pub sign: f64,
     pub amps: f64,
     /// Each controlling voltage: its two nodes (positive first), its value
     /// at the bias point, and the current's derivative with respect to it.
-    pub controls: &'a [(Node, Node, f64, f64)],
+    pub controls: C,
 }
 
-impl Branch<'_> {
+impl<C: Iterator<Item = (Node, Node, f64, f64)> + Clone> Branch<C> {
     /// Stamp the current so that it is exact at the bias point and tangent
     /// there.
     #[inline]
     pub fn stamp(&self, sys: &mut System) {
         // A p-type device's sign appears in the voltage and in the current,
         // so it cancels in the derivatives.
-        let controls = self.controls.iter();
+        let controls = self.controls.clone();
         let constant = controls
             .clone()
-            .fold(self.amps, |rest, &(_, _, v, g)| rest - g * v);
-        sys.controlled(self.from, self.to, controls.map(|&(p, q, _, g)| (p, q, g)));
+            .fold(self.amps, |rest, (_, _, v, g)| rest - g * v);
+        sys.controlled(self.from, self.to, controls.map(|(p, q, _, g)| (p, q, g)));
         sys.current(self.from, self.to, self.sign * constant);
     }
 
@@ -816,8 +816,8 @@ impl Branch<'_> {
         let v = |n: Node| n.map_or(0.0, |i| x[i].abs());
         let rounding = self
             .controls
-            .iter()
-            .map(|&(p, q, _, g)| g.abs() * (v(p) + v(q)))
+            .clone()
+            .map(|(p, q, _, g)| g.abs() * (v(p) + v(q)))
             .sum();
         add(self.from, self.sign * self.amps, rounding);
         add(self.to, -self.sign * self.amps, rounding);
@@ -972,7 +972,7 @@ mod tests {
             to: None,
             sign: -1.0,
             amps: 3.0,
-            controls: &[(Some(0), None, 1.0, 2.0)],
+            controls: [(Some(0), None, 1.0, 2.0)].into_iter(),
         };
         let mut sys = System::new(1);
         b.stamp(&mut sys);

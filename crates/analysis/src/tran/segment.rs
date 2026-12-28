@@ -2,8 +2,9 @@
 //! place where a signal may have a corner or jump, which no error estimate
 //! may look across.
 
+use super::control::divided_differences;
 use super::output::Samples;
-use super::ringing::Ringing;
+use super::ringing::{Middle, Ringing};
 use crate::circuit::Circuit;
 use crate::past::Logs;
 use spice_devices::History;
@@ -144,9 +145,13 @@ impl Segment {
         let [a, b, c, d] = &self.points[..] else {
             return;
         };
-        let t = [d.t, c.t, b.t, a.t];
-        for (j, r) in now.ringing.iter_mut().enumerate() {
-            r.add(&t, &[d.y[j], c.y[j], b.y[j], a.y[j]]);
+        if now.ringing.is_empty() {
+            return;
+        }
+        let differences = divided_differences([d.t, c.t, b.t, a.t], [&d.y, &c.y, &b.y, &a.y]);
+        let middle = Middle::new(c.t - b.t);
+        for (j, (r, difference)) in now.ringing.iter_mut().zip(differences).enumerate() {
+            r.add(&middle, c.y[j] - b.y[j], difference);
         }
     }
 

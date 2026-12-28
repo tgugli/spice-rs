@@ -133,17 +133,33 @@ pub trait Card {
     fn at(&self, g: &Geometry, t: f64, tnom: f64, gmin: f64) -> Result<Box<dyn Compact>, String>;
 }
 
+/// What a model gives at one bias.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Evaluation {
+    /// The static currents.
+    pub currents: Terminals,
+    pub charges: Option<Terminals>,
+    /// The threshold voltage, V, for limiting the gate's steps.
+    pub von: f64,
+}
+
 /// A model with one transistor's dimensions, at its temperature. It works in
 /// the NMOS frame: a PMOS's voltages and currents are negated around it.
 pub trait Compact {
-    /// The static currents at `v = [vgs, vds, vbs]`.
-    fn currents(&self, v: [f64; 3]) -> Terminals;
+    /// What the model gives at `v = [vgs, vds, vbs]`: the charges only if
+    /// `charges` asks for them. All at once, as they have much in common.
+    fn evaluate(&self, v: [f64; 3], charges: bool) -> Evaluation;
+
+    /// The static currents at `v`.
+    fn currents(&self, v: [f64; 3]) -> Terminals {
+        self.evaluate(v, false).currents
+    }
 
     /// The charges at `v`.
-    fn charges(&self, v: [f64; 3]) -> Terminals;
-
-    /// The threshold voltage at `v`, for limiting the gate's steps.
-    fn von(&self, v: [f64; 3]) -> f64;
+    fn charges(&self, v: [f64; 3]) -> Terminals {
+        let charges = self.evaluate(v, true).charges;
+        charges.expect("they were asked for")
+    }
 
     /// Where the DC iteration starts.
     fn dc_start(&self) -> [f64; 3];

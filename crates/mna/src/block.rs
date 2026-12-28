@@ -152,18 +152,13 @@ impl BlockLu {
         let mut coupling_ptr = vec![0];
         let mut couplings = Vec::new();
         let mut core_entries = Vec::new();
-        let mut core = Csc {
-            n: core_cols.len(),
-            col_ptr: vec![0],
-            row_idx: Vec::new(),
-            val: Vec::new(),
-        };
+        let (mut col_ptr, mut row_idx) = (vec![0], Vec::new());
         for c in 0..n {
             let range = a.col_ptr[c]..a.col_ptr[c + 1];
             for (&row, entry) in a.row_idx[range.clone()].iter().zip(range) {
                 if single.row_left[row] && single.col_left[c] {
                     // Core rows are numbered in order, so they stay sorted.
-                    core.row_idx.push(row_at[row]);
+                    row_idx.push(row_at[row]);
                     core_entries.push(entry);
                 } else if row != partner[c] {
                     couplings.push(Coupling {
@@ -175,10 +170,15 @@ impl BlockLu {
             }
             coupling_ptr.push(couplings.len());
             if single.col_left[c] {
-                core.col_ptr.push(core.row_idx.len());
+                col_ptr.push(row_idx.len());
             }
         }
-        core.val = vec![0.0; core_entries.len()];
+        let core = Csc {
+            n: core_cols.len(),
+            col_ptr: col_ptr.into(),
+            row_idx: row_idx.into(),
+            val: vec![0.0; core_entries.len()],
+        };
         let lu = if core.n > 0 {
             Some(CoreLu::plan(&core, threshold)?)
         } else {

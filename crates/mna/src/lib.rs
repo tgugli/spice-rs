@@ -49,10 +49,13 @@
 mod block;
 mod extended;
 pub mod pencil;
+mod sweep;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
+use std::ops::Range;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use faer::dyn_stack::{MemBuffer, MemStack};
@@ -62,6 +65,7 @@ use faer::sparse::SymbolicSparseColMatRef;
 use block::BlockLu;
 use extended::{Double, Scalar};
 use spice_timing::{self as timing, Counter, Phase, Size};
+use sweep::Sweep;
 
 /// The largest accepted 1-norm condition number of the equilibrated matrix.
 /// Refinement converges while `condition * f64::EPSILON` is well below 1
@@ -93,6 +97,13 @@ const SINGULAR_PIVOT: f64 = 64.0;
 /// magnitudes: a few units of the double-double arithmetic it is added up in
 /// for each term.
 const RESIDUAL_ROUNDING: f64 = 64.0 * <Double as Scalar>::EPSILON;
+
+/// The most entries of the factors, per unknown, for [`Sweep`]s to be used.
+const SWEPT_FILL: usize = 12;
+
+/// The most terms of a voltage-controlled current in one equation: two for
+/// each voltage (see [`System::controlled`]).
+const MOST_CONTROLLED: usize = 8;
 
 /// Refinement usually settles in two or three steps.
 const MAX_REFINEMENT_STEPS: usize = 10;
@@ -137,8 +148,9 @@ impl Matrix {
 #[derive(Debug, Clone, PartialEq)]
 struct Csc<T = f64> {
     n: usize,
-    col_ptr: Vec<usize>,
-    row_idx: Vec<usize>,
+    /// (Shared, as matrices with one structure come one after another.)
+    col_ptr: Rc<[usize]>,
+    row_idx: Rc<[usize]>,
     val: Vec<T>,
 }
 
@@ -188,10 +200,12 @@ pub struct System {
     /// stamp it came from: one group is one device's contribution to one
     /// equation, such as `g * (x[a] - x[b])` for a conductance. Kept in
     /// flat arrays, as stamping happens on every Newton iteration and a
-    /// small allocation per stamp would cost more than the stamp.
-    terms: Vec<Term>,
+    /// small allocation per stamp would cost more than the stamp. A term is
+    /// `vals[k] * x[column]` in the equation of `places[k]`.
+    places: Vec<Place>,
+    vals: Vec<f64>,
     /// Per group, in stamping order, its row and the end of its terms in
-    /// `terms` (it starts where the previous group ends).
+    /// `vals` (it starts where the previous group ends).
     groups: Vec<(usize, usize)>,
     /// Every right-hand-side term as stamped, `(row, value)`, in order.
     rhs_terms: Vec<(usize, f64)>,
@@ -215,12 +229,24 @@ pub struct Mark {
     rhs: Vec<f64>,
 }
 
-/// One stamped matrix term: `val * x[col]` in equation `row`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Term {
-    row: usize,
-    col: usize,
-    val: f64,
+/// Where a stamped matrix term goes: its equation and its unknown, in one
+/// number, so that two long lists of them compare as fast as memory does.
+/// (That is why it isn't a type of its own.)
+type Place = u64;
+
+#[inline]
+fn place(row: usize, col: usize) -> Place {
+    (row as u64) << 32 | col as u64
+}
+
+#[inline]
+fn row_of(place: Place) -> usize {
+    (place >> 32) as usize
+}
+
+#[inline]
+fn col_of(place: Place) -> usize {
+    (place & 0xffff_ffff) as usize
 }
 
 /// A system's stamped terms row by row: per row, its groups' terms in
@@ -238,10 +264,12 @@ impl PartialEq for System {
 
 impl System {
     pub fn new(n: usize) -> System {
+        assert!(u32::try_from(n).is_ok(), "{n} unknowns are too many");
         System {
             n,
             rhs: vec![0.0; n],
-            terms: Vec::new(),
+            places: Vec::new(),
+            vals: Vec::new(),
             groups: Vec::new(),
             rhs_terms: Vec::new(),
             group_pairs: Vec::new(),
@@ -256,11 +284,26 @@ impl System {
     pub fn mark(&self) -> Mark {
         Mark {
             n: self.n,
-            terms: self.terms.len(),
+            terms: self.vals.len(),
             groups: self.groups.len(),
             rhs_terms: self.rhs_terms.len(),
             rhs: self.rhs.clone(),
         }
+    }
+
+    /// Undo every stamp, for a system of `n` unknowns. What [`System::new`]
+    /// makes, but in memory that this one already has.
+    pub fn restart(&mut self, n: usize) {
+        self.rhs.clear();
+        self.rhs.resize(n, 0.0);
+        self.places.clear();
+        self.vals.clear();
+        self.groups.clear();
+        self.rhs_terms.clear();
+        self.group_pairs.clear();
+        self.rhs_pairs.clear();
+        self.dense.take();
+        self.n = n;
     }
 
     /// Undo every stamp since `mark` was taken, so the system is exactly
@@ -273,12 +316,13 @@ impl System {
     pub fn reset(&mut self, mark: &Mark) {
         assert!(
             mark.n == self.n
-                && mark.terms <= self.terms.len()
+                && mark.terms <= self.vals.len()
                 && mark.groups <= self.groups.len()
                 && mark.rhs_terms <= self.rhs_terms.len(),
             "a mark from another system"
         );
-        self.terms.truncate(mark.terms);
+        self.places.truncate(mark.terms);
+        self.vals.truncate(mark.terms);
         self.groups.truncate(mark.groups);
         self.rhs_terms.truncate(mark.rhs_terms);
         while self.group_pairs.last().is_some_and(|&g| g >= mark.groups) {
@@ -326,17 +370,16 @@ impl System {
     /// in a ground column, or a ground row, are dropped.
     pub fn add_group(&mut self, r: Option<usize>, terms: &[(Option<usize>, f64)]) {
         let Some(row) = r else { return };
-        let start = self.terms.len();
+        let start = self.vals.len();
         for &(c, val) in terms {
             let Some(col) = c else { continue };
-            self.check_column(col);
-            self.terms.push(Term { row, col, val });
+            self.push(row, col, val);
         }
         self.end_group(row, start);
     }
 
     /// The matrix terms of a current from node `from` to node `to` that
-    /// depends on voltages: for each, its two nodes (positive first) and the
+    /// depends on at most four voltages: for each, its two nodes (positive first) and the
     /// current's derivative with respect to it. One group in each node's
     /// equation (see [`System::add_group`]).
     #[inline]
@@ -344,20 +387,33 @@ impl System {
         &mut self,
         from: Option<usize>,
         to: Option<usize>,
-        controls: impl Iterator<Item = (Option<usize>, Option<usize>, f64)> + Clone,
+        controls: impl Iterator<Item = (Option<usize>, Option<usize>, f64)>,
     ) {
-        let first = self.groups.len();
-        for (row, sign) in [(from, 1.0), (to, -1.0)] {
-            let Some(row) = row else { continue };
-            let start = self.terms.len();
-            for (pos, neg, g) in controls.clone() {
-                for (col, val) in [(pos, sign * g), (neg, -sign * g)] {
-                    let Some(col) = col else { continue };
+        // The terms where the current leaves. Where it enters they are the
+        // same, negated.
+        let (mut cols, mut vals) = ([0; MOST_CONTROLLED], [0.0; MOST_CONTROLLED]);
+        let mut len = 0;
+        for (pos, neg, g) in controls {
+            for (col, val) in [(pos, g), (neg, -g)] {
+                if let Some(col) = col {
                     self.check_column(col);
-                    self.terms.push(Term { row, col, val });
+                    (cols[len], vals[len]) = (col, val);
+                    len += 1;
                 }
             }
-            self.end_group(row, start);
+        }
+        let (cols, vals) = (&cols[..len], &mut vals[..len]);
+        let first = self.groups.len();
+        for row in [from, to] {
+            if let Some(row) = row {
+                let start = self.vals.len();
+                self.places.extend(cols.iter().map(|&col| place(row, col)));
+                self.vals.extend_from_slice(vals);
+                self.end_group(row, start);
+            }
+            for v in vals.iter_mut() {
+                *v = -*v;
+            }
         }
         self.pair_groups(first);
     }
@@ -371,7 +427,15 @@ impl System {
         }
     }
 
-    /// Panics if `col` isn't a column. A row that isn't one fails later.
+    /// Add a matrix term. Panics if `col` isn't a column. A row that isn't one
+    /// fails when its group ends.
+    #[inline]
+    fn push(&mut self, row: usize, col: usize, val: f64) {
+        self.check_column(col);
+        self.places.push(place(row, col));
+        self.vals.push(val);
+    }
+
     #[inline]
     fn check_column(&self, col: usize) {
         if col >= self.n {
@@ -386,9 +450,10 @@ impl System {
     /// `row`.
     #[inline]
     fn end_group(&mut self, row: usize, start: usize) {
-        if self.terms.len() > start {
+        if self.vals.len() > start {
+            assert!(row < self.n, "equation {row} in a system of {}", self.n);
             self.dense.take();
-            self.groups.push((row, self.terms.len()));
+            self.groups.push((row, self.vals.len()));
         }
     }
 
@@ -411,7 +476,7 @@ impl System {
     /// How many matrix terms have been stamped so far, for
     /// [`System::transposed`].
     pub fn term_count(&self) -> usize {
-        self.terms.len()
+        self.vals.len()
     }
 
     /// The transposed matrix, with a zero right-hand side. `ends` is
@@ -423,15 +488,15 @@ impl System {
     ///
     /// If `ends` isn't increasing or doesn't cover every term.
     pub fn transposed(&self, ends: &[usize]) -> System {
-        assert_eq!(ends.last().copied().unwrap_or(0), self.terms.len());
+        assert_eq!(ends.last().copied().unwrap_or(0), self.vals.len());
         let mut out = System::new(self.n);
         let mut start = 0;
         for &end in ends {
-            let mut terms: Vec<&Term> = self.terms[start..end].iter().collect();
-            terms.sort_by_key(|t| t.col);
-            for group in terms.chunk_by(|a, b| a.col == b.col) {
-                let row: Vec<_> = group.iter().map(|t| (Some(t.row), t.val)).collect();
-                out.add_group(Some(group[0].col), &row);
+            let mut terms: Vec<_> = self.terms(start..end).collect();
+            terms.sort_by_key(|&(_, col, _)| col);
+            for group in terms.chunk_by(|a, b| a.1 == b.1) {
+                let row: Vec<_> = group.iter().map(|&(r, _, v)| (Some(r), v)).collect();
+                out.add_group(Some(group[0].1), &row);
             }
             start = end;
         }
@@ -474,20 +539,32 @@ impl System {
         self.add_group(Some(k), &[(pos, 1.0), (neg, -1.0)]);
     }
 
-    /// The groups in stamping order, as (row, terms).
-    fn group_terms(&self) -> impl Iterator<Item = (usize, &[Term])> + '_ {
-        let starts = std::iter::once(0).chain(self.groups.iter().map(|&(_, end)| end));
-        self.groups
-            .iter()
-            .zip(starts)
-            .map(|(&(row, end), start)| (row, &self.terms[start..end]))
+    /// The matrix terms stamped at `range`, as (row, column, value).
+    #[inline]
+    fn terms(&self, range: Range<usize>) -> impl Iterator<Item = (usize, usize, f64)> + '_ {
+        let vals = &self.vals[range.clone()];
+        let places = self.places[range].iter();
+        places.zip(vals).map(|(&p, &v)| (row_of(p), col_of(p), v))
+    }
+
+    /// The groups in stamping order, as (row, terms), where a term is
+    /// (column, value).
+    #[inline]
+    fn group_terms(
+        &self,
+    ) -> impl Iterator<Item = (usize, impl Iterator<Item = (usize, f64)> + '_)> + '_ {
+        let mut start = 0;
+        self.groups.iter().map(move |&(row, end)| {
+            let range = std::mem::replace(&mut start, end)..end;
+            (row, self.terms(range).map(|(_, c, v)| (c, v)))
+        })
     }
 
     /// The stamped terms row by row (see [`Rows`]).
     fn rows(&self) -> Rows {
         let mut groups = vec![Vec::new(); self.n];
         for (r, terms) in self.group_terms() {
-            groups[r].push(terms.iter().map(|t| (t.col, t.val)).collect::<Vec<_>>());
+            groups[r].push(terms.collect::<Vec<_>>());
         }
         let mut rhs = vec![Vec::new(); self.n];
         for &(r, v) in &self.rhs_terms {
@@ -503,8 +580,8 @@ impl System {
         let n = self.n;
         // (column, row, value), in stamping order; a stable sort by
         // (column, row) keeps that order among an entry's terms.
-        let mut terms: Vec<(usize, usize, f64)> =
-            self.terms.iter().map(|t| (t.col, t.row, t.val)).collect();
+        let terms = self.terms(0..self.vals.len());
+        let mut terms: Vec<_> = terms.map(|(r, c, v)| (c, r, v)).collect();
         terms.sort_by_key(|&(c, r, _)| (c, r));
         let mut col_ptr = vec![0; n + 1];
         let mut row_idx = Vec::new();
@@ -525,8 +602,8 @@ impl System {
         }
         Csc {
             n,
-            col_ptr,
-            row_idx,
+            col_ptr: col_ptr.into(),
+            row_idx: row_idx.into(),
             val,
         }
     }
@@ -554,15 +631,19 @@ impl System {
 
     #[inline(always)]
     fn residual_terms(&self, x: &[f64]) -> Vec<f64> {
-        let mut acc: Vec<TwoSum> = (0..self.n).map(|_| TwoSum::default()).collect();
+        let mut acc = vec![TwoSum::default(); self.n];
         for &(r, v) in &self.rhs_terms {
             acc[r].add(v, 0.0);
         }
-        for t in &self.terms {
-            // p + pe == -v * x[c] exactly.
-            let p = -t.val * x[t.col];
-            let pe = (-t.val).mul_add(x[t.col], -p);
-            acc[t.row].add(p, pe);
+        for (row, terms) in self.group_terms() {
+            let mut sum = acc[row];
+            for (c, v) in terms {
+                // p + pe == -v * x[c] exactly.
+                let p = -v * x[c];
+                let pe = (-v).mul_add(x[c], -p);
+                sum.add(p, pe);
+            }
+            acc[row] = sum;
         }
         acc.iter().map(TwoSum::value).collect()
     }
@@ -578,37 +659,41 @@ impl System {
     /// look like a charge added to a node that has nowhere to go.) What is
     /// alone in its equation comes first, summed for each row.
     fn value_sensitivity(&self, x: &[f64]) -> Vec<Sensitivity> {
-        let mut alone = vec![0.0; self.n];
-        let mut pairs = Vec::with_capacity(self.group_pairs.len() + self.rhs_pairs.len());
-        let mut add = |terms: &mut dyn Iterator<Item = (usize, f64)>, paired: &[usize]| {
-            let mut paired = paired.iter().peekable();
+        /// Put what is alone among `sizes`, `(row, size)`, in `alone`, and the
+        /// pairs, whose first ones are at the indices `paired`, in `pairs`.
+        fn add(
+            mut sizes: impl Iterator<Item = (usize, f64)>,
+            paired: &[usize],
+            alone: &mut [f64],
+            pairs: &mut Vec<Sensitivity>,
+        ) {
             let mut k = 0;
-            while let Some((row, size)) = terms.next() {
-                if paired.next_if_eq(&&k).is_some() {
-                    let (to, _) = terms.next().expect("a pair has two");
-                    k += 1;
-                    pairs.push(Sensitivity {
-                        row,
-                        to: Some(to),
-                        size,
-                    });
-                } else {
+            for &pair in paired {
+                for (row, size) in sizes.by_ref().take(pair - k) {
                     alone[row] += size;
                 }
-                k += 1;
+                let (row, size) = sizes.next().expect("a pair has two");
+                let (to, _) = sizes.next().expect("a pair has two");
+                pairs.push(Sensitivity {
+                    row,
+                    to: Some(to),
+                    size,
+                });
+                k = pair + 2;
             }
-        };
-        add(
-            &mut self.group_terms().map(|(r, terms)| {
-                let group: f64 = terms.iter().map(|t| t.val * x[t.col]).sum();
-                (r, group.abs())
-            }),
-            &self.group_pairs,
-        );
-        add(
-            &mut self.rhs_terms.iter().map(|&(r, v)| (r, v.abs())),
-            &self.rhs_pairs,
-        );
+            for (row, size) in sizes {
+                alone[row] += size;
+            }
+        }
+        let mut alone = vec![0.0; self.n];
+        let mut pairs = Vec::with_capacity(self.group_pairs.len() + self.rhs_pairs.len());
+        let groups = self.group_terms().map(|(r, terms)| {
+            let group: f64 = terms.map(|(c, v)| v * x[c]).sum();
+            (r, group.abs())
+        });
+        add(groups, &self.group_pairs, &mut alone, &mut pairs);
+        let rhs = self.rhs_terms.iter().map(|&(r, v)| (r, v.abs()));
+        add(rhs, &self.rhs_pairs, &mut alone, &mut pairs);
         let alone = alone.into_iter().enumerate();
         alone
             .map(|(row, size)| Sensitivity {
@@ -624,8 +709,8 @@ impl System {
     /// `x`, which the rounding of [`System::residual`] is relative to.
     fn residual_scale(&self, x: &[f64]) -> Vec<f64> {
         let mut scale = vec![0.0; self.n];
-        for t in &self.terms {
-            scale[t.row] += (t.val * x[t.col]).abs();
+        for (r, c, v) in self.terms(0..self.vals.len()) {
+            scale[r] += (v * x[c]).abs();
         }
         for &(r, v) in &self.rhs_terms {
             scale[r] += v.abs();
@@ -651,13 +736,13 @@ struct Sensitivity {
 #[derive(Debug, Clone, PartialEq)]
 struct Pattern {
     n: usize,
-    /// The `(row, column)` of every stamped term, in stamping order: what a
-    /// system has to match, along with `n`, to use the pattern as it is.
-    positions: Vec<(usize, usize)>,
+    /// The place of every stamped term, in stamping order: what a system has
+    /// to match, along with `n`, to use the pattern as it is.
+    places: Vec<Place>,
     /// For every term, the index of its entry in the assembled `val`.
     slots: Vec<usize>,
-    col_ptr: Vec<usize>,
-    row_idx: Vec<usize>,
+    col_ptr: Rc<[usize]>,
+    row_idx: Rc<[usize]>,
     /// See [`Pattern::order`].
     order: OnceCell<Ordering>,
 }
@@ -678,7 +763,7 @@ impl Pattern {
         let a = sys.assemble();
         let mut pattern = Pattern {
             n: sys.n,
-            positions: Vec::new(),
+            places: Vec::new(),
             slots: Vec::new(),
             order: OnceCell::new(),
             col_ptr: a.col_ptr,
@@ -696,12 +781,13 @@ impl Pattern {
         if sys.n != self.n {
             return false;
         }
-        let mut slots = Vec::with_capacity(sys.terms.len());
+        let mut slots = Vec::with_capacity(sys.vals.len());
         let mut filled = vec![false; self.row_idx.len()];
-        for t in &sys.terms {
-            let start = self.col_ptr[t.col];
-            let entries = &self.row_idx[start..self.col_ptr[t.col + 1]];
-            let Ok(k) = entries.binary_search(&t.row) else {
+        for &p in &sys.places {
+            let (row, col) = (row_of(p), col_of(p));
+            let start = self.col_ptr[col];
+            let entries = &self.row_idx[start..self.col_ptr[col + 1]];
+            let Ok(k) = entries.binary_search(&row) else {
                 return false;
             };
             slots.push(start + k);
@@ -711,7 +797,7 @@ impl Pattern {
             return false;
         }
         self.slots = slots;
-        self.positions = sys.terms.iter().map(|t| (t.row, t.col)).collect();
+        self.places.clone_from(&sys.places);
         true
     }
 
@@ -744,13 +830,7 @@ impl Pattern {
     /// Whether `sys` has exactly this structure: the same size, and terms
     /// stamped at the same positions in the same order.
     fn matches(&self, sys: &System) -> bool {
-        sys.n == self.n
-            && sys.terms.len() == self.positions.len()
-            && sys
-                .terms
-                .iter()
-                .zip(&self.positions)
-                .all(|(t, &(r, c))| t.row == r && t.col == c)
+        sys.n == self.n && sys.places == self.places
     }
 
     /// The assembled matrix of `sys`, which must [`Pattern::matches`] it.
@@ -759,8 +839,8 @@ impl Pattern {
     /// In [`Double`] the sums keep what `f64` rounds away.
     fn assemble<T: Scalar>(&self, sys: &System) -> Csc<T> {
         let mut val = vec![T::default(); self.row_idx.len()];
-        for (&slot, t) in self.slots.iter().zip(&sys.terms) {
-            val[slot] += t.val.into();
+        for (&slot, &v) in self.slots.iter().zip(&sys.vals) {
+            val[slot] += v.into();
         }
         Csc {
             n: self.n,
@@ -786,37 +866,26 @@ struct Cache {
 /// with the values of the system it answers (whose structure is the
 /// cache's pattern).
 struct Draft {
-    vals: Vec<u64>,
-    rhs_terms: Vec<(usize, u64)>,
+    vals: Vec<f64>,
+    rhs_terms: Vec<(usize, f64)>,
     refined: Refined,
 }
 
 impl Draft {
-    fn values(sys: &System) -> (Vec<u64>, Vec<(usize, u64)>) {
-        (
-            sys.terms.iter().map(|t| t.val.to_bits()).collect(),
-            sys.rhs_terms
-                .iter()
-                .map(|&(r, v)| (r, v.to_bits()))
-                .collect(),
-        )
-    }
-
     /// Whether `sys`, which has the cache's pattern, has exactly (bit for
     /// bit) the values this answers.
     fn answers(&self, sys: &System) -> bool {
-        sys.terms.len() == self.vals.len()
-            && sys
-                .terms
-                .iter()
-                .zip(&self.vals)
-                .all(|(t, &v)| t.val.to_bits() == v)
+        // (Looking at every value is faster than stopping at the first that
+        // differs: many are compared at a time.)
+        let differs = |a: f64, b: f64| a.to_bits() ^ b.to_bits();
+        let vals = sys.vals.iter().zip(&self.vals);
+        let rhs = sys.rhs_terms.iter().zip(&self.rhs_terms);
+        sys.vals.len() == self.vals.len()
             && sys.rhs_terms.len() == self.rhs_terms.len()
-            && sys
-                .rhs_terms
-                .iter()
-                .zip(&self.rhs_terms)
-                .all(|(&(r, v), &(r2, v2))| r == r2 && v.to_bits() == v2)
+            && vals.fold(0, |d, (&a, &b)| d | differs(a, b)) == 0
+            && rhs.fold(0, |d, (&(r, a), &(r2, b))| {
+                d | (r ^ r2) as u64 | differs(a, b)
+            }) == 0
     }
 }
 
@@ -857,7 +926,7 @@ pub fn take_work() -> Work {
 }
 
 /// A double-double accumulator.
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct TwoSum {
     hi: f64,
     lo: f64,
@@ -865,6 +934,7 @@ struct TwoSum {
 
 impl TwoSum {
     /// Add `p + pe`, where `pe` is a low-order correction to `p`.
+    #[inline(always)]
     fn add(&mut self, p: f64, pe: f64) {
         // s + se == hi + p exactly (Knuth's two-sum).
         let s = self.hi + p;
@@ -1285,6 +1355,10 @@ struct SparseLu<T = f64> {
     u_val: Vec<T>,
     /// `U[j, j]`.
     u_diag: Vec<T>,
+    /// The solves in a faster order, made once this is used again: `L`, `U`,
+    /// `U^T`, `L^T`. None for factors with much fill, whose long columns are
+    /// fast as they are.
+    sweeps: Option<Box<[Sweep; 4]>>,
 }
 
 /// Which candidate the pivoting rule takes at step `j`, among `cand`
@@ -1312,6 +1386,9 @@ fn choose_pivot<T: Scalar>(
     j: usize,
     floor: f64,
 ) -> Option<usize> {
+    if cand.len() == 1 {
+        return Some(0);
+    }
     let size = |r: usize| x[r].to_f64().abs();
     let mut largest: Option<(usize, f64)> = None;
     let mut diagonal = None;
@@ -1360,6 +1437,7 @@ impl<T: Scalar> SparseLu<T> {
             u_step: Vec::new(),
             u_val: Vec::new(),
             u_diag: vec![T::default(); n],
+            sweeps: None,
         };
         lu.cand_ptr.push(0);
         lu.u_ptr.push(0);
@@ -1490,7 +1568,7 @@ impl<T: Scalar> SparseLu<T> {
             let mut colmax = 0.0_f64;
             for k in a.col_ptr[c]..a.col_ptr[c + 1] {
                 let v = a.val[k];
-                colmax = colmax.max(v.to_f64().abs());
+                colmax = larger(colmax, v.to_f64().abs());
                 x[a.row_idx[k]] = v;
             }
             for p in self.u_ptr[j]..self.u_ptr[j + 1] {
@@ -1498,14 +1576,14 @@ impl<T: Scalar> SparseLu<T> {
                 let pk = self.pivot_row[k];
                 let xk = x[pk];
                 self.u_val[p] = xk;
-                for q in self.cand_ptr[k]..self.cand_ptr[k + 1] {
-                    let r = self.cand[q];
-                    if r != pk {
-                        x[r] -= self.l_val[q] * xk;
-                    }
+                // This changes `x[pk]` too, which nothing reads again.
+                let l = self.cand_ptr[k]..self.cand_ptr[k + 1];
+                for (&r, &v) in self.cand[l.clone()].iter().zip(&self.l_val[l]) {
+                    x[r] -= v * xk;
                 }
             }
-            let cand = &self.cand[self.cand_ptr[j]..self.cand_ptr[j + 1]];
+            let range = self.cand_ptr[j]..self.cand_ptr[j + 1];
+            let cand = &self.cand[range.clone()];
             let floor = SINGULAR_PIVOT * T::EPSILON * colmax;
             let pr = self.pivot_row[j];
             if choose_pivot(cand, &x, &self.row_place, j, floor).map(|p| cand[p]) != Some(pr) {
@@ -1516,9 +1594,8 @@ impl<T: Scalar> SparseLu<T> {
                 return Err(SolveError::Singular { index: c });
             }
             self.u_diag[j] = d;
-            for q in self.cand_ptr[j]..self.cand_ptr[j + 1] {
-                let r = self.cand[q];
-                self.l_val[q] = if r == pr { T::from(1.0) } else { x[r] / d };
+            for (&r, l) in cand.iter().zip(&mut self.l_val[range]) {
+                *l = if r == pr { T::from(1.0) } else { x[r] / d };
             }
             // Clear every row this column touched: its own entries and
             // everything its updates reached are its candidates or rows
@@ -1529,11 +1606,50 @@ impl<T: Scalar> SparseLu<T> {
             for p in self.u_ptr[j]..self.u_ptr[j + 1] {
                 x[self.pivot_row[self.u_step[p]]] = T::default();
             }
-            for &r in &self.cand[self.cand_ptr[j]..self.cand_ptr[j + 1]] {
+            for &r in cand {
                 x[r] = T::default();
             }
         }
+        if self.sweeps.is_none() {
+            self.sweeps = self.sweeps();
+        }
         Ok(true)
+    }
+
+    /// The solves in the order of [`Sweep`], if the factors are sparse enough
+    /// to gain from it.
+    fn sweeps(&self) -> Option<Box<[Sweep; 4]>> {
+        let n = self.n;
+        let (l, u) = self.nnz();
+        if l + u > SWEPT_FILL * n {
+            return None;
+        }
+        // Each entry of `L` but the pivots, and of `U` but the diagonal, as
+        // (row, column, index), by column.
+        let lower = (0..n).flat_map(|k| {
+            let column = self.cand_ptr[k]..self.cand_ptr[k + 1];
+            let row = move |q: usize| (self.cand_step[q], k, q);
+            column.map(row).filter(|&(s, k, _)| s != k)
+        });
+        let upper =
+            |j: usize| (self.u_ptr[j]..self.u_ptr[j + 1]).map(move |p| (self.u_step[p], j, p));
+        let transposed = |(r, c, at)| (c, r, at);
+        Some(Box::new([
+            Sweep::new(n, false, lower.clone()),
+            Sweep::new(n, true, (0..n).rev().flat_map(upper)),
+            Sweep::new(n, false, (0..n).flat_map(upper).map(transposed)),
+            Sweep::new(n, true, lower.map(transposed)),
+        ]))
+    }
+
+    /// The values `y` of each step, as those of the unknown (or equation) that
+    /// `at` says the step is for.
+    fn unpermute(&self, at: &[usize], y: &[T]) -> Vec<f64> {
+        let mut x = vec![0.0; self.n];
+        for (&k, y) in at.iter().zip(y) {
+            x[k] = y.to_f64();
+        }
+        x
     }
 
     /// The number of entries in `L` (with its unit diagonal) and `U`.
@@ -1547,28 +1663,30 @@ impl<T: Scalar> Factorization for SparseLu<T> {
         let n = self.n;
         // y = P b, then L y' = y (L's column k updates the rows below).
         let mut y: Vec<T> = self.pivot_row.iter().map(|&r| b[r].into()).collect();
+        if let Some([lower, upper, _, _]) = self.sweeps.as_deref() {
+            lower.subtract(&self.l_val, &mut y);
+            let y = upper.divide(&self.u_val, &y, &self.u_diag);
+            return self.unpermute(&self.col_perm, &y);
+        }
         for k in 0..n {
             let yk = y[k];
-            for q in self.cand_ptr[k]..self.cand_ptr[k + 1] {
-                let s = self.cand_step[q];
-                if s != k {
-                    y[s] -= self.l_val[q] * yk;
-                }
+            let l = self.cand_ptr[k]..self.cand_ptr[k + 1];
+            for (&s, &v) in self.cand_step[l.clone()].iter().zip(&self.l_val[l]) {
+                y[s] -= v * yk;
             }
+            // (The pivot is one of the candidates.)
+            y[k] = yk;
         }
         // U z = y', by columns from the last; then x = Q z.
         for j in (0..n).rev() {
             let zj = y[j] / self.u_diag[j];
             y[j] = zj;
-            for p in self.u_ptr[j]..self.u_ptr[j + 1] {
-                y[self.u_step[p]] -= self.u_val[p] * zj;
+            let u = self.u_ptr[j]..self.u_ptr[j + 1];
+            for (&s, &v) in self.u_step[u.clone()].iter().zip(&self.u_val[u]) {
+                y[s] -= v * zj;
             }
         }
-        let mut x = vec![0.0; n];
-        for (j, &c) in self.col_perm.iter().enumerate() {
-            x[c] = y[j].to_f64();
-        }
-        x
+        self.unpermute(&self.col_perm, &y)
     }
 
     fn solve_transpose(&self, b: &[f64]) -> Vec<f64> {
@@ -1576,28 +1694,30 @@ impl<T: Scalar> Factorization for SparseLu<T> {
         // A^T = Q^-T U^T L^T P^-T: w = Q^T b, U^T w' = w, L^T v = w',
         // x = P^T v.
         let mut w: Vec<T> = self.col_perm.iter().map(|&c| b[c].into()).collect();
+        if let Some([_, _, upper, lower]) = self.sweeps.as_deref() {
+            let mut w = upper.divide(&self.u_val, &w, &self.u_diag);
+            lower.subtract(&self.l_val, &mut w);
+            return self.unpermute(&self.pivot_row, &w);
+        }
         for j in 0..n {
             let mut s = w[j];
-            for p in self.u_ptr[j]..self.u_ptr[j + 1] {
-                s -= self.u_val[p] * w[self.u_step[p]];
+            let u = self.u_ptr[j]..self.u_ptr[j + 1];
+            for (&k, &v) in self.u_step[u.clone()].iter().zip(&self.u_val[u]) {
+                s -= v * w[k];
             }
             w[j] = s / self.u_diag[j];
         }
         for k in (0..n).rev() {
             let mut s = w[k];
-            for q in self.cand_ptr[k]..self.cand_ptr[k + 1] {
-                let t = self.cand_step[q];
+            let l = self.cand_ptr[k]..self.cand_ptr[k + 1];
+            for (&t, &v) in self.cand_step[l.clone()].iter().zip(&self.l_val[l]) {
                 if t != k {
-                    s -= self.l_val[q] * w[t];
+                    s -= v * w[t];
                 }
             }
             w[k] = s;
         }
-        let mut x = vec![0.0; n];
-        for (k, &r) in self.pivot_row.iter().enumerate() {
-            x[r] = w[k].to_f64();
-        }
-        x
+        self.unpermute(&self.pivot_row, &w)
     }
 }
 
@@ -1719,9 +1839,31 @@ pub struct Solution {
     pub error_bound: f64,
 }
 
+/// The larger of `most` and `v`: `most` if `v` is NaN. (`f64::max` would be
+/// too if `most` were, which takes longer.)
+#[inline]
+fn larger(most: f64, v: f64) -> f64 {
+    if v > most {
+        v
+    } else {
+        most
+    }
+}
+
 /// The power of two nearest `1 / m` (so scaling by it is exact),
 /// clamped so the scale itself stays finite and normal for extreme `m`.
 fn pow2_recip(m: f64) -> f64 {
+    // Nearly always the exponent and the leading digits decide, without a
+    // logarithm. The rest, next to the square root of two or out of range,
+    // is left to it.
+    const FRACTION: u64 = (1 << 52) - 1;
+    let exponent = (m.to_bits() >> 52) as i64 - 1023;
+    let digits = f64::from_bits(m.to_bits() & FRACTION | 1.0_f64.to_bits());
+    let above = digits - std::f64::consts::SQRT_2;
+    if (-1000..1000).contains(&exponent) && above.abs() > 1e-9 {
+        let e = exponent + i64::from(above > 0.0);
+        return f64::from_bits(((1023 - e) as u64) << 52);
+    }
     let e = m.log2().round().clamp(-1000.0, 1000.0);
     (2.0_f64).powi(-(e as i32))
 }
@@ -1914,10 +2056,9 @@ fn solve_once(
                     condition: f64::NAN,
                     error_bound: f64::NAN,
                 };
-                let (vals, rhs_terms) = Draft::values(sys);
                 let draft = Draft {
-                    vals,
-                    rhs_terms,
+                    vals: sys.vals.clone(),
+                    rhs_terms: sys.rhs_terms.clone(),
                     refined: r,
                 };
                 (Ok(solution), Some(draft))
@@ -2086,45 +2227,42 @@ fn refine<F: Factorization>(
         return Err(SolveError::Empty);
     }
 
-    // The first row with a non-finite entry, in the matrix or the
-    // right-hand side.
-    let mut finite: Vec<bool> = b.iter().map(|v| v.is_finite()).collect();
-    for c in 0..n {
-        for (r, v) in a.col(c) {
+    // Equilibrate: rows first, then columns, by powers of two.
+    let mut scaled = a;
+    let mut rowmax = vec![0.0_f64; n];
+    for (&r, v) in scaled.row_idx.iter().zip(&scaled.val) {
+        rowmax[r] = larger(rowmax[r], v.abs());
+    }
+    // An infinite entry shows in its row's largest, but `max` passes over NaN.
+    let all_finite = |v: &[f64]| v.iter().map(|v| v * 0.0).sum::<f64>() == 0.0;
+    if !all_finite(b) || !all_finite(&scaled.val) {
+        let mut finite: Vec<bool> = b.iter().map(|v| v.is_finite()).collect();
+        for (&r, v) in scaled.row_idx.iter().zip(&scaled.val) {
             finite[r] &= v.is_finite();
         }
-    }
-    if let Some(row) = finite.iter().position(|f| !f) {
-        return Err(SolveError::NonFinite { row });
-    }
-
-    // Equilibrate: rows first, then columns, by powers of two.
-    let mut rowmax = vec![0.0_f64; n];
-    for c in 0..n {
-        for (r, v) in a.col(c) {
-            rowmax[r] = rowmax[r].max(v.abs());
+        if let Some(row) = finite.iter().position(|f| !f) {
+            return Err(SolveError::NonFinite { row });
         }
     }
-    let mut rs = vec![0.0; n];
-    for (r, (s, &m)) in rs.iter_mut().zip(&rowmax).enumerate() {
-        if m == 0.0 {
-            return Err(SolveError::Singular { index: r });
-        }
-        *s = pow2_recip(m);
+    if let Some(index) = rowmax.iter().position(|&m| m == 0.0) {
+        return Err(SolveError::Singular { index });
     }
+    let rs: Vec<f64> = rowmax.into_iter().map(pow2_recip).collect();
     let mut cs = vec![0.0; n];
     for (c, s) in cs.iter_mut().enumerate() {
-        let m = a.col(c).fold(0.0_f64, |m, (r, v)| m.max((rs[r] * v).abs()));
+        let range = scaled.col_ptr[c]..scaled.col_ptr[c + 1];
+        let column = &mut scaled.val[range.clone()];
+        let mut m = 0.0_f64;
+        for (v, &r) in column.iter_mut().zip(&scaled.row_idx[range]) {
+            *v *= rs[r];
+            m = larger(m, v.abs());
+        }
         if m == 0.0 {
             return Err(SolveError::Singular { index: c });
         }
         *s = pow2_recip(m);
-    }
-    let mut scaled = a;
-    for c in 0..n {
-        for k in scaled.col_ptr[c]..scaled.col_ptr[c + 1] {
-            let r = scaled.row_idx[k];
-            scaled.val[k] = rs[r] * scaled.val[k] * cs[c];
+        for v in column {
+            *v *= *s;
         }
     }
 
@@ -2308,6 +2446,43 @@ mod tests {
             s.add_rhs(Some(r), br);
         }
         solve(&s)
+    }
+
+    #[test]
+    fn power_of_two_scales_are_the_nearest_in_logarithm() {
+        let by_logarithm = |m: f64| 2.0_f64.powi(-(m.log2().round().clamp(-1e3, 1e3) as i32));
+        let root = std::f64::consts::SQRT_2;
+        for exponent in (-1074..1024)
+            .step_by(7)
+            .chain([-1023, -1022, -1000, 999, 1000])
+        {
+            let p = 2.0_f64.powi(exponent);
+            for d in [
+                1.0,
+                1.0 + 1e-15,
+                1.4,
+                root - 1e-8,
+                root,
+                root + 1e-8,
+                1.5,
+                1.999,
+            ] {
+                let m = p * d;
+                assert_eq!(pow2_recip(m), by_logarithm(m), "{m:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_restarted_system_is_a_new_one() {
+        let mut s = System::new(2);
+        s.conductance(Some(0), Some(1), 1.0);
+        s.current(Some(0), Some(1), 2.0);
+        s.restart(3);
+        assert_eq!(s, System::new(3));
+        s.conductance(Some(2), None, 4.0);
+        s.add_rhs(Some(2), 1.0);
+        assert_eq!((s.matrix().get(2, 2), s.rhs()), (4.0, &[0.0, 0.0, 1.0][..]));
     }
 
     #[test]
@@ -2776,10 +2951,10 @@ mod sparse_tests {
             let mut reference = Matrix::zeros(n);
             let mut probe = System::new(n);
             for st in &stamps {
-                let before = probe.terms.len();
+                let before = probe.term_count();
                 apply(&mut probe, st);
-                for t in &probe.terms[before..] {
-                    reference.add(t.row, t.col, t.val);
+                for (r, c, v) in probe.terms(before..probe.term_count()) {
+                    reference.add(r, c, v);
                 }
             }
             prop_assert_eq!(sys.matrix(), &reference);
@@ -2925,7 +3100,7 @@ mod sparse_tests {
         // The same equations, with nothing said about what belongs together.
         let mut t = System::new(2);
         for (r, terms) in s.group_terms() {
-            let terms: Vec<_> = terms.iter().map(|t| (Some(t.col), t.val)).collect();
+            let terms: Vec<_> = terms.map(|(c, v)| (Some(c), v)).collect();
             t.add_group(Some(r), &terms);
         }
         for &(r, v) in &s.rhs_terms {
@@ -3060,7 +3235,7 @@ mod sparse_tests {
 
     fn bits(a: &Csc) -> (Vec<usize>, Vec<usize>, Vec<u64>) {
         let val = a.val.iter().map(|v| v.to_bits()).collect();
-        (a.col_ptr.clone(), a.row_idx.clone(), val)
+        (a.col_ptr.to_vec(), a.row_idx.to_vec(), val)
     }
 
     /// A result as text: `{:?}` prints every `f64` so that it reads back

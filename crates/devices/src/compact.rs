@@ -2,72 +2,52 @@
 //! BSIM models), as [`Model`]s of the shared transistor.
 
 use crate::mosfet::{self, bias, limit, VOLTAGES};
+use crate::recent::Recent;
 use crate::transistor::{End, Flow, Model};
 use crate::{History, Quantity};
-use spice_compact::{Compact, Terminals};
+use spice_compact::{Compact, Evaluation, Terminals};
 use std::cell::Cell;
-
-/// The bits of `vgs`, `vds` and `vbs`, and what the model gave there.
-type Evaluated = ([u64; 3], Terminals);
-
-/// What the model gave at the last two voltages it was asked about.
-///
-/// A Newton iteration works at two: it linearizes at one and checks the
-/// equations at the next, where the iteration after it linearizes. The
-/// fully checked solve goes back to the first, and the truncation error and
-/// the accepted step ask for the charges at the second again. The model
-/// depends on nothing but the voltages, so the answer is the same to the bit.
-#[derive(Default)]
-struct Recent {
-    /// The older one, then the newer one.
-    seen: [Cell<Option<Evaluated>>; 2],
-}
-
-impl Recent {
-    /// `eval(v)`, evaluated only if `v` isn't one of the last two voltages.
-    fn at(&self, v: [f64; 3], eval: impl FnOnce([f64; 3]) -> Terminals) -> Terminals {
-        let [older, newer] = &self.seen;
-        // To the bit: 0 and -0, which are equal, can give different signs.
-        let key = v.map(f64::to_bits);
-        if let Some((_, t)) = newer.get().filter(|(k, _)| *k == key) {
-            return t;
-        }
-        // The other one, if it is that, is now the newer one.
-        let t = match older.get() {
-            Some((k, t)) if k == key => t,
-            _ => eval(v),
-        };
-        older.set(newer.replace(Some((key, t))));
-        t
-    }
-}
 
 /// Such a model, which remembers what it was last asked.
 pub(crate) struct CompactModel {
     model: Box<dyn Compact>,
-    currents: Recent,
-    charges: Recent,
+    recent: Recent<Evaluation>,
+    /// Whether its charges have been asked for. From then on, as in a
+    /// transient, they will be wherever the currents are.
+    charging: Cell<bool>,
 }
 
 impl CompactModel {
     pub fn new(model: Box<dyn Compact>) -> CompactModel {
         CompactModel {
             model,
-            currents: Recent::default(),
-            charges: Recent::default(),
+            recent: Recent::default(),
+            charging: Cell::new(false),
         }
     }
 
-    fn charges_at(&self, v: &[f64]) -> Terminals {
-        self.charges.at(bias(v), |v| self.model.charges(v))
+    /// What `then` makes of the model at `v`.
+    fn at<R>(&self, v: &[f64], then: impl FnOnce(&Evaluation) -> R) -> R {
+        let eval = |v| self.model.evaluate(v, self.charging.get());
+        self.recent.at(bias(v), |_| true, eval, then)
+    }
+
+    /// What `then` makes of the charges at `v`.
+    fn charges_at<R>(&self, v: &[f64], then: impl FnOnce(&Terminals) -> R) -> R {
+        self.charging.set(true);
+        let eval = |v| self.model.evaluate(v, true);
+        let charges = |e: &Evaluation| then(e.charges.as_ref().expect("they were asked for"));
+        self.recent
+            .at(bias(v), |e| e.charges.is_some(), eval, charges)
     }
 }
 
 /// Hand each of `terminals`, evaluated at `v`, to `f` with its index. Each
 /// is from the positive end of one of the [`VOLTAGES`] to the source, and
 /// depends on all three.
-fn flows(v: &[f64], terminals: Terminals, f: &mut dyn FnMut(usize, &Flow)) {
-    for (k, i) in terminals.into_iter().enumerate() {
+#[inline]
+fn flows(v: &[f64], terminals: &Terminals, mut f: impl FnMut(usize, &Flow)) {
+    for (k, i) in terminals.iter().enumerate() {
         let (from, to) = VOLTAGES[k];
         let control = |j: usize| (VOLTAGES[j].0, VOLTAGES[j].1, v[j], i.d[j]);
         let flow = Flow {
@@ -97,15 +77,14 @@ impl Model for CompactModel {
         // For 27 °C and 1e-14 A, whatever the junctions' own, as in ngspice.
         let vt = crate::thermal_voltage();
         let vcrit = vt * (vt / (std::f64::consts::SQRT_2 * 1e-14)).ln();
-        let old = bias(old);
-        let (next, limited) = limit(bias(v), old, self.model.von(old), vt, [vcrit; 2]);
+        let von = self.at(old, |e| e.von);
+        let (next, limited) = limit(bias(v), bias(old), von, vt, [vcrit; 2]);
         v.copy_from_slice(&next);
         limited
     }
 
     fn currents(&self, v: &[f64], mut f: impl FnMut(&Flow)) {
-        let i = self.currents.at(bias(v), |v| self.model.currents(v));
-        flows(v, i, &mut |_, flow| f(flow));
+        self.at(v, |e| flows(v, &e.currents, |_, flow| f(flow)));
     }
 
     /// The gate's, the drain's and the bulk's charge.
@@ -114,66 +93,22 @@ impl Model for CompactModel {
     }
 
     fn state(&self, j: usize, v: &[f64]) -> f64 {
-        self.charges_at(v)[j].v
+        self.charges_at(v, |q| q[j].v)
     }
 
     /// Some charges are large at no bias at all (the bulk's under the gate),
     /// and are only known to their own rounding. Over a short step that is
     /// more current than the voltages' rounding accounts for.
     fn charges(&self, v: &[f64], _: &[History], mut f: impl FnMut(usize, &Flow, f64)) {
-        let q = self.charges_at(v);
-        let size = q.iter().map(|q| q.v.abs()).sum();
-        flows(v, q, &mut |k, flow| f(k, flow, size));
+        self.charges_at(v, |q| {
+            let size = q.iter().map(|q| q.v.abs()).sum();
+            flows(v, q, |k, flow| f(k, flow, size));
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn the_last_two_voltages_are_not_evaluated_again() {
-        let recent = Recent::default();
-        let evaluated = Cell::new(0);
-        let ask = |v: f64| {
-            let t = recent.at([v, 1.0, 2.0], |v| {
-                evaluated.set(evaluated.get() + 1);
-                std::array::from_fn(|k| spice_compact::Dual::var(10.0 * v[0], k))
-            });
-            assert_eq!(t[1].v.to_bits(), (10.0 * v).to_bits());
-            assert_eq!(t[1].d, [0.0, 1.0, 0.0]);
-            evaluated.replace(0)
-        };
-        assert_eq!(ask(1.0), 1);
-        assert_eq!(ask(1.0), 0);
-        assert_eq!(ask(2.0), 1);
-        // Both are kept, and going back to one makes the other the older.
-        assert_eq!(ask(1.0), 0);
-        assert_eq!(ask(2.0), 0);
-        assert_eq!(ask(1.0), 0);
-        assert_eq!(ask(3.0), 1);
-        assert_eq!(ask(1.0), 0);
-        assert_eq!(ask(2.0), 1);
-        // Equal is not enough.
-        assert_eq!(ask(0.0), 1);
-        assert_eq!(ask(-0.0), 1);
-    }
-
-    #[test]
-    fn any_voltage_that_differs_is_evaluated() {
-        let recent = Recent::default();
-        let sum = |v: [f64; 3]| {
-            recent.at(v, |v| {
-                [spice_compact::Dual::from(v[0] + 10.0 * v[1] + 100.0 * v[2]); 3]
-            })[0]
-                .v
-        };
-        assert_eq!(sum([1.0, 1.0, 1.0]), 111.0);
-        assert_eq!(sum([2.0, 1.0, 1.0]), 112.0);
-        assert_eq!(sum([2.0, 2.0, 1.0]), 122.0);
-        assert_eq!(sum([2.0, 2.0, 2.0]), 222.0);
-    }
-
     #[test]
     fn stamps_are_the_derivatives_of_the_currents_for_both_polarities() {
         for (kind, sign) in [("NMOS", 1.0), ("PMOS", -1.0)] {

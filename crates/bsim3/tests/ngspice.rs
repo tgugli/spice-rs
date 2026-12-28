@@ -139,7 +139,10 @@ fn delvto_shifts_the_threshold() {
     let m = read("nmos level=8 tox=4n vth0=0.4").unwrap();
     let von = |delvto| {
         let g = Geometry { delvto, ..GEOMETRY };
-        m.at(&g, 300.15, 300.15, 0.0).unwrap().von([0.0; 3])
+        m.at(&g, 300.15, 300.15, 0.0)
+            .unwrap()
+            .evaluate([0.0; 3], false)
+            .von
     };
     assert!((von(0.1) - von(0.0) - 0.1).abs() < 1e-12);
 }

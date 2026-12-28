@@ -187,45 +187,41 @@ impl<M: Model> Transistor<M> {
         f(v)
     }
 
-    /// Hand `a` times `flow` plus `c` to `f`, as a current of the circuit.
-    #[inline]
-    fn branch(&self, flow: &Flow, (a, c): (f64, f64), f: impl FnOnce(&Branch)) {
-        let mut controls = [(None, None, 0.0, 0.0); MOST_VOLTAGES];
-        let controls = &mut controls[..flow.controls.len()];
-        for (to, &(p, n, v, d)) in controls.iter_mut().zip(flow.controls) {
-            *to = (self.ends[p], self.ends[n], v, a * d);
-        }
-        f(&Branch {
-            from: self.ends[flow.from],
-            to: self.ends[flow.to],
+    /// `a` times `flow` plus `c`, as a current of the circuit.
+    #[inline(always)]
+    fn branch<'a>(
+        &'a self,
+        flow: &'a Flow,
+        (a, c): (f64, f64),
+    ) -> Branch<impl Iterator<Item = (Node, Node, f64, f64)> + Clone + 'a> {
+        let ends = &self.ends;
+        let control = move |&(p, n, v, d): &(End, End, f64, f64)| (ends[p], ends[n], v, a * d);
+        Branch {
+            from: ends[flow.from],
+            to: ends[flow.to],
             sign: self.sign(),
             amps: a * flow.value + c,
-            controls,
-        });
+            controls: flow.controls.iter().map(control),
+        }
     }
 
-    /// Hand every static current at `v` to `f`.
-    fn currents_at(&self, v: &[f64], mut f: impl FnMut(&Branch)) {
-        self.model
-            .currents(v, |flow| self.branch(flow, (1.0, 0.0), &mut f));
-    }
-
-    /// Hand the current of every charge over `step`, at `v`, to `f`, with
-    /// the rounding of the charge as a current, and what a delay changes.
+    /// Hand the current of every charge over `step`, at `v`, to `f`, and what a
+    /// delay changes: as a flow, what to multiply it by and add to it, and the
+    /// rounding of the charge as a current.
+    #[inline]
     fn charge_currents_at(
         &self,
         v: &[f64],
         step: &Step,
         hist: &[History],
-        mut f: impl FnMut(&Branch, f64),
+        mut f: impl FnMut(&Flow, (f64, f64), f64),
     ) {
         self.model.charges(v, hist, |j, flow, rounding| {
             let (a, c) = step.derivative(&hist[j]);
-            self.branch(flow, (a, c), |b| f(b, rounding * a.abs()));
+            f(flow, (a, c), rounding * a.abs());
         });
-        self.model.delay(v, step, hist, |flow| {
-            self.branch(flow, (1.0, 0.0), |b| f(b, 0.0));
-        });
+        self.model
+            .delay(v, step, hist, |flow| f(flow, (1.0, 0.0), 0.0));
     }
 
     /// The state history at rest at `v`.
@@ -384,15 +380,21 @@ impl<M: Model> Nonlinear for Transistor<M> {
     }
 
     fn load(&self, sys: &mut System, eval: &[f64]) {
-        self.currents_at(eval, |b| b.stamp(sys));
+        self.model
+            .currents(eval, |flow| self.branch(flow, (1.0, 0.0)).stamp(sys));
     }
 
     fn currents(&self, x: &[f64], add: &mut dyn FnMut(Node, f64, f64)) {
-        self.at(x, |v| self.currents_at(v, |b| b.report(x, add)));
+        self.at(x, |v| {
+            self.model
+                .currents(v, |flow| self.branch(flow, (1.0, 0.0)).report(x, add));
+        });
     }
 
     fn load_charges(&self, sys: &mut System, eval: &[f64], step: &Step, hist: &[History]) {
-        self.charge_currents_at(eval, step, hist, |b, _| b.stamp(sys));
+        self.charge_currents_at(eval, step, hist, |flow, by, _| {
+            self.branch(flow, by).stamp(sys);
+        });
     }
 
     fn charge_currents(
@@ -403,7 +405,8 @@ impl<M: Model> Nonlinear for Transistor<M> {
         add: &mut dyn FnMut(Node, f64, f64),
     ) {
         self.at(x, |v| {
-            self.charge_currents_at(v, step, hist, |b, rounding| {
+            self.charge_currents_at(v, step, hist, |flow, by, rounding| {
+                let b = self.branch(flow, by);
                 b.report(x, add);
                 if rounding > 0.0 {
                     add(b.from, 0.0, rounding);
