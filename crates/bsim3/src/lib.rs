@@ -28,7 +28,8 @@
 //! with the values ([`Dual`]).
 
 use spice_compact::{
-    sized, smooth, Card, Compact, DeviceError, Dual, Geometry, Params, Polarity, Shrink, Terminals,
+    sized, smooth, Card, Compact, DeviceError, Dual, Evaluation, Geometry, Params, Polarity,
+    Shrink, Terminals,
 };
 use spice_netlist::Model;
 use std::f64::consts::PI;
@@ -1169,10 +1170,11 @@ impl Card for Bsim3Model {
     }
 }
 
-impl Compact for Bsim3 {
-    fn currents(&self, v: [f64; 3]) -> Terminals {
-        let (mode, normal) = Bsim3::mode(v);
-        let [ids, isub] = self.channel(&self.op(mode));
+impl Bsim3 {
+    /// The static currents at `v`, whose mode is `o`, the `normal` one or the
+    /// other.
+    fn currents_at(&self, v: [f64; 3], o: &Op, normal: bool) -> Terminals {
+        let [ids, isub] = self.channel(o);
         let [_, vds, vbs] = std::array::from_fn(|k| Dual::var(v[k], k));
         let ibs = self.diode(&self.source, vbs);
         let ibd = self.diode(&self.drain, vbs - vds);
@@ -1185,9 +1187,9 @@ impl Compact for Bsim3 {
         ]
     }
 
-    fn charges(&self, v: [f64; 3]) -> Terminals {
-        let (mode, normal) = Bsim3::mode(v);
-        let [mut qg, mut qb, qs] = self.intrinsic_charge(&self.op(mode));
+    /// The charges there.
+    fn charges_at(&self, v: [f64; 3], o: &Op, normal: bool) -> Terminals {
+        let [mut qg, mut qb, qs] = self.intrinsic_charge(o);
         let mut qd = if normal { -(qg + qb + qs) } else { qs };
         let [vgs, vds, vbs] = std::array::from_fn(|k| Dual::var(v[k], k));
         let to_source = self.overlap(self.cgso, self.s.cgsl, vgs);
@@ -1200,9 +1202,17 @@ impl Compact for Bsim3 {
         let qbd = Bsim3::junction_charge(&self.drain_caps, vbs - vds);
         [qg, qd - qbd, qb + qbs + qbd].map(|q| q * self.m)
     }
+}
 
-    fn von(&self, v: [f64; 3]) -> f64 {
-        self.op(Bsim3::mode(v).0).vth.v
+impl Compact for Bsim3 {
+    fn evaluate(&self, v: [f64; 3], charges: bool) -> Evaluation {
+        let (mode, normal) = Bsim3::mode(v);
+        let o = self.op(mode);
+        Evaluation {
+            currents: self.currents_at(v, &o, normal),
+            charges: charges.then(|| self.charges_at(v, &o, normal)),
+            von: o.vth.v,
+        }
     }
 
     fn dc_start(&self) -> [f64; 3] {

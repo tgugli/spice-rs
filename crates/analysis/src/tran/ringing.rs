@@ -31,7 +31,6 @@
 //! The step control doesn't count on any of this: it judges each step by the
 //! formula's error without the correction.
 
-use super::control::divided_difference;
 use spice_devices::{History, Method};
 
 /// The turns (changes of direction) of a state before its first fit: two
@@ -77,6 +76,25 @@ struct Sums {
     uu: f64,
 }
 
+/// The interval that a state's last four points are taken to be about: the
+/// middle one of three.
+pub(super) struct Middle {
+    h: f64,
+    /// How much it counts: the interval, and its cube on each factor, which is
+    /// what `y'''` changes `y` by. That keeps the rounding error of the very
+    /// short steps after a corner out of the sums.
+    weight: f64,
+}
+
+impl Middle {
+    pub(super) fn new(h: f64) -> Middle {
+        Middle {
+            h,
+            weight: h.powi(7),
+        }
+    }
+}
+
 /// How a state rings.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Ringing {
@@ -103,13 +121,12 @@ pub(super) struct Ringing {
 }
 
 impl Ringing {
-    /// Take in the state's last four points, newest first.
-    pub(super) fn add(&mut self, t: &[f64; 4], y: &[f64; 4]) {
-        // Everything belongs to the middle of the three intervals, where the
-        // four points give `y'''`.
-        let h = t[1] - t[2];
-        let dy = y[1] - y[2];
-        let d = 6.0 * divided_difference(t, y);
+    /// Take in the state's last four points: its change `dy` over the middle
+    /// one of the three intervals, where the four points give `y'''`, and
+    /// their divided difference.
+    pub(super) fn add(&mut self, middle: &Middle, dy: f64, difference: f64) {
+        let &Middle { h, weight } = middle;
+        let d = 6.0 * difference;
         let p = dy / h;
         // u' = y' - leak u, z' = u - leak z, zz' = z - leak zz, by the
         // trapezoidal rule.
@@ -122,10 +139,6 @@ impl Ringing {
         let mid_z = (self.z + z) / 2.0 + self.leak * (self.zz + zz);
         (self.u, self.z, self.zz) = (u, z, zz);
 
-        // Weighted by the interval, and by its cube on each factor: that is
-        // what `y'''` changes `y` by. It keeps the rounding error of the very
-        // short steps after a corner out of the sums.
-        let weight = h.powi(7);
         let s = &mut self.sums;
         s.pp += weight * p * p;
         s.pz += weight * p * mid_z;
@@ -218,6 +231,7 @@ impl Ringing {
 
 #[cfg(test)]
 mod tests {
+    use super::super::control::divided_difference;
     use super::*;
 
     /// The corrections for a step of `h` from each of the `steps` last points
@@ -235,7 +249,12 @@ mod tests {
         let mut out = Vec::new();
         for k in 3..=last {
             let t = [at(k), at(k - 1), at(k - 2), at(k - 3)];
-            ringing.add(&t, &t.map(&y));
+            let v = t.map(&y);
+            ringing.add(
+                &Middle::new(t[1] - t[2]),
+                v[1] - v[2],
+                divided_difference(&t, &v),
+            );
             if k + steps > last {
                 let mut hist = History::default();
                 ringing.correct(method, h, &mut hist);

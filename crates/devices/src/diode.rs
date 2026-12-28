@@ -545,18 +545,23 @@ impl DiodeDevice {
         (q + self.tt * i, c + self.tt * g)
     }
 
-    /// Hand the current of the junction's charge over `step`, at junction
-    /// voltage `v`, to `f`.
-    fn charge_branch(&self, v: f64, step: &Step, hist: &[History], f: impl FnOnce(Branch)) {
+    /// The current of the junction's charge over `step`, at junction voltage
+    /// `v`.
+    fn charge_branch(
+        &self,
+        v: f64,
+        step: &Step,
+        hist: &[History],
+    ) -> Branch<impl Iterator<Item = (Node, Node, f64, f64)> + Clone> {
         let (q, cap) = self.charge(v);
         let (a, c) = step.derivative(&hist[0]);
-        f(Branch {
+        Branch {
             from: self.anode(),
             to: self.cathode,
             sign: 1.0,
             amps: a * q + c,
-            controls: &[(self.anode(), self.cathode, v, a * cap)],
-        });
+            controls: std::iter::once((self.anode(), self.cathode, v, a * cap)),
+        }
     }
 }
 
@@ -653,7 +658,7 @@ impl Nonlinear for DiodeDevice {
     }
 
     fn load_charges(&self, sys: &mut System, eval: &[f64], step: &Step, hist: &[History]) {
-        self.charge_branch(eval[0], step, hist, |b| b.stamp(sys));
+        self.charge_branch(eval[0], step, hist).stamp(sys);
     }
 
     fn charge_currents(
@@ -663,7 +668,7 @@ impl Nonlinear for DiodeDevice {
         hist: &[History],
         add: &mut dyn FnMut(Node, f64, f64),
     ) {
-        self.charge_branch(self.vj(x), step, hist, |b| b.report(x, add));
+        self.charge_branch(self.vj(x), step, hist).report(x, add);
     }
 }
 

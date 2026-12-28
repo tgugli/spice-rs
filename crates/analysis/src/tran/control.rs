@@ -115,6 +115,8 @@ struct VoltageBins {
     edges: Vec<f64>,
     /// The largest magnitude in each bin.
     largest: Vec<f64>,
+    /// The bin of each voltage of the last [`VoltageBins::fill`].
+    bins: Vec<usize>,
 }
 
 impl VoltageBins {
@@ -138,33 +140,44 @@ impl VoltageBins {
         VoltageBins {
             largest: vec![0.0; edges.len()],
             edges,
+            bins: Vec::new(),
         }
     }
 
-    /// The bin of a voltage whose largest magnitude so far is `peak`, or
-    /// `None` when binning is off.
-    fn bin(&self, peak: f64) -> Option<usize> {
-        let last = self.edges.len().checked_sub(1)?;
-        Some(self.edges.partition_point(|&e| e < peak).min(last))
+    /// The bin of a voltage whose largest magnitude so far is `peak`. It is
+    /// most likely `guess`. (There must be bins.)
+    fn bin(&self, peak: f64, guess: usize) -> usize {
+        let edges = &self.edges[..];
+        let last = edges.len() - 1;
+        let above = guess == 0 || edges[guess - 1] < peak;
+        if above && (peak <= edges[guess] || guess == last) {
+            return guess;
+        }
+        edges.partition_point(|&e| e < peak).min(last)
     }
 
-    /// Start over with the voltages whose largest magnitudes are `peaks`.
+    /// Start over with the voltages whose largest magnitudes are `peaks`: the
+    /// same voltages every time.
     fn fill(&mut self, peaks: impl Iterator<Item = f64>) {
         self.largest.fill(0.0);
         if self.edges.is_empty() {
             return;
         }
-        for peak in peaks {
-            if let Some(b) = self.bin(peak) {
-                self.largest[b] = self.largest[b].max(peak);
+        for (k, peak) in peaks.enumerate() {
+            if k == self.bins.len() {
+                self.bins.push(0);
             }
+            let b = self.bin(peak, self.bins[k]);
+            self.bins[k] = b;
+            self.largest[b] = self.largest[b].max(peak);
         }
     }
 
-    /// The reference of a voltage whose largest magnitude so far is `peak`:
-    /// the largest in its bin, or `peak` itself when binning is off.
-    fn reference(&self, peak: f64) -> f64 {
-        self.bin(peak).map_or(peak, |b| self.largest[b])
+    /// The reference of voltage `k` of the last `fill`, whose largest
+    /// magnitude so far is `peak`: the largest in its bin, or `peak` itself
+    /// when binning is off.
+    fn reference(&self, k: usize, peak: f64) -> f64 {
+        self.bins.get(k).map_or(peak, |&b| self.largest[b])
     }
 }
 
@@ -189,6 +202,29 @@ pub(super) fn divided_difference(z: &[f64], f: &[f64]) -> f64 {
     dd[0]
 }
 
+/// [`divided_difference`] at the times `z`, for each of many signals: `f` has
+/// the values of all of them at each time.
+pub(super) fn divided_differences<const M: usize>(z: [f64; M], f: [&[f64]; M]) -> Vec<f64> {
+    let n = f[0].len();
+    let f = f.map(|f| &f[..n]);
+    // (Lengths and times known beforehand let the compiler work on several
+    // signals at a time.)
+    let gaps: [[f64; M]; M] = std::array::from_fn(|k| {
+        std::array::from_fn(|i| if i + k < M { z[i + k] - z[i] } else { 0.0 })
+    });
+    let mut out = vec![0.0; n];
+    for (j, out) in out.iter_mut().enumerate() {
+        let mut dd: [f64; M] = std::array::from_fn(|i| f[i][j]);
+        for (k, gaps) in gaps.iter().enumerate().skip(1) {
+            for i in 0..M - k {
+                dd[i] = (dd[i + 1] - dd[i]) / gaps[i];
+            }
+        }
+        *out = dd[0];
+    }
+    out
+}
+
 /// Whether a signal has gone up and down with every one of its last steps,
 /// about the straight line between them: how far each of its last three inner
 /// points is off the line between its neighbours alternates in sign and is
@@ -211,16 +247,6 @@ fn zigzags(mut points: impl Iterator<Item = (f64, f64)>) -> bool {
         size.iter().copied().fold(0.0, f64::max),
     );
     x * y < 0.0 && y * z < 0.0 && least > 0.2 * most
-}
-
-/// State variable `j` (counting every device's states in order) in
-/// solution `x`.
-fn state_value(c: &Circuit, j: usize, x: &[f64]) -> f64 {
-    let (d, local) = c.state_owner[j];
-    c.devices[d]
-        .reactive()
-        .expect("states belong to reactive devices")
-        .state(local, x)
 }
 
 /// The larger of two errors. A NaN is worse than any number.
@@ -264,14 +290,26 @@ pub(super) struct Control<'a> {
     /// Every reported unknown, node voltages first, and the absolute floor
     /// of its allowed interpolation error.
     reported: Vec<(usize, f64)>,
+    /// The node voltages, then the voltage states.
     bins: VoltageBins,
+    /// Which of the voltages in `bins` each state is, if it is one.
+    state_bins: Vec<usize>,
+    /// Every state in the solution that is being judged.
+    states: Vec<f64>,
 }
 
 impl<'a> Control<'a> {
     pub(super) fn new(c: &'a Circuit, options: &'a Options) -> Control<'a> {
         let voltages = (0..c.u.nodes.len()).map(|i| (i, INTERP_ABSTOL_V));
         let currents = c.u.branches.iter().map(|&(_, k)| (k, INTERP_ABSTOL_I));
+        let mut voltage_states = c.u.nodes.len()..;
+        let state_bin = |q: &Quantity| match q {
+            Quantity::Voltage => voltage_states.next().unwrap_or(usize::MAX),
+            _ => usize::MAX,
+        };
         Control {
+            state_bins: c.states.iter().map(state_bin).collect(),
+            states: Vec::new(),
             c,
             options,
             lte_reltol: LTE_RELTOL.min(options.reltol),
@@ -292,6 +330,13 @@ impl<'a> Control<'a> {
         resolution: f64,
     ) -> Verdict {
         let step = trial.step.h;
+        self.states.clear();
+        for d in &self.c.devices {
+            if let Some(r) = d.reactive() {
+                let values = (0..r.states().len()).map(|j| r.state(j, &trial.x));
+                self.states.extend(values);
+            }
+        }
         self.fill_bins(trial, now);
         let truncation = self.truncation(trial, now, segment);
         // The delayed devices' records, once there are three points without
@@ -348,10 +393,7 @@ impl<'a> Control<'a> {
         let by_signal = worst_signal.filter(|_| interp > truncation.ratio);
         let zigzag = || match (by_signal, truncation.worst) {
             (Some(k), _) => zigzags(segment.points(trial.step.t, trial.x[k], |p| p.x[k])),
-            (None, Some(j)) => {
-                let new = state_value(self.c, j, &trial.x);
-                zigzags(segment.points(trial.step.t, new, |p| p.y[j]))
-            }
+            (None, Some(j)) => zigzags(segment.points(trial.step.t, self.states[j], |p| p.y[j])),
             (None, None) => false,
         };
         if factor < 1.0 && zigzag() {
@@ -401,7 +443,7 @@ impl<'a> Control<'a> {
             .iter()
             .enumerate()
             .filter(|&(_, &q)| q == Quantity::Voltage)
-            .map(|(j, _)| state_value(c, j, &trial.x).abs().max(now.state_peak[j]));
+            .map(|(j, _)| self.states[j].abs().max(now.state_peak[j]));
         self.bins.fill(nodes.chain(states));
     }
 
@@ -415,30 +457,25 @@ impl<'a> Control<'a> {
             worst: None,
             first: 0.0,
         };
-        let points = match trial.step.method {
-            Method::BackwardEuler => 3,
-            Method::Trapezoidal | Method::Gear2 { .. } => 4,
-        };
-        // The newest `points - 1` points of the segment before the new one;
-        // the first step after a breakpoint has only one.
-        if segment.len() < points - 1 {
+        // The newest points of the segment before the new one; the first step
+        // after a breakpoint has only one.
+        let (t, new) = (trial.step.t, &self.states[..]);
+        let mut old = segment.newest_first();
+        let (Some(a), Some(b)) = (old.next(), old.next()) else {
             return errors;
-        }
-        let first = (segment.len() == 2).then(|| segment.first_step());
-        let mut ts = [0.0; MAX_POINTS];
-        ts[0] = trial.step.t;
-        for (slot, p) in ts[1..points].iter_mut().zip(segment.newest_first()) {
-            *slot = p.t;
-        }
-        let ts = &ts[..points];
-        for j in 0..c.states.len() {
-            let y_new = state_value(c, j, &trial.x);
-            let mut ys = [0.0; MAX_POINTS];
-            ys[0] = y_new;
-            for (slot, p) in ys[1..points].iter_mut().zip(segment.newest_first()) {
-                *slot = p.y[j];
+        };
+        let differences = match trial.step.method {
+            Method::BackwardEuler => divided_differences([t, a.t, b.t], [new, &a.y, &b.y]),
+            Method::Trapezoidal | Method::Gear2 { .. } => {
+                let Some(c) = old.next() else {
+                    return errors;
+                };
+                divided_differences([t, a.t, b.t, c.t], [new, &a.y, &b.y, &c.y])
             }
-            let dd = divided_difference(ts, &ys[..points]).abs();
+        };
+        let first = (segment.len() == 2).then(|| segment.first_step());
+        for (j, (&y_new, dd)) in new.iter().zip(differences).enumerate() {
+            let dd = dd.abs();
             let lte = match trial.step.method {
                 Method::BackwardEuler => step * step * dd,
                 Method::Trapezoidal => step * step * step / 2.0 * dd,
@@ -449,7 +486,7 @@ impl<'a> Control<'a> {
             };
             let peak = y_new.abs().max(now.state_peak[j]);
             let reference = match c.states[j] {
-                Quantity::Voltage => self.bins.reference(peak),
+                Quantity::Voltage => self.bins.reference(self.state_bins[j], peak),
                 Quantity::Current | Quantity::Charge | Quantity::Untracked => peak,
             };
             let allowed = self.lte_reltol * reference + lte_abstol(c.states[j], self.options);
@@ -498,10 +535,10 @@ impl<'a> Control<'a> {
             2 => &self.reported[..nodes],
             _ => &self.reported[..],
         };
+        let differences = divided_differences([trial.step.t, p1.t, p0.t], [&trial.x, &p1.x, &p0.x]);
         let (mut interp, mut worst): (f64, _) = (0.0, None);
         for &(k, abstol) in settled {
-            let x = [trial.x[k], p1.x[k], p0.x[k]];
-            let dd = divided_difference(&[trial.step.t, p1.t, p0.t], &x);
+            let dd = differences[k];
             // x'' = 2 dd, and the chord's largest error is h^2/8 |x''|.
             let err = step * step / 4.0 * dd.abs();
             let peak = trial.x[k].abs().max(now.peak[k]);
@@ -509,7 +546,7 @@ impl<'a> Control<'a> {
             let reference = if k >= nodes {
                 peak
             } else {
-                self.bins.reference(peak)
+                self.bins.reference(k, peak)
             };
             let err = err / (INTERP_RELTOL * reference + abstol);
             if err > interp || err.is_nan() {
@@ -542,35 +579,44 @@ fn jumps(rejected: &mut Option<Rejected>, this: Rejected) -> bool {
 mod tests {
     use super::*;
 
-    fn bins(vrefmin: f64, peaks: &[f64]) -> VoltageBins {
+    /// The reference of each of the voltages with these peaks.
+    fn references(vrefmin: f64, peaks: &[f64]) -> Vec<f64> {
         let mut b = VoltageBins::new(vrefmin);
-        b.fill(peaks.iter().copied());
-        b
+        // Where the voltages were before doesn't matter.
+        for start in [0.0, 0.7, 1e30] {
+            b.fill(peaks.iter().map(|_| start));
+            b.fill(peaks.iter().copied());
+            assert!(b.bins.iter().zip(peaks).all(|(&k, &p)| k == b.bin(p, 0)));
+        }
+        let of = |(k, &p)| b.reference(k, p);
+        peaks.iter().enumerate().map(of).collect()
     }
 
     #[test]
     fn a_voltage_is_judged_against_the_largest_in_its_bin() {
         // 1 mV is the largest below 0.5 V, so it is the reference there.
-        let b = bins(
-            0.5,
-            &[0.0, 1e-6, 1e-3, 1.6, 1.8, 3.3, 5.000000000000001, 12.0],
+        assert_eq!(
+            references(
+                0.5,
+                &[0.0, 1e-6, 1e-3, 1.6, 1.8, 3.3, 5.000000000000001, 12.0]
+            ),
+            [
+                1e-3,
+                1e-3,
+                1e-3,
+                1.8,
+                1.8,
+                5.000000000000001,
+                5.000000000000001,
+                12.0
+            ]
         );
-        for (peak, want) in [
-            (0.0, 1e-3),
-            (1e-6, 1e-3),
-            (1e-3, 1e-3),
-            (1.6, 1.8),
-            (1.8, 1.8),
-            (3.3, 5.000000000000001),
-            (12.0, 12.0),
-        ] {
-            assert_eq!(b.reference(peak), want, "{peak}");
-        }
         // Once the 1 mV signal has grown to 1.7 V it is in the 2 V bin, and
         // the 1 uV one is on its own.
-        let b = bins(0.5, &[0.0, 1e-6, 1.7, 1.8]);
-        assert_eq!(b.reference(1.7), 1.8);
-        assert_eq!(b.reference(1e-6), 1e-6);
+        assert_eq!(
+            references(0.5, &[0.0, 1e-6, 1.7, 1.8]),
+            [1e-6, 1e-6, 1.8, 1.8]
+        );
     }
 
     #[test]
@@ -592,12 +638,25 @@ mod tests {
             (7.0, 1e-3, 7.0, true),
             (7.0, 7.1, 10.0, true),
         ] {
-            let shared = bins(vrefmin, &[a, b]).reference(a) == b;
+            let shared = references(vrefmin, &[a, b])[0] == b;
             assert_eq!(shared, same, "vrefmin {vrefmin}: {a} and {b}");
         }
         // 0 turns binning off.
-        let b = bins(0.0, &[1e-3, 0.4]);
-        assert_eq!((b.reference(1e-3), b.reference(0.0)), (1e-3, 0.0));
+        assert_eq!(references(0.0, &[1e-3, 0.0, 0.4]), [1e-3, 0.0, 0.4]);
+    }
+
+    #[test]
+    fn differences_of_many_signals_are_those_of_each() {
+        let t = [0.4, 0.3, 0.1, -0.2];
+        let y: [Vec<f64>; 4] =
+            std::array::from_fn(|i| (0..5).map(|j| (t[i] * j as f64).sin()).collect());
+        let all = divided_differences(t, y.each_ref().map(|y| &y[..]));
+        let first = divided_differences([t[0], t[1], t[2]], [&y[0], &y[1], &y[2]]);
+        for j in 0..5 {
+            let of = y.each_ref().map(|y| y[j]);
+            assert_eq!(all[j], divided_difference(&t, &of));
+            assert_eq!(first[j], divided_difference(&t[..3], &of[..3]));
+        }
     }
 
     #[test]

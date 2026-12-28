@@ -3,9 +3,10 @@
 use crate::initial::Hold;
 use crate::SimError;
 use spice_devices::{registry, Bind, Build, Dc, DcMode, Device, Lin, Nonlinear, Quantity};
-use spice_mna::SolveError;
+use spice_mna::{SolveError, System};
 use spice_netlist::{Netlist, NodeVoltage, GROUND};
 use spice_timing::{self as timing, Phase};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -80,14 +81,14 @@ pub(crate) struct Circuit {
     pub eval_len: usize,
     /// Every state variable's quantity, in order.
     pub states: Vec<Quantity>,
-    /// Every state variable's device, and its index among that device's.
-    pub state_owner: Vec<(usize, usize)>,
     /// Whether it might ring. Resistors, capacitors, diodes and sources
     /// alone can't: that takes an inductor or something that amplifies.
     pub may_ring: bool,
     /// The netlist's `.ic` and `.nodeset` voltages (see [`crate::initial`]).
     pub ics: Vec<Hold>,
     pub nodesets: Vec<Hold>,
+    /// The memory of the last Newton iteration's system, for the next one.
+    pub scratch: Cell<Option<System>>,
 }
 
 impl Circuit {
@@ -149,7 +150,6 @@ impl Circuit {
         let mut slots = Vec::with_capacity(devices.len());
         let mut nonlinear = Vec::new();
         let mut states = Vec::new();
-        let mut state_owner = Vec::new();
         let mut eval_len = 0;
         for (i, d) in devices.iter().enumerate() {
             let points = d.nonlinear().map_or(0, |nl| nl.eval_points());
@@ -159,7 +159,6 @@ impl Circuit {
             let first_state = states.len();
             let quantities = d.reactive().map_or(&[][..], |r| r.states());
             states.extend_from_slice(quantities);
-            state_owner.extend((0..quantities.len()).map(|j| (i, j)));
             slots.push(Slots {
                 eval: eval_len..eval_len + points,
                 states: first_state..states.len(),
@@ -186,13 +185,13 @@ impl Circuit {
             nonlinear,
             eval_len,
             states,
-            state_owner,
             may_ring: netlist
                 .elements
                 .iter()
                 .any(|e| !matches!(e.letter(), 'r' | 'c' | 'd' | 'v' | 'i')),
             ics,
             nodesets,
+            scratch: Cell::new(None),
         })
     }
 

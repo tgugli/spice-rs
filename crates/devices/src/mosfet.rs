@@ -101,6 +101,7 @@
 use crate::compact::CompactModel;
 use crate::device::{Depletion, Extras};
 use crate::limiting::{fetlim, limvds, pnjlim};
+use crate::recent::Recent;
 use crate::series::{channel_leads, siemens};
 use crate::temperature::{kelvin, Temps};
 use crate::transistor::{End, Flow, Instance, Model as TransistorModel, Noise, Place, Transistor};
@@ -680,6 +681,8 @@ pub(crate) struct Layout {
 /// What a level's equations and an instance's dimensions come to.
 pub(crate) struct Parts {
     pub model: Box<dyn Intrinsic>,
+    /// What it gave last.
+    pub recent: Recent<MosEval>,
     /// Drain and source resistance, ohms.
     pub rd: f64,
     pub rs: f64,
@@ -708,6 +711,7 @@ impl MosModel {
                 is: p.is * m,
                 ..Mos1::new(&p, l, w * m)
             }),
+            recent: Recent::default(),
             vt: p.vt,
             rd: p.rd / m,
             rs: p.rs / m,
@@ -1060,7 +1064,8 @@ impl TransistorModel for Parts {
     fn currents(&self, v: &[f64], mut f: impl FnMut(&Flow)) {
         let [vgs, vds, vbs] = bias(v);
         let (vgd, vbd) = (vgs - vds, vbs - vds);
-        let e = self.model.eval([vgs, vds, vbs]);
+        let eval = |v| self.model.eval(v);
+        let e = self.recent.at([vgs, vds, vbs], |_| true, eval, |e| *e);
         let (from, to, [vgx, vdx, vbx]) = if e.mode > 0.0 {
             (DRAIN, SOURCE, [vgs, vds, vbs])
         } else {

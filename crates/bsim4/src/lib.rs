@@ -73,7 +73,7 @@ mod card;
 pub use card::Bsim4Model;
 
 use card::Sized;
-use spice_compact::{root_rise, smooth, Compact, Dual, Terminals};
+use spice_compact::{root_rise, smooth, Compact, Dual, Evaluation, Terminals};
 
 /// The model's own constants, which differ a little from the rest of the
 /// simulator's.
@@ -1013,11 +1013,11 @@ fn tunnelling((prefactor, b): (f64, f64), v2: Dual, [aig, big, cig]: [f64; 3], v
     prefactor * v2 * clipped_exp(t5)
 }
 
-impl Compact for Bsim4 {
-    fn currents(&self, v: [f64; 3]) -> Terminals {
-        let (mode, normal) = Bsim4::mode(v);
-        let o = self.op(mode);
-        let c = self.channel(&o);
+impl Bsim4 {
+    /// The static currents at `v`, whose mode is `o`, the `normal` one or the
+    /// other.
+    fn currents_at(&self, v: [f64; 3], o: &Op, normal: bool) -> Terminals {
+        let c = self.channel(o);
         let [vgs, vds, vbs] = std::array::from_fn(|k| Dual::var(v[k], k));
         let vbd = vbs - vds;
         let ibs = self.source.current(vbs) + self.gmin * vbs;
@@ -1027,7 +1027,7 @@ impl Compact for Bsim4 {
         let mut id = igidl + if normal { c.ids + c.isub } else { -c.ids };
         let mut ib = -(c.isub + igidl + igisl);
         let mut ig = Dual::default();
-        let [igcs, igcd, igb] = self.tunnelling(&o, &c);
+        let [igcs, igcd, igb] = self.tunnelling(o, &c);
         ig += igb;
         ib -= igb;
         if self.igcmod != 0 {
@@ -1038,9 +1038,9 @@ impl Compact for Bsim4 {
         [ig * self.nf, id * self.nf - ibd, ib * self.nf + ibs + ibd].map(|i| i * self.m)
     }
 
-    fn charges(&self, v: [f64; 3]) -> Terminals {
-        let (mode, normal) = Bsim4::mode(v);
-        let [mut qg, mut qb, qs] = self.intrinsic_charge(&self.op(mode));
+    /// The charges there.
+    fn charges_at(&self, v: [f64; 3], o: &Op, normal: bool) -> Terminals {
+        let [mut qg, mut qb, qs] = self.intrinsic_charge(o);
         let mut qd = if normal { -(qg + qb + qs) } else { qs };
         let [vgs, vds, vbs] = std::array::from_fn(|k| Dual::var(v[k], k));
         let s = &self.s;
@@ -1054,9 +1054,17 @@ impl Compact for Bsim4 {
         let qbd = Bsim4::junction_charge(&self.drain_caps, vbs - vds);
         [qg, qd - qbd, qb + qbs + qbd].map(|q| q * self.m)
     }
+}
 
-    fn von(&self, v: [f64; 3]) -> f64 {
-        self.op(Bsim4::mode(v).0).vth.v
+impl Compact for Bsim4 {
+    fn evaluate(&self, v: [f64; 3], charges: bool) -> Evaluation {
+        let (mode, normal) = Bsim4::mode(v);
+        let o = self.op(mode);
+        Evaluation {
+            currents: self.currents_at(v, &o, normal),
+            charges: charges.then(|| self.charges_at(v, &o, normal)),
+            von: o.vth.v,
+        }
     }
 
     fn dc_start(&self) -> [f64; 3] {
