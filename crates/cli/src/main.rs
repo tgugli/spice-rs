@@ -38,6 +38,11 @@
 //! but a badly conditioned one can give a wrong answer without an error. The
 //! default is `--engine checked`. See [`spice_analysis::Engine`].
 //!
+//! With `--engine fast`, a BSIM4 transistor reuses what another with the same
+//! model and dimensions was evaluated to at voltages within 10 uV, where enough
+//! of them match for that to save time. `--device-cache off` turns that off. The
+//! default is `--device-cache on`, which changes nothing in the checked engine.
+//!
 //! Every run, even a failed one, writes how many steps and iterations each
 //! analysis took to stderr, a line for each. `.options noacct` in the netlist
 //! turns that off. `--timing`, or `.options acct`, writes a table of where the
@@ -457,6 +462,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Option<Args> {
                 "fast" => Engine::Fast,
                 _ => return None,
             };
+        } else if arg == "--device-cache" {
+            options.share_evaluations = match args.next()?.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => return None,
+            };
         } else if arg == "--timing" {
             timing = true;
         } else if arg.starts_with("--") || path.replace(arg).is_some() {
@@ -473,7 +484,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Option<Args> {
 fn main() -> ExitCode {
     let Some(args) = parse_args(std::env::args().skip(1)) else {
         eprintln!(
-            "usage: spice-rs [--engine checked|fast] [--solver sparse|block] [--timing] <file.cir>"
+            "usage: spice-rs [--engine checked|fast] [--device-cache on|off] [--solver sparse|block] \
+             [--timing] <file.cir>"
         );
         return ExitCode::from(2);
     };
@@ -724,6 +736,7 @@ mod tests {
             &["--sovler", "block", "a.cir"],
             &["a.cir", "--engine"],
             &["--engine", "block", "a.cir"],
+            &["--device-cache", "a.cir"],
         ] {
             assert_eq!(parse(bad), None, "{bad:?}");
         }
@@ -736,6 +749,14 @@ mod tests {
         let checked = ["--engine", "checked", "a.cir"];
         assert_eq!(engine(&checked), Some(Engine::Checked));
         assert_eq!(engine(&["a.cir", "--engine", "fast"]), Some(Engine::Fast));
+
+        let shares = |args: &[&str]| {
+            let args = parse_args(args.iter().map(|a| a.to_string()));
+            args.map(|a| a.options.share_evaluations)
+        };
+        assert_eq!(shares(&["a.cir"]), Some(true));
+        assert_eq!(shares(&["--device-cache", "on", "a.cir"]), Some(true));
+        assert_eq!(shares(&["a.cir", "--device-cache", "off"]), Some(false));
     }
 
     #[test]

@@ -54,6 +54,43 @@ fn inverters() {
     check(&format!("{body}.tran 5p 2n"), 1e-3);
 }
 
+/// BSIM4 transistors in chains that are nearly the same, which take each other's
+/// evaluations unless that is turned off. Either way the answer is the same.
+#[test]
+fn transistors_that_share_their_evaluations() {
+    let mut body = String::from(
+        ".model nm NMOS(LEVEL=14 VERSION=4.8 TOXE=2.5n VTH0=0.35 U0=0.03)\n\
+         .model pm PMOS(LEVEL=14 VERSION=4.8 TOXE=2.5n VTH0=-0.35 U0=0.012)\n\
+         VDD d 0 1.8\nVIN in 0 PULSE(0 1.8 20p 50p 50p 0.2n 0.5n)\n",
+    );
+    for chain in 0..6 {
+        let mut input = "in".to_string();
+        for k in 0..3 {
+            let (n, farads) = (format!("{chain}_{k}"), 10.0 + 1e-4 * f64::from(chain));
+            body += &format!(
+                "MP{n} o{n} {input} d d pm L=0.18u W=2u\nMN{n} o{n} {input} 0 0 nm L=0.18u W=1u\n\
+                 R{n} o{n} w{n} 50\nC{n} w{n} 0 {farads}f\n"
+            );
+            input = format!("w{n}");
+        }
+    }
+    body += ".tran 5p 0.5n";
+    check(&body, 1e-3);
+
+    let run = |engine, share| {
+        let netlist = spice_netlist::parse(&format!("t\n{body}\n.end\n")).unwrap();
+        let mut options = Options::default();
+        (options.engine, options.share_evaluations) = (engine, share);
+        match run_with(&netlist, &options).unwrap().pop() {
+            Some(AnalysisResult::Tran(r)) => (r.time, r.voltages),
+            _ => panic!("not a transient result"),
+        }
+    };
+    // They do share, and only in the fast engine.
+    assert_ne!(run(Engine::Fast, true), run(Engine::Fast, false));
+    assert_eq!(run(Engine::Checked, true), run(Engine::Checked, false));
+}
+
 /// The transistor's drain and source trade places twice a period, which
 /// changes which terms it has.
 #[test]

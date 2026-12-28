@@ -286,6 +286,11 @@ pub struct Options {
     pub solver: LinearSolver,
     /// How transient steps are solved.
     pub engine: Engine,
+    /// Whether [`Engine::Fast`] may take what one BSIM4 transistor was evaluated
+    /// to for another with the same model and dimensions whose voltages are all
+    /// within 10 uV, with the tangent from there. ([`Engine::Checked`] never
+    /// does.)
+    pub share_evaluations: bool,
 }
 
 /// How the time points of a transient run are solved. (Everything else is
@@ -339,6 +344,7 @@ impl Default for Options {
             vrefmin: 0.5,
             solver: LinearSolver::Sparse,
             engine: Engine::Checked,
+            share_evaluations: true,
         }
     }
 }

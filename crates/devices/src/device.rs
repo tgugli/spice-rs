@@ -187,11 +187,16 @@ impl<'a> Extras<'a> {
 pub struct Build<'a> {
     pub netlist: &'a Netlist,
     node: &'a dyn Fn(&str) -> Node,
+    pub(crate) compact_models: crate::compact::Models,
 }
 
 impl<'a> Build<'a> {
     pub fn new(netlist: &'a Netlist, node: &'a dyn Fn(&str) -> Node) -> Build<'a> {
-        Build { netlist, node }
+        Build {
+            netlist,
+            node,
+            compact_models: Default::default(),
+        }
     }
 
     /// The unknown index of node `name` (`None` for ground).
@@ -742,6 +747,11 @@ pub trait Nonlinear {
     /// A device that is quick to evaluate, or doesn't keep what it was
     /// evaluated to, ignores it.
     fn allow_tangents(&self, _volts: f64) {}
+
+    /// From here on, let the device start those tangents from evaluations of
+    /// other devices that are the same too, or stop that. Forgets the ones made
+    /// so far. A device that is quick to evaluate ignores it.
+    fn share_evaluations(&self, _share: bool) {}
 
     /// The nodes of the device's ends, if it has [`Nonlinear::load_block`].
     fn ends(&self) -> Option<&[Node]> {

@@ -60,6 +60,9 @@ pub(crate) trait Model {
     /// See [`Nonlinear::allow_tangents`].
     fn allow_tangents(&self, _volts: f64) {}
 
+    /// See [`Nonlinear::share_evaluations`].
+    fn share_evaluations(&self, _share: bool) {}
+
     /// Hand every static current at `v` to `f`.
     fn currents(&self, v: &[f64], f: impl FnMut(&Flow));
 
@@ -412,6 +415,10 @@ impl<M: Model> Nonlinear for Transistor<M> {
 
     fn allow_tangents(&self, volts: f64) {
         self.model.allow_tangents(volts);
+    }
+
+    fn share_evaluations(&self, share: bool) {
+        self.model.share_evaluations(share);
     }
 
     fn ends(&self) -> Option<&[Node]> {

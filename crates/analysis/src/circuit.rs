@@ -246,6 +246,14 @@ impl Circuit {
         }
     }
 
+    /// Whether, where [`Circuit::allow_tangents`] does, the devices may also
+    /// answer from evaluations of others that are the same. Starts afresh.
+    pub fn share_evaluations(&self, share: bool) {
+        for (d, _, _) in self.nonlinear() {
+            d.share_evaluations(share);
+        }
+    }
+
     /// The nonlinear devices' nonlinear parts, each with its slice of the
     /// evaluation points and of the state variables.
     pub fn nonlinear(

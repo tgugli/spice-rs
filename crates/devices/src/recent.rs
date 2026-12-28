@@ -22,6 +22,18 @@ pub(crate) struct Recent<T, const N: usize = 3> {
     newer: Cell<usize>,
 }
 
+/// How near an evaluation made elsewhere has to be, V: at most the square root of
+/// this times how far the voltages moved since the last one made here.
+///
+/// The current of a charge is its change over a step, however short that is. The
+/// tangents at two bias points each have an error of their own, about
+/// `C / vt * near^2 / 2`, that doesn't cancel in the change, which is about
+/// `C * moved`. This keeps the one to 1e-6 of the other, for a `vt` of 50 mV. (At
+/// a fixed 10 uV, the first steps after a corner, of less than 1 fs, left an
+/// error in the supply's current that the trapezoidal rule turned to and fro, and
+/// the step control took up to a quarter more steps.)
+const OTHERS: f64 = 1e-7;
+
 /// What a model gave at one bias, with its derivatives.
 pub(crate) trait Tangent<const N: usize = 3>: Sized {
     /// The tangent at the voltages `from`, where this is from, followed to `to`
@@ -57,6 +69,23 @@ impl<T: Tangent<N>, const N: usize> Recent<T, N> {
         eval: impl FnOnce([f64; N]) -> T,
         then: impl FnOnce(&T) -> R,
     ) -> R {
+        self.at_or_near(v, enough, |_, _| None, eval, then)
+    }
+
+    /// [`Recent::at`], where `find(v, volts)` may know another evaluation that
+    /// is `enough`, up to `volts` from `v`, and says where it was made. (That is
+    /// less than what is allowed after a short move: see [`OTHERS`].) It is
+    /// asked before `eval` where tangents are allowed, and what it finds is
+    /// remembered as if it had been evaluated here.
+    #[inline]
+    pub fn at_or_near<R>(
+        &self,
+        v: [f64; N],
+        enough: impl Fn(&T) -> bool,
+        find: impl FnOnce([f64; N], f64) -> Option<([f64; N], T)>,
+        eval: impl FnOnce([f64; N]) -> T,
+        then: impl FnOnce(&T) -> R,
+    ) -> R {
         // To the bit: 0 and -0, which are equal, can give different signs.
         let key = v.map(f64::to_bits);
         let newer = self.newer.get();
@@ -75,6 +104,17 @@ impl<T: Tangent<N>, const N: usize> Recent<T, N> {
                             return then(&t);
                         }
                     }
+                }
+            }
+            // (From nowhere, only the same voltages will do.)
+            let from = self.seen[newer].borrow().as_ref().map(|(at, _)| *at);
+            let from = from.map_or(v, |at| at.map(f64::from_bits));
+            let moved = (0..N).fold(0.0, |m: f64, k| m.max((from[k] - v[k]).abs()));
+            if let Some((from, t)) = find(v, within.min((OTHERS * moved).sqrt())) {
+                if let Some(moved) = t.follow(from, v) {
+                    self.newer.set(k);
+                    *self.seen[k].borrow_mut() = Some((from.map(f64::to_bits), t));
+                    return then(&moved);
                 }
             }
         }
@@ -128,6 +168,41 @@ mod tests {
         assert_eq!(ask(2e-3), (2e-2 + 4e-6, 2));
         recent.allow(0.0);
         assert_eq!(ask(1e-3), (1e-2 + 1e-6, 3));
+    }
+
+    #[test]
+    fn what_another_found_close_by_is_followed_and_remembered() {
+        let recent = Recent::default();
+        let ask = |v: f64, known: Option<f64>| {
+            let find = |_: [f64; 3], _: f64| known.map(|at| ([at, 1.0, 2.0], 10.0 * at));
+            recent.at_or_near([v, 1.0, 2.0], |_| true, find, |_| -1.0, |t| *t)
+        };
+        // Only where tangents are allowed.
+        assert_eq!(ask(1.0, Some(1.0)), -1.0);
+        recent.allow(0.25);
+        assert_eq!(ask(2.25, Some(2.0)), 22.5);
+        // From where it was evaluated, not from where it was asked for.
+        assert_eq!(ask(1.75, None), 17.5);
+        assert_eq!(ask(2.5, None), -1.0);
+    }
+
+    #[test]
+    fn a_short_move_asks_for_a_nearer_one() {
+        let recent = Recent::default();
+        recent.allow(1e-5);
+        let asked = |v: f64| {
+            let asked = Cell::new(f64::NAN);
+            let find = |_: [f64; 3], volts: f64| {
+                asked.set(volts);
+                None
+            };
+            recent.at_or_near([v, 1.0, 2.0], |_| true, find, |_| 0.0, |_| ());
+            asked.get()
+        };
+        assert_eq!(asked(0.0), 0.0);
+        assert_eq!(asked(0.1), 1e-5);
+        assert!((asked(0.10004) - 2e-6).abs() < 1e-12);
+        assert_eq!(asked(1.0), 1e-5);
     }
 
     #[test]
