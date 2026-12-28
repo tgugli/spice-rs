@@ -80,3 +80,33 @@ fn a_rectifier_and_an_amplifier() {
         1e-3,
     );
 }
+
+/// The points that are added inside a step are close enough together, and close
+/// enough to the curve, for straight lines between them: against the exact
+/// voltages of a sine and of a low-pass filter behind it.
+#[test]
+fn straight_lines_between_the_points() {
+    let w = tran(
+        "V1 a 0 SIN(0 1 1meg)\nR1 a b 1k\nC1 b 0 100p\n.tran 0.1u 5u",
+        Engine::Fast,
+    );
+    let (om, rc) = (2e6 * std::f64::consts::PI, 1e-7);
+    let size = 1.0 + (om * rc) * (om * rc);
+    let exact = |t: f64| {
+        let (s, c) = (om * t).sin_cos();
+        [s, (s - om * rc * c + om * rc * (-t / rc).exp()) / size]
+    };
+    for i in 1..w.time.len() {
+        for part in [0.0, 0.25, 0.5, 0.75] {
+            let t = w.time[i - 1] + part * (w.time[i] - w.time[i - 1]);
+            for (name, want) in ["a", "b"].into_iter().zip(exact(t)) {
+                let v = &w.voltages[name];
+                let got = v[i - 1] + part * (v[i] - v[i - 1]);
+                assert!(
+                    (got - want).abs() < 1.5e-4,
+                    "v({name}) at {t:e}: {got} vs {want}"
+                );
+            }
+        }
+    }
+}

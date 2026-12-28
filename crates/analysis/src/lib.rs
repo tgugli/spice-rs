@@ -298,7 +298,9 @@ pub enum Engine {
     #[default]
     Checked,
     /// Every system is solved once, and the iteration ends when no device is
-    /// far from where it was linearized, much as in ngspice. Faster, and as
+    /// far from where it was linearized, much as in ngspice. Where the
+    /// waveforms are smooth, steps are longer than straight lines between them
+    /// allow, and points inside them are interpolated. Faster, and as
     /// accurate for most circuits, but an ill-conditioned one can give a wrong
     /// answer without an error. A time point it can't solve is left to
     /// [`Engine::Checked`].
