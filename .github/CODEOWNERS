@@ -2,6 +2,7 @@
 /.github/              @tgugli
 /.claude/              @tgugli
 /scripts/check.sh      @tgugli
+/scripts/build-openvaf.sh @tgugli
 /tests/acceptance/     @tgugli
 /tests/golden/         @tgugli
 /Cargo.toml            @tgugli

@@ -177,6 +177,7 @@ p9_va_hysteresis,p9,ngspice-only,,Verilog-A
 p9_va_integrator,p9,ngspice-only,,Verilog-A
 p9_va_inverters_dc,p9,ngspice-only,,Verilog-A
 p9_va_inverters_tran,p9,ngspice-only,,Verilog-A
+p9_va_multiplier,p9,ngspice-only,,Verilog-A
 p9_va_noise,p9,ngspice-only,,Verilog-A
 p9_va_resistor,p9,ngspice-only,,Verilog-A
 p9_va_rlc_ac,p9,ngspice-only,,Verilog-A

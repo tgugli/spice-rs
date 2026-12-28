@@ -253,7 +253,7 @@ def openvaf():
     script = ROOT / "scripts/build-openvaf.sh"
     version = Path(exe).resolve().parents[1] / "version" if exe else None
     commits = version.read_text().split() if version and version.is_file() else []
-    if not commits or any(c not in script.read_text() for c in commits):
+    if commits != re.findall(r"\b[0-9a-f]{40}\b", script.read_text()):
         sys.exit("Verilog-A netlists need the openvaf-r that scripts/build-openvaf.sh builds")
     return exe, commits
 

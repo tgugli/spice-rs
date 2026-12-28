@@ -6,7 +6,10 @@
 //! What must work is in the corpus (`tests/golden/corpus/p9/`).
 
 use spice_acceptance::corpus::enabled;
-use std::path::PathBuf;
+use spice_analysis::AnalysisResult;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Whether the simulator is meant to have `feature` yet.
 fn has(feature: &str) -> bool {
@@ -18,17 +21,27 @@ const HEAD: &str = "`include \"disciplines.vams\"\n\
                     module m(p, n);\ninout p, n;\nelectrical p, n;\n";
 
 /// Run `cards`, a netlist's lines after its title, next to `m.va` with the
-/// module `body` after [`HEAD`]. `test` names its directory.
-fn run(test: &str, body: &str, cards: &str) -> Result<(), String> {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
+/// module `body` after [`HEAD`]. The directory they are in is not in the error, so
+/// that nothing in its name can pass for a part of the message.
+fn run(body: &str, cards: &str) -> Result<Vec<AnalysisResult>, String> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let name = format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("m.va"), format!("{HEAD}{body}\nendmodule\n")).unwrap();
     let path = dir.join("t.cir");
     std::fs::write(&path, format!("t\n{cards}\n.end\n")).unwrap();
-    let netlist = spice_netlist::parse_file(&path).map_err(|e| e.to_string())?;
-    let results = spice_analysis::run(&netlist).map_err(|e| e.to_string())?;
-    assert!(!results.is_empty());
-    Ok(())
+    let results = spice_netlist::parse_file(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|n| spice_analysis::run(&n).map_err(|e| e.to_string()))
+        .map_err(|e| e.replace(dir.to_str().unwrap(), ""));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!matches!(&results, Ok(r) if r.is_empty()));
+    results
 }
 
 /// A circuit with one instance of `m` in it, and a transient run.
@@ -36,13 +49,13 @@ const CIRCUIT: &str = ".hdl \"m.va\"\nV1 a 0 SIN(0 1 1k)\nR1 a b 1k\nN1 b 0 mm\n
                        .model mm m\n.tran 10u 1m";
 
 /// Check that the simulator refuses `cards` with an error that has every one of
-/// `words`, in any case.
+/// `words`, in any case. `test` says which case it is if it fails.
 fn refuses(test: &str, body: &str, cards: &str, words: &[&str]) {
     if !has("va") {
         return;
     }
-    match run(test, body, cards) {
-        Ok(()) => panic!("{test}: it gave a result"),
+    match run(body, cards) {
+        Ok(_) => panic!("{test}: it gave a result"),
         Err(e) => {
             let e = e.to_lowercase();
             for w in words {
@@ -59,10 +72,10 @@ const RESISTOR: &str = "parameter real r = 1e3 from (0:inf);\n\
 #[test]
 fn the_test_circuit_itself_runs() {
     if has("va") {
-        run("runs", RESISTOR, CIRCUIT).unwrap();
+        run(RESISTOR, CIRCUIT).unwrap();
         // Both ways to write a model's parameters, and any case.
         let cards = CIRCUIT.replace("mm m\n", "mm M(R=2k)\n");
-        run("parentheses", RESISTOR, &cards).unwrap();
+        run(RESISTOR, &cards).unwrap();
     }
 }
 
@@ -88,6 +101,107 @@ fn analog_events_are_refused() {
 fn an_ac_stimulus_is_refused() {
     let body = "analog I(p, n) <+ 1m * V(p, n) + ac_stim(\"ac\", 1.0);";
     refuses("ac_stim", body, CIRCUIT, &["ac_stim"]);
+}
+
+/// The compiler makes the current through a port 0 without a message.
+#[test]
+fn a_port_current_is_refused() {
+    let body = "analog begin I(p, n) <+ 1m * V(p, n); I(p, n) <+ I(<p>); end";
+    refuses("port", body, CIRCUIT, &["i(<p>)"]);
+}
+
+/// Nothing says when the last point is, so what this event sets would never be
+/// set (or always, in ngspice).
+#[test]
+fn a_final_step_that_sets_something_is_refused() {
+    let body = "real x;\nanalog begin x = 1; @(final_step) x = 2;\n\
+                I(p, n) <+ 1m * x * V(p, n); end";
+    refuses("final_step", body, CIRCUIT, &["final_step"]);
+}
+
+/// The compiler loses noise that is used in any way but added to one branch, times
+/// a constant, and leaves no message. An error is right, and so is the noise.
+#[test]
+fn noise_is_right_or_refused() {
+    if !has("va_noise") {
+        return;
+    }
+    const DENSITY: f64 = 1e-20;
+    // The power that comes out for each A^2/Hz at omega = 1000.
+    for (contributions, gain) in [
+        ("I(p, n) <+ x;", 1.0),
+        ("I(p, n) <+ x + x;", 4.0),
+        ("I(p, n) <+ V(p, n) * x;", 1.0),
+        ("I(p, n) <+ ddt(1m * x);", 1.0),
+        ("I(p, n) <+ laplace_nd(x, '{1.0}, '{1.0, 1m});", 0.5),
+        ("I(p, n) <+ absdelay(x, 1n);", 1.0),
+        // One source in two branches: V(i) is x too.
+        ("I(i) <+ V(i) - x; I(p, n) <+ V(i) + x;", 4.0),
+    ] {
+        let body = format!(
+            "electrical i;\nreal x;\n\
+             analog begin x = white_noise({DENSITY:e}, \"a\");\n{contributions} end"
+        );
+        let cards = "V1 a 0 DC 1 AC 1\nR1 a b 1k\nN1 b 0 mm\n.hdl \"m.va\"\n.model mm m\n\
+                     .noise v(b) V1 lin 1 159.15494309 159.15494309";
+        match run(&body, cards) {
+            Err(e) => {
+                assert_ne!(contributions, "I(p, n) <+ x;", "{e}");
+                assert!(e.to_lowercase().contains("noise"), "{contributions}: {e}");
+            }
+            Ok(r) => {
+                let [AnalysisResult::Noise(r)] = &r[..] else {
+                    panic!("not a noise spectrum");
+                };
+                // With R1's own, 4 k T R.
+                let own = 4.0 * 1.380649e-23 * 300.15 * 1e3;
+                let want = (gain * DENSITY * 1e6 + own).sqrt();
+                let got = r.output[0];
+                assert!(
+                    (got / want - 1.0).abs() < 1e-6,
+                    "{contributions}: {got:e} V/sqrt(Hz), not {want:e}"
+                );
+            }
+        }
+    }
+}
+
+/// Where the compilers are that `scripts/build-openvaf.sh` built.
+fn compilers() -> PathBuf {
+    let named = std::env::var_os("OPENVAF").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/openvaf-r/bin"));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = named.iter().filter_map(|p| Some(p.parent()?.to_owned()));
+    dirs.chain(std::env::split_paths(&path))
+        .chain(home)
+        .find(|dir| dir.join("openvaf-r-without-112").is_file())
+        .expect("no openvaf-r-without-112: run scripts/build-openvaf.sh")
+}
+
+/// A compiler with a known error that gives no message is refused, whatever it is
+/// asked to compile, and whichever of the errors it has. This runs
+/// `the_test_circuit_itself_runs` with each compiler.
+#[test]
+fn compilers_that_make_wrong_models_are_refused() {
+    if !has("va") {
+        return;
+    }
+    let dir = compilers();
+    for (name, right) in [
+        ("openvaf-r", true),
+        ("openvaf-r-without-112", false),
+        ("openvaf-r-without-113", false),
+    ] {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "the_test_circuit_itself_runs"])
+            .env("OPENVAF", dir.join(name))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("running 1 test"), "{text}");
+        assert_eq!(out.status.success(), right, "{name}: {text}");
+        assert!(right || text.contains("wrong"), "{name}: {text}");
+    }
 }
 
 /// What needs a feature that isn't built yet is refused by name.
@@ -154,12 +268,24 @@ fn netlist_mistakes_are_refused() {
     for (name, cards, words) in [
         ("no_file", edit("m.va", "none.va"), &["none.va"][..]),
         ("no_module", edit("mm m\n", "mm other\n"), &["other"]),
-        ("no_parameter", edit("mm m\n", "mm m q=1\n"), &["q", "mm"]),
-        ("range", edit("mm m\n", "mm m r=-1\n"), &["r", "range"]),
+        (
+            "no_parameter",
+            edit("mm m\n", "mm m q=1\n"),
+            &["parameter q", "mm"],
+        ),
+        (
+            "range",
+            edit("mm m\n", "mm m r=-1\n"),
+            &["parameter r", "range"],
+        ),
         // `r` is the model's alone.
-        ("instance", edit("0 mm\n", "0 mm r=2k\n"), &["n1", "r"]),
+        (
+            "instance",
+            edit("0 mm\n", "0 mm r=2k\n"),
+            &["n1", "parameter r"],
+        ),
         ("terminals", edit("b 0 mm\n", "b 0 0 mm\n"), &["n1", "3"]),
-        ("no_hdl", edit(".hdl \"m.va\"\n", ""), &["m"]),
+        ("no_hdl", edit(".hdl \"m.va\"\n", ""), &[".hdl"]),
     ] {
         refuses(name, RESISTOR, &cards, words);
     }

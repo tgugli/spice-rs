@@ -33,7 +33,8 @@ jobs:
           APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'approved-reference-change') }}
         run: |
           changed=$(git diff --name-only "$BASE_SHA...$HEAD_SHA" -- \
-            'tests/golden/' 'tests/acceptance/' 'scripts/check.sh' '.claude/')
+            'tests/golden/' 'tests/acceptance/' 'scripts/check.sh' \
+            'scripts/build-openvaf.sh' '.claude/')
           if [ -z "$changed" ]; then
             echo "No owner-only files changed."
           elif [ "$APPROVED" = "true" ]; then

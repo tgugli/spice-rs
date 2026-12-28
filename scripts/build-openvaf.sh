@@ -5,6 +5,10 @@
 # PREFIX/bin (default: ~/.local/openvaf-r), and does nothing if this version is
 # there already.
 #
+# Next to it goes one compiler for each fix that has all the others but not that
+# one, `openvaf-r-without-<pull request>`. The tests check that spice-rs refuses
+# each of them.
+#
 # The fixes are open pull requests of OpenVAF-Reloaded/OpenVAF, taken by
 # commit:
 # - #112: `(a + b) * c` could be compiled as another value;
@@ -26,13 +30,21 @@ REPO=https://github.com/OpenVAF/OpenVAF-Reloaded
 BASE=041cb45b75d133da936a995e08a3a5c29741a0f4 # v24.0.3mob
 FIXES_REPO=https://github.com/OpenVAF-Reloaded/OpenVAF
 FIXES=(
-  9246615094e41d6d89989ce5e59f18f97557145e # pull request 112
-  07c3a9c55475c4ef6cd1342fdc91ff127029be56 # pull request 113
+  9246615094e41d6d89989ce5e59f18f97557145e
+  07c3a9c55475c4ef6cd1342fdc91ff127029be56
 )
+PULLS=(112 113) # the pull request of each
 prefix=${1:-$HOME/.local/openvaf-r}
 version="$BASE ${FIXES[*]}"
 
-if [ -x "$prefix/bin/openvaf-r" ] && [ "$(cat "$prefix/version" 2>/dev/null)" = "$version" ]; then
+installed() {
+  local pull
+  [ -x "$prefix/bin/openvaf-r" ] || return
+  for pull in "${PULLS[@]}"; do
+    [ -x "$prefix/bin/openvaf-r-without-$pull" ] || return
+  done
+}
+if installed && [ "$(cat "$prefix/version" 2>/dev/null)" = "$version" ]; then
   echo "$prefix/bin/openvaf-r is up to date"
   exit 0
 fi
@@ -48,18 +60,35 @@ cd "$work/src"
 git config user.name build
 git config user.email build@localhost
 git fetch -q --depth 1 "$REPO" "$BASE"
-git checkout -q FETCH_HEAD
 for fix in "${FIXES[@]}"; do
   # With its parent, so that git can tell what it changes.
   git fetch -q --depth 2 "$FIXES_REPO" "$fix"
-  git cherry-pick "$fix" >/dev/null
 done
 
 export "LLVM_SYS_${llvm}1_PREFIX=$llvm_prefix" PATH="$llvm_prefix/bin:$PATH"
-# (Not this repository's toolchain file or target directory.)
-CARGO_TARGET_DIR="$work/target" cargo build --release --locked \
-  --package openvaf-driver --no-default-features --features "llvm$llvm"
+
+# build NAME FIX...: install the base with these fixes as NAME.
+build() {
+  local name=$1 fix
+  shift
+  git checkout -q "$BASE"
+  for fix in "$@"; do
+    git cherry-pick "$fix" >/dev/null
+  done
+  # (Not this repository's toolchain file or target directory.)
+  CARGO_TARGET_DIR="$work/target" cargo build --release --locked \
+    --package openvaf-driver --no-default-features --features "llvm$llvm"
+  install -m 755 "$work/target/release/openvaf-r" "$prefix/bin/$name"
+}
+
 mkdir -p "$prefix/bin"
-install -m 755 "$work/target/release/openvaf-r" "$prefix/bin/openvaf-r"
+# (Without this, an interrupted run could pass for a finished one.)
+rm -f "$prefix/version"
+for k in "${!FIXES[@]}"; do
+  others=("${FIXES[@]}")
+  unset "others[$k]"
+  build "openvaf-r-without-${PULLS[$k]}" "${others[@]}"
+done
+build openvaf-r "${FIXES[@]}"
 echo "$version" >"$prefix/version"
 echo "Installed openvaf-r in $prefix/bin; add it to PATH."

@@ -1,6 +1,6 @@
 // Sums that OpenVAF v24.0.3mob compiles to other values without a message.
 `include "disciplines.vams"
-// 0.5 (g + g V) as a sum times a factor: g/2 at 0 V and g at 1 V.
+// g + g V as a sum times a factor: g at 0 V and 2 g at 1 V.
 module va_scaled_sum(p, n);
   inout p, n;
   electrical p, n;
