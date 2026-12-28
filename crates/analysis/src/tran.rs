@@ -447,11 +447,6 @@ impl<'a> Stepper<'a> {
                 sharpen_derivatives(&c.states, step.t, points, &mut self.now.hist);
             }
         }
-        if !(trial.event || jumps || self.healing) {
-            for (t, x) in self.control.points_between(&self.now.x, &trial.x) {
-                self.samples.push(t, &x);
-            }
-        }
         self.now.x = trial.x;
         self.logs.record(c, step.t, &self.now.x);
         self.arrive(step.t);

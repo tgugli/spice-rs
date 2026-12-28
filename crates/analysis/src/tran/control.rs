@@ -24,10 +24,7 @@
 //!   with `x''` from the last three points of the segment, must stay within
 //!   `INTERP_RELTOL` of the signal's reference. Integration error alone
 //!   allows coarse steps where a non-state signal bends sharply, such as a
-//!   current that switches on abruptly. The fast engine takes a longer step
-//!   where the curve through the segment's last points meets the same tolerance,
-//!   and reports points on that curve inside the step, close enough together
-//!   for straight lines.
+//!   current that switches on abruptly.
 //! - The reference both checks measure a voltage's error against is shared by
 //!   voltages of similar size ([`VoltageBins`]). Each is binned by its largest
 //!   magnitude so far: up to `vrefmin` (0.5 V unless the netlist or
@@ -307,24 +304,6 @@ pub(super) struct Control<'a> {
     /// How many times what is allowed an error has to be for the step to be
     /// taken again.
     rejects_above: f64,
-    /// The points to add inside the step that was judged last. `None` if a step
-    /// has to be short enough for straight lines.
-    between: Option<Between>,
-}
-
-/// How the unknowns bend inside a step, for the fast engine: it lets a step be
-/// longer than straight lines between its points allow where the curve through
-/// its last four points tells what is in between.
-#[derive(Default)]
-struct Between {
-    /// How many straight lines the step takes.
-    pieces: usize,
-    /// The times of the step's end and of the two points before it.
-    times: [f64; 3],
-    /// The divided differences of each unknown over the last three and the last
-    /// four points. Both zero for one that is as good as straight.
-    second: Vec<f64>,
-    third: Vec<f64>,
 }
 
 impl<'a> Control<'a> {
@@ -343,7 +322,6 @@ impl<'a> Control<'a> {
                 Engine::Checked => 1.0,
                 Engine::Fast => FAST_REJECT,
             },
-            between: (options.engine == Engine::Fast).then(Between::default),
             c,
             options,
             lte_reltol: LTE_RELTOL.min(options.reltol),
@@ -395,22 +373,11 @@ impl<'a> Control<'a> {
             };
         }
 
-        let mut between = self.between.take();
-        if let Some(between) = &mut between {
-            between.pieces = 1;
-        }
-        let (interp, worst_signal, line, curve) = match &mut between {
-            _ if segment.len() < 2 || trial.event => (0.0, None, 0.0, 0.0),
-            Some(between) if segment.len() > 2 => {
-                let i = self.curves(trial, now, segment, between);
-                (i.error, i.worst, i.line, i.curve)
-            }
-            _ => {
-                let (interp, worst) = self.interpolation(trial, now, segment);
-                (interp, worst, interp, 0.0)
-            }
+        let (interp, worst_signal) = if segment.len() >= 2 && !trial.event {
+            self.interpolation(trial, now, segment)
+        } else {
+            (0.0, None)
         };
-        self.between = between;
 
         // The step that would have met every tolerance with the safety
         // margin, relative to this one.
@@ -422,13 +389,10 @@ impl<'a> Control<'a> {
             };
             factor = SAFETY * truncation.ratio.powf(-1.0 / (order + 1.0));
         }
-        for error in [line, delayed] {
+        for error in [interp, delayed] {
             if error > 0.0 {
                 factor = factor.min(SAFETY * error.powf(-0.5));
             }
-        }
-        if curve > 0.0 {
-            factor = factor.min(SAFETY * curve.powf(-1.0 / 3.0));
         }
 
         // Where nothing damps it, the trapezoidal rule leaves an error in a
@@ -601,106 +565,6 @@ impl<'a> Control<'a> {
         }
         (interp, worst)
     }
-
-    /// The same for the fast engine, which adds points inside the step
-    /// ([`Control::points_between`]): an unknown may also follow the curve
-    /// through the last four points, if that is closer than a straight line. The
-    /// curve's error is taken to be that of the one through the last three,
-    /// which is larger where the unknown is smooth. Where it has a corner,
-    /// neither is good, and the step is made shorter as ever.
-    fn curves(
-        &self,
-        trial: &Trial,
-        now: &State,
-        segment: &Segment,
-        between: &mut Between,
-    ) -> Interpolation {
-        let nodes = self.c.u.nodes.len();
-        let mut out = Interpolation::default();
-        let mut old = segment.newest_first();
-        let (Some(a), Some(b), Some(c)) = (old.next(), old.next(), old.next()) else {
-            return out;
-        };
-        let (t, h) = (trial.step.t, trial.step.h);
-        between.times = [t, a.t, b.t];
-        between.second = divided_differences([t, a.t, b.t], [&trial.x, &a.x, &b.x]);
-        between.third = divided_differences([t, a.t, b.t, c.t], [&trial.x, &a.x, &b.x, &c.x]);
-        // The most that |(s - t) (s - a.t)| and |(s - t) (s - a.t) (s - b.t)|
-        // can be inside the step.
-        let square = h * h / 4.0;
-        let cube = square * (t - b.t);
-        let mut bent: f64 = 0.0;
-        for &(k, abstol) in &self.reported {
-            let (second, third) = (&mut between.second[k], &mut between.third[k]);
-            let peak = trial.x[k].abs().max(now.peak[k]);
-            let reference = if k >= nodes {
-                peak
-            } else {
-                self.bins.reference(k, peak)
-            };
-            let allowed = INTERP_RELTOL * reference + abstol;
-            let line = square * second.abs() / allowed;
-            let curve = cube * third.abs() / allowed;
-            let error = if curve < line {
-                bent = bent.max(line);
-                curve
-            } else {
-                (*second, *third) = (0.0, 0.0);
-                line
-            };
-            if error > out.error || error.is_nan() {
-                (out.error, out.worst) = (error, Some(k));
-            }
-            // Whichever allows the longer step.
-            if line * line * line <= curve * curve {
-                out.line = out.line.max(line);
-            } else {
-                out.curve = out.curve.max(curve);
-            }
-        }
-        between.pieces = bent.sqrt().ceil().max(1.0) as usize;
-        out
-    }
-
-    /// The points to add between the start of the step that was judged last and
-    /// its end, where the solutions are `from` and `to`, for straight lines
-    /// between them to be accurate: each one's time and solution.
-    pub(super) fn points_between<'b>(
-        &'b self,
-        from: &'b [f64],
-        to: &'b [f64],
-    ) -> impl Iterator<Item = (f64, Vec<f64>)> + 'b {
-        self.between.iter().flat_map(move |b| {
-            let [t, start, before] = b.times;
-            (1..b.pieces).map(move |k| {
-                let part = k as f64 / b.pieces as f64;
-                let s = start + part * (t - start);
-                let square = (s - t) * (s - start);
-                let bends = b.second.iter().zip(&b.third);
-                let x = from
-                    .iter()
-                    .zip(to)
-                    .zip(bends)
-                    .map(|((from, to), (d2, d3))| {
-                        from + part * (to - from) + square * (d2 + (s - before) * d3)
-                    });
-                (s, x.collect())
-            })
-        })
-    }
-}
-
-/// The interpolation errors of a step, as multiples of what is allowed.
-#[derive(Default)]
-struct Interpolation {
-    /// The largest of any unknown, and which one that is.
-    error: f64,
-    worst: Option<usize>,
-    /// What limits the next step: the largest error of a straight line, which
-    /// goes with the square of the step, and of a curve, which goes with its
-    /// cube, each over the unknowns for which it allows the longer step.
-    line: f64,
-    curve: f64,
 }
 
 /// Whether the branch current that rejects step `this` jumps in it, going
