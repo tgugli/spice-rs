@@ -9,8 +9,8 @@ pub(super) struct Samples {
     /// The reported unknowns: node voltages in node order, then branch
     /// currents in branch order.
     unknowns: Vec<usize>,
-    /// The values of each, in the same order.
-    columns: Vec<Vec<f64>>,
+    /// Their values, in the same order, one time after another.
+    rows: Vec<f64>,
 }
 
 impl Samples {
@@ -21,16 +21,14 @@ impl Samples {
             .collect();
         Samples {
             time: vec![0.0],
-            columns: unknowns.iter().map(|&k| vec![x[k]]).collect(),
+            rows: unknowns.iter().map(|&k| x[k]).collect(),
             unknowns,
         }
     }
 
     pub(super) fn push(&mut self, t: f64, x: &[f64]) {
         self.time.push(t);
-        for (v, &k) in self.columns.iter_mut().zip(&self.unknowns) {
-            v.push(x[k]);
-        }
+        self.rows.extend(self.unknowns.iter().map(|&k| x[k]));
     }
 
     pub(super) fn len(&self) -> usize {
@@ -40,17 +38,16 @@ impl Samples {
     /// Forget every sample after the first `len`.
     pub(super) fn truncate(&mut self, len: usize) {
         self.time.truncate(len);
-        for v in &mut self.columns {
-            v.truncate(len);
-        }
+        self.rows.truncate(len * self.unknowns.len());
     }
 
     /// The waveform from `tstart` on.
     pub(super) fn into_waveform(mut self, c: &Circuit, tstart: f64) -> Waveform {
+        let mut columns = columns(&self.rows, self.unknowns.len(), self.time.len());
         if tstart > 0.0 {
-            start_at(tstart, &mut self.time, &mut self.columns);
+            start_at(tstart, &mut self.time, &mut columns);
         }
-        let mut columns = self.columns.into_iter();
+        let mut columns = columns.into_iter();
         let nodes = c.u.nodes.iter().cloned();
         let branches = c.u.branches.iter().map(|(name, _)| name.clone());
         Waveform {
@@ -59,6 +56,20 @@ impl Samples {
             currents: branches.zip(columns).collect(),
         }
     }
+}
+
+/// The columns of a table of `width` by `len` that `rows` has row by row.
+fn columns(rows: &[f64], width: usize, len: usize) -> Vec<Vec<f64>> {
+    /// As many rows at a time as leave each one's next values in the cache for
+    /// the next column.
+    const BLOCK: usize = 64;
+    let mut columns: Vec<_> = (0..width).map(|_| Vec::with_capacity(len)).collect();
+    for block in rows.chunks((BLOCK * width).max(1)) {
+        for (k, column) in columns.iter_mut().enumerate() {
+            column.extend(block.iter().skip(k).step_by(width));
+        }
+    }
+    columns
 }
 
 /// Drop the samples before `tstart`, which is before the last one, and

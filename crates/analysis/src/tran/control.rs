@@ -52,7 +52,7 @@ use super::segment::{Rejected, Segment, State};
 use super::Trial;
 use crate::circuit::Circuit;
 use crate::past::Logs;
-use crate::Options;
+use crate::{Engine, Options};
 use spice_devices::{Method, Quantity};
 
 /// Allowed local truncation error per step, relative to the state's
@@ -95,6 +95,11 @@ const JUMP_KEPT: f64 = 0.5;
 const JUMP_CUT: f64 = 4.0;
 /// Safety factor on the step predicted from the error estimate.
 const SAFETY: f64 = 0.9;
+/// The fast engine lets a step stand whose error is up to this many times what
+/// is allowed, and only makes the next one shorter, as ngspice does. Most errors
+/// that are too large are only just so, and taking those steps again would be a
+/// tenth of the work.
+const FAST_REJECT: f64 = 1.5;
 /// The absolute floor of the allowed local truncation error of a state.
 fn lte_abstol(q: Quantity, options: &Options) -> f64 {
     match q {
@@ -296,6 +301,9 @@ pub(super) struct Control<'a> {
     state_bins: Vec<usize>,
     /// Every state in the solution that is being judged.
     states: Vec<f64>,
+    /// How many times what is allowed an error has to be for the step to be
+    /// taken again.
+    rejects_above: f64,
 }
 
 impl<'a> Control<'a> {
@@ -310,6 +318,10 @@ impl<'a> Control<'a> {
         Control {
             state_bins: c.states.iter().map(state_bin).collect(),
             states: Vec::new(),
+            rejects_above: match options.engine {
+                Engine::Checked => 1.0,
+                Engine::Fast => FAST_REJECT,
+            },
             c,
             options,
             lte_reltol: LTE_RELTOL.min(options.reltol),
@@ -331,11 +343,9 @@ impl<'a> Control<'a> {
     ) -> Verdict {
         let step = trial.step.h;
         self.states.clear();
-        for d in &self.c.devices {
-            if let Some(r) = d.reactive() {
-                let values = (0..r.states().len()).map(|j| r.state(j, &trial.x));
-                self.states.extend(values);
-            }
+        for (r, _) in self.c.reactive() {
+            let values = (0..r.states().len()).map(|j| r.state(j, &trial.x));
+            self.states.extend(values);
         }
         self.fill_bins(trial, now);
         let truncation = self.truncation(trial, now, segment);
@@ -405,7 +415,7 @@ impl<'a> Control<'a> {
         // rejects the step.
         let current = by_signal.filter(|&k| k >= self.c.u.nodes.len());
         let jumps = match current {
-            Some(k) if ratio > 1.0 && ratio == interp => {
+            Some(k) if ratio > self.rejects_above && ratio == interp => {
                 let change = (trial.x[k] - now.x[k]).abs();
                 let this = Rejected {
                     current: k,
@@ -421,7 +431,7 @@ impl<'a> Control<'a> {
             Verdict::Retry {
                 h: step * MAX_SHRINK,
             }
-        } else if ratio > 1.0 && !jumps {
+        } else if ratio > self.rejects_above && !jumps {
             Verdict::Retry {
                 h: step * factor.clamp(MAX_SHRINK, 1.0),
             }

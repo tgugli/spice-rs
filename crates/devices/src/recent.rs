@@ -13,21 +13,39 @@ type Evaluated<T> = Option<([u64; 3], T)>;
 /// step ask for the second again. A model depends on nothing but the
 /// voltages, so the answer is the same to the bit.
 pub(crate) struct Recent<T> {
+    /// How far a voltage may be from one it was asked about, V, to be answered
+    /// with the tangent there. 0 is not at all.
+    within: Cell<f64>,
     seen: [RefCell<Evaluated<T>>; 2],
     /// Which of `seen` was asked about last.
     newer: Cell<usize>,
 }
 
+/// What a model gave at one bias, with its derivatives.
+pub(crate) trait Tangent: Sized {
+    /// The tangent at the voltages `from`, where this is from, followed to `to`
+    /// close by. `None` if other equations hold there.
+    fn follow(&self, from: [f64; 3], to: [f64; 3]) -> Option<Self>;
+}
+
 impl<T> Default for Recent<T> {
     fn default() -> Recent<T> {
         Recent {
+            within: Cell::new(0.0),
             seen: [RefCell::new(None), RefCell::new(None)],
             newer: Cell::new(0),
         }
     }
 }
 
-impl<T> Recent<T> {
+impl<T: Tangent> Recent<T> {
+    /// From here on, answer for a voltage up to `volts` from one of the last
+    /// two that were evaluated with the tangent there. That is off by about
+    /// `(volts / vt)^2 / 2` of a junction's current. 0 turns it off.
+    pub fn allow(&self, volts: f64) {
+        self.within.set(volts);
+    }
+
     /// What `then` makes of `eval(v)`, which is evaluated only if `v` isn't
     /// one of the last two voltages, or if what is known there isn't `enough`.
     #[inline]
@@ -43,6 +61,22 @@ impl<T> Recent<T> {
         let newer = self.newer.get();
         let is_at = |k: usize| matches!(&*self.seen[k].borrow(), Some((at, _)) if *at == key);
         let k = if is_at(newer) { newer } else { 1 - newer };
+        let within = self.within.get();
+        if within > 0.0 && !is_at(k) {
+            // (Only what was evaluated is kept, so that these errors don't add
+            // up.)
+            for seen in [&self.seen[newer], &self.seen[1 - newer]] {
+                if let Some((at, t)) = &*seen.borrow() {
+                    let from = at.map(f64::from_bits);
+                    let near = |k: usize| (from[k] - v[k]).abs() <= within;
+                    if enough(t) && (0..3).all(near) {
+                        if let Some(t) = t.follow(from, v) {
+                            return then(&t);
+                        }
+                    }
+                }
+            }
+        }
         // The other one is now the newer one, if it is that, or else the
         // older one makes room for it.
         self.newer.set(k);
@@ -59,6 +93,41 @@ impl<T> Recent<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (Tests of exact voltages follow no tangent.)
+    impl Tangent for f64 {
+        fn follow(&self, from: [f64; 3], to: [f64; 3]) -> Option<f64> {
+            Some(self + 10.0 * (to[0] - from[0]))
+        }
+    }
+
+    impl Tangent for i32 {
+        fn follow(&self, _: [f64; 3], _: [f64; 3]) -> Option<i32> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_voltage_close_by_is_on_the_tangent_of_one_that_was_evaluated() {
+        let recent = Recent::default();
+        recent.allow(1e-3);
+        let evaluated = Cell::new(0);
+        let ask = |v: f64| {
+            let eval = |v: [f64; 3]| {
+                evaluated.set(evaluated.get() + 1);
+                10.0 * v[0] + v[0] * v[0]
+            };
+            let t = recent.at([v, 1.0, 2.0], |_| true, eval, |t| *t);
+            (t, evaluated.get())
+        };
+        assert_eq!(ask(0.0), (0.0, 1));
+        assert_eq!(ask(1e-3), (1e-2, 1));
+        // The steps are from where it was evaluated, not from the last one.
+        assert_eq!(ask(2e-3), (2e-2 + 4e-6, 2));
+        assert_eq!(ask(2e-3), (2e-2 + 4e-6, 2));
+        recent.allow(0.0);
+        assert_eq!(ask(1e-3), (1e-2 + 1e-6, 3));
+    }
 
     #[test]
     fn the_last_two_voltages_are_not_evaluated_again() {

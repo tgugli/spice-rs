@@ -93,6 +93,10 @@ impl Device for Vccs {
         Some(vec![(self.p, v), (self.n, -v)])
     }
 
+    fn steady(&self) -> bool {
+        true
+    }
+
     fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {
         self.lin(out);
         Ok(())

@@ -12,7 +12,7 @@ use crate::device::{voltage, Branch};
 use crate::series::{self, Lead};
 use crate::{
     ac, noise, Ac, Bind, Dc, Device, DeviceError, History, Lin, Node, NoiseSource, Nonlinear,
-    Quantity, Reactive, Step, Tran, Unknowns,
+    Quantity, Reactive, Step, Tran, Unknowns, SETTLED,
 };
 use spice_compact::Polarity;
 use spice_mna::System;
@@ -56,6 +56,9 @@ pub(crate) trait Model {
     /// Limit the step of one Newton iteration from `old` to `v`. Returns
     /// whether that changed anything.
     fn limit(&self, old: &[f64], v: &mut [f64]) -> bool;
+
+    /// See [`Nonlinear::allow_tangents`].
+    fn allow_tangents(&self, _volts: f64) {}
 
     /// Hand every static current at `v` to `f`.
     fn currents(&self, v: &[f64], f: impl FnMut(&Flow));
@@ -293,6 +296,10 @@ impl<M: Model> Device for Transistor<M> {
         Some(thermal.chain(shot).chain(leads).collect())
     }
 
+    fn steady(&self) -> bool {
+        true
+    }
+
     fn tran_linear(&self, _: &Step, _: &[History], out: &mut Vec<Lin>) -> Result<(), DeviceError> {
         series::linear(&self.i.leads, out);
         Ok(())
@@ -377,6 +384,25 @@ impl<M: Model> Nonlinear for Transistor<M> {
         old.copy_from_slice(eval);
         self.bias(x, eval);
         self.model.limit(old, eval)
+    }
+
+    fn settled(&self, at: &[f64], now: &[f64]) -> bool {
+        at.iter().zip(now).all(|(a, b)| (a - b).abs() <= SETTLED)
+    }
+
+    fn moves(&self, x: &[f64], eval: &mut [f64]) -> bool {
+        let mut new = [0.0; MOST_VOLTAGES];
+        let new = &mut new[..eval.len()];
+        self.bias(x, new);
+        if self.settled(eval, new) {
+            return false;
+        }
+        self.limit(x, eval);
+        true
+    }
+
+    fn allow_tangents(&self, volts: f64) {
+        self.model.allow_tangents(volts);
     }
 
     fn load(&self, sys: &mut System, eval: &[f64]) {

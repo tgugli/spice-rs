@@ -71,6 +71,29 @@ device once per iteration and this simulator also evaluates its currents at
 the new solution. Its "reorder", "factor" and "solve time" are rows of
 "Matrix", and its "trunc time" is part of "Step control".
 
+## The fast engine
+
+`spice-rs --engine fast circuit.cir` solves the steps of a transient run about
+as ngspice does: each linear system is solved once, only the transistors whose
+voltages moved are evaluated again, and an iteration ends when none has. A step
+that it can't solve is left to the default engine.
+
+CPU time in seconds on one core, with ngspice-47 (KLU) at `reltol=1e-8
+vntol=1e-10 abstol=1e-13 trtol=1`, where its voltages are about as accurate:
+
+| Circuit | ngspice | `--engine fast` | default |
+|---|---|---|---|
+| 200 inverters with wires, level 1, 0.3 ns | 0.80 | 0.65 | 2.50 |
+| The same with BSIM4 | 1.68 | 1.02 | 4.37 |
+| 2,000 inverters with wires, level 1, 0.04 ns | 1.59 | 2.29 | 8.19 |
+
+The last one is slower because its steps are kept short enough to draw straight
+lines between the points: it writes 853 of them, and ngspice 235.
+
+What it leaves out is the default engine's bound on the error of every solution.
+An ill-conditioned circuit that the default engine refuses can get a wrong
+answer without an error.
+
 ## BSIM3
 
 The BSIM3v3.3 transistor model (`LEVEL=8` or `49`) isn't in a default build. To

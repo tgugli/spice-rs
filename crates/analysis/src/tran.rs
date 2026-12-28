@@ -82,7 +82,7 @@ use crate::circuit::Circuit;
 use crate::initial::{self, Start};
 use crate::newton::{self, NewtonError};
 use crate::past::Logs;
-use crate::{Integration, Options, SimError, Waveform};
+use crate::{Engine, Integration, Options, SimError, Waveform};
 use breaks::Breakpoints;
 use control::{divided_difference, Control, Verdict};
 use output::Samples;
@@ -358,8 +358,6 @@ impl<'a> Stepper<'a> {
             r.correct(step.method, step.h, h);
         }
         let hist = &self.now.hist;
-        let lin = self.logs.stamps(c, &step, hist)?;
-
         let mut x = self.now.x.clone();
         if let Some([p0, p1]) = self.segment.last_two() {
             let r = (step.t - p1.t) / (p1.t - p0.t);
@@ -372,7 +370,18 @@ impl<'a> Stepper<'a> {
         let context = format!("in the transient analysis at t={:e}", step.t);
         let params = self.newton_params(&step, &context);
         timing::count(Counter::StepsTried, 1);
-        if let Err(e) = newton::solve(c, &lin, &mut x, &mut eval, &params) {
+        let mut solved = false;
+        if self.options.engine == Engine::Fast {
+            let changing = self.logs.changing_stamps(c, &step, hist)?;
+            solved = newton::solve_fast(c, &changing, &mut x, &mut eval, &params).is_some();
+        }
+        let checked = if solved {
+            Ok(0)
+        } else {
+            let lin = self.logs.stamps(c, &step, hist)?;
+            newton::solve(c, &lin, &mut x, &mut eval, &params)
+        };
+        if let Err(e) = checked {
             timing::count(Counter::StepsUnconverged, 1);
             self.h = step.h / NEWTON_CUT;
             if self.h >= self.h_min {

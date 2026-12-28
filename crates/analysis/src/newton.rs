@@ -32,6 +32,10 @@
 //! after the iteration cap, the answer is an error: the last iterate is never
 //! returned as a result.
 
+mod fast;
+
+pub(crate) use fast::{solve as solve_fast, FastState};
+
 use crate::circuit::{solve_error, Circuit};
 use crate::SimError;
 use spice_devices::{History, Lin, Step};
@@ -246,6 +250,7 @@ pub(crate) fn solve(
     p: &Params,
 ) -> Result<usize, NewtonError> {
     let _t = timing::newton();
+    c.allow_tangents(false);
     let result = iterate(c, lin, x, eval, p);
     if result.is_err() {
         timing::count(Counter::NewtonFailures, 1);

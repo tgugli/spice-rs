@@ -317,10 +317,8 @@ fn restart(c: &Circuit, x: &[f64], hist: &[History], eval: &mut [f64]) {
 pub(crate) fn accept(c: &Circuit, step: &Step, x: &[f64], eval: &[f64], hist: &mut [History]) {
     let _t = timing::enter(Phase::Currents);
     let before: Vec<f64> = hist.iter().map(|h| h.y).collect();
-    for (d, slot) in c.devices.iter().zip(&c.slots) {
-        if let Some(r) = d.reactive() {
-            r.tran_accept(x, step, &mut hist[slot.states.clone()]);
-        }
+    for (r, states) in c.reactive() {
+        r.tran_accept(x, step, &mut hist[states]);
     }
     for (d, slot, states) in c.nonlinear() {
         d.accept(&eval[slot], &mut hist[states]);

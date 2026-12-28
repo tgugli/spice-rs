@@ -33,6 +33,11 @@
 //! is faster on large resistor meshes and supply grids and slower on most
 //! other circuits. The default is `--solver sparse`.
 //!
+//! `--engine fast` solves transient steps about as ngspice does, without the
+//! checks on every solution: three to four times faster on transistor circuits,
+//! but a badly conditioned one can give a wrong answer without an error. The
+//! default is `--engine checked`. See [`spice_analysis::Engine`].
+//!
 //! Every run, even a failed one, writes how many steps and iterations each
 //! analysis took to stderr, a line for each. `.options noacct` in the netlist
 //! turns that off. `--timing`, or `.options acct`, writes a table of where the
@@ -44,8 +49,10 @@
 //! length differs from the sweep, time or frequency axis (it is never padded or
 //! truncated), an empty sweep, a non-finite value, or time going backwards.
 
+mod number;
+
 use spice_analysis::{
-    AcSweep, AnalysisResult, Complex64, DcSweep, FourierSeries, LinearSolver, Measurements,
+    AcSweep, AnalysisResult, Complex64, DcSweep, Engine, FourierSeries, LinearSolver, Measurements,
     OpPoint, Options, PolesZeros, Table, Waveform,
 };
 use spice_netlist::{Netlist, OptionValue};
@@ -57,27 +64,9 @@ use std::process::ExitCode;
 /// `x` as ngspice's `wrdata` writes it with 15 digits: `1.000000000000000e+01`.
 #[cfg(test)]
 fn format_value(x: f64) -> String {
-    let mut s = String::new();
-    format_value_into(x, &mut s);
-    s
-}
-
-/// Write `x` into `buf`, replacing what it held, as ngspice's `wrdata`
-/// writes it with 15 digits: `1.000000000000000e+01`. The CSV formats every
-/// value through one buffer instead of allocating for each.
-///
-/// That is 16 significant digits, one short of what an exact `f64` round trip
-/// can need, so a value read back may differ by up to 5e-16 relative: far
-/// below every tolerance in `tests/acceptance/tolerances.toml`.
-fn format_value_into(x: f64, buf: &mut String) {
-    use std::fmt::Write as _;
-    buf.clear();
-    write!(buf, "{x:.15e}").expect("formatting into a String can't fail");
-    let at = buf.find('e').expect("{:e} always has an exponent");
-    let exp: i32 = buf[at + 1..].parse().expect("{:e} exponent is an integer");
-    buf.truncate(at + 1);
-    buf.push(if exp < 0 { '-' } else { '+' });
-    write!(buf, "{:02}", exp.abs()).expect("formatting into a String can't fail");
+    let mut out = Vec::new();
+    number::write(x, &mut out);
+    String::from_utf8(out).unwrap()
 }
 
 /// The signals of a result in output order: voltages, then currents, each
@@ -93,6 +82,9 @@ fn signals<'a, T>(
         .collect()
 }
 
+/// How many bytes of CSV are handed on at a time, at least.
+const BUFFERED: usize = 1 << 16;
+
 /// Where CSV goes: a dry run, which only checks that every value can be
 /// written, or a writer. Every block is written twice over the same code:
 /// once dry, so that an error is found before anything reaches stdout, and
@@ -103,8 +95,8 @@ struct Csv<W: Write> {
     dry: bool,
     /// The first write error, reported once the block is done.
     io: io::Result<()>,
-    /// Where each value is formatted.
-    buf: String,
+    /// What hasn't been handed to `out` yet.
+    buf: Vec<u8>,
 }
 
 impl<W: Write> Csv<W> {
@@ -113,14 +105,29 @@ impl<W: Write> Csv<W> {
             out,
             dry,
             io: Ok(()),
-            buf: String::new(),
+            buf: Vec::new(),
         }
     }
 
     fn text(&mut self, s: &str) {
         if !self.dry && self.io.is_ok() {
-            self.io = self.out.write_all(s.as_bytes());
+            self.buf.extend_from_slice(s.as_bytes());
         }
+    }
+
+    /// The separator of two values.
+    fn comma(&mut self) {
+        if !self.dry {
+            self.buf.push(b',');
+        }
+    }
+
+    /// Hand everything so far to `out`.
+    fn flush(&mut self) {
+        if self.io.is_ok() {
+            self.io = self.out.write_all(&self.buf);
+        }
+        self.buf.clear();
     }
 
     /// [`format_value`], refusing NaN and infinities: the simulator should
@@ -131,8 +138,10 @@ impl<W: Write> Csv<W> {
             return Err(format!("{} is {x}, not a finite number", what()));
         }
         if !self.dry && self.io.is_ok() {
-            format_value_into(x, &mut self.buf);
-            self.io = self.out.write_all(self.buf.as_bytes());
+            number::write(x, &mut self.buf);
+            if self.buf.len() >= BUFFERED {
+                self.flush();
+            }
         }
         Ok(())
     }
@@ -145,7 +154,7 @@ fn op_csv<W: Write>(op: &OpPoint, out: &mut Csv<W>) -> Result<(), String> {
     out.text("\n");
     for (k, (n, v)) in columns.iter().enumerate() {
         if k > 0 {
-            out.text(",");
+            out.comma();
         }
         out.value(**v, || format!(".op: {n}"))?;
     }
@@ -180,14 +189,14 @@ fn dc_csv<W: Write>(s: &DcSweep, out: &mut Csv<W>) -> Result<(), String> {
     let scale = s.scale_name();
     out.text(&scale);
     for (name, _) in &columns {
-        out.text(",");
+        out.comma();
         out.text(name);
     }
     out.text("\n");
     for (k, &v) in s.values.iter().enumerate() {
         out.value(v, || format!(".dc: {scale} point {k}"))?;
         for (name, ys) in &columns {
-            out.text(",");
+            out.comma();
             out.value(ys[k], || format!(".dc: {name} at {}={v:e}", s.source))?;
         }
         out.text("\n");
@@ -208,14 +217,14 @@ fn tran_csv<W: Write>(w: &Waveform, out: &mut Csv<W>) -> Result<(), String> {
     }
     out.text("time");
     for (name, _) in &columns {
-        out.text(",");
+        out.comma();
         out.text(name);
     }
     out.text("\n");
     for (k, &t) in w.time.iter().enumerate() {
         out.value(t, || format!(".tran: time point {k}"))?;
         for (name, ys) in &columns {
-            out.text(",");
+            out.comma();
             out.value(ys[k], || format!(".tran: {name} at t={t:e}"))?;
         }
         out.text("\n");
@@ -236,9 +245,9 @@ fn ac_csv<W: Write>(s: &AcSweep, out: &mut Csv<W>) -> Result<(), String> {
         for (name, zs) in &columns {
             let z: Complex64 = zs[k];
             let at = |part: &str| format!(".ac: {name}.{part} at f={f:e}");
-            out.text(",");
+            out.comma();
             out.value(z.re, || at("re"))?;
-            out.text(",");
+            out.comma();
             out.value(z.im, || at("im"))?;
         }
         out.text("\n");
@@ -252,7 +261,7 @@ fn meas_csv<W: Write>(m: &Measurements, out: &mut Csv<W>) -> Result<(), String> 
     out.text("\n");
     for (k, (name, v)) in m.values.iter().enumerate() {
         if k > 0 {
-            out.text(",");
+            out.comma();
         }
         out.value(*v, || format!(".meas: {name}"))?;
     }
@@ -282,9 +291,9 @@ fn four_csv<W: Write>(f: &FourierSeries, out: &mut Csv<W>) -> Result<(), String>
             } else {
                 (h[k].norm(), h[k].arg().to_degrees())
             };
-            out.text(",");
+            out.comma();
             out.value(mag, || format!(".four: {name}.mag of harmonic {k}"))?;
-            out.text(",");
+            out.comma();
             out.value(phase, || format!(".four: {name}.phase of harmonic {k}"))?;
         }
         out.text("\n");
@@ -303,7 +312,7 @@ fn table_csv<W: Write>(t: &Table, out: &mut Csv<W>) -> Result<(), String> {
     for k in 0..rows {
         for (i, (name, values)) in t.columns.iter().zip(&t.data).enumerate() {
             if i > 0 {
-                out.text(",");
+                out.comma();
             }
             out.value(values[k], || {
                 format!(".{}: {name}, row {}", t.analysis, k + 1)
@@ -357,8 +366,9 @@ fn results_csv<W: Write>(results: &[AnalysisResult], out: &mut Csv<W>) -> Result
 fn write_results(results: &[AnalysisResult], out: impl Write) -> Result<(), String> {
     let _t = spice_timing::enter(Phase::Results);
     results_csv(results, &mut Csv::new(io::sink(), true))?;
-    let mut csv = Csv::new(io::BufWriter::new(out), false);
+    let mut csv = Csv::new(out, false);
     results_csv(results, &mut csv)?;
+    csv.flush();
     csv.io
         .and_then(|()| csv.out.flush())
         .map_err(|e| format!("writing the output: {e}"))
@@ -427,6 +437,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Option<Args> {
                 "block" => LinearSolver::Block,
                 _ => return None,
             };
+        } else if arg == "--engine" {
+            options.engine = match args.next()?.as_str() {
+                "checked" => Engine::Checked,
+                "fast" => Engine::Fast,
+                _ => return None,
+            };
         } else if arg == "--timing" {
             timing = true;
         } else if arg.starts_with("--") || path.replace(arg).is_some() {
@@ -442,7 +458,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Option<Args> {
 
 fn main() -> ExitCode {
     let Some(args) = parse_args(std::env::args().skip(1)) else {
-        eprintln!("usage: spice-rs [--solver sparse|block] [--timing] <file.cir>");
+        eprintln!(
+            "usage: spice-rs [--engine checked|fast] [--solver sparse|block] [--timing] <file.cir>"
+        );
         return ExitCode::from(2);
     };
     // The netlist has a say too, but only once it has been read.
@@ -478,6 +496,7 @@ mod tests {
         dry(x, &mut Csv::new(io::sink(), true))?;
         let mut csv = Csv::new(Vec::new(), false);
         write(x, &mut csv).expect("the dry run passed");
+        csv.flush();
         csv.io.expect("writing to a Vec");
         Ok(String::from_utf8(csv.out).expect("CSV is UTF-8"))
     }
@@ -689,9 +708,20 @@ mod tests {
             &["a.cir", "--solver"],
             &["--solver", "fast", "a.cir"],
             &["--sovler", "block", "a.cir"],
+            &["a.cir", "--engine"],
+            &["--engine", "block", "a.cir"],
         ] {
             assert_eq!(parse(bad), None, "{bad:?}");
         }
+
+        let engine = |args: &[&str]| {
+            let args = parse_args(args.iter().map(|a| a.to_string()));
+            args.map(|a| a.options.engine)
+        };
+        assert_eq!(engine(&["a.cir"]), Some(Engine::Checked));
+        let checked = ["--engine", "checked", "a.cir"];
+        assert_eq!(engine(&checked), Some(Engine::Checked));
+        assert_eq!(engine(&["a.cir", "--engine", "fast"]), Some(Engine::Fast));
     }
 
     #[test]
