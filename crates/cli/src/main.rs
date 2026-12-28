@@ -221,13 +221,27 @@ fn tran_csv<W: Write>(w: &Waveform, out: &mut Csv<W>) -> Result<(), String> {
         out.text(name);
     }
     out.text("\n");
-    for (k, &t) in w.time.iter().enumerate() {
-        out.value(t, || format!(".tran: time point {k}"))?;
-        for (name, ys) in &columns {
-            out.comma();
-            out.value(ys[k], || format!(".tran: {name} at t={t:e}"))?;
+    // Each signal's values are together in memory, and a row takes one of each. So
+    // that a large circuit's don't all come from far away, a few rows at a time
+    // are gathered first.
+    const ROWS: usize = 32;
+    let mut rows = vec![0.0; ROWS * columns.len()];
+    for (block, times) in w.time.chunks(ROWS).enumerate() {
+        let start = block * ROWS;
+        for (i, (_, ys)) in columns.iter().enumerate() {
+            for (row, y) in ys[start..start + times.len()].iter().enumerate() {
+                rows[row * columns.len() + i] = *y;
+            }
         }
-        out.text("\n");
+        for (row, &t) in times.iter().enumerate() {
+            out.value(t, || format!(".tran: time point {}", start + row))?;
+            let values = &rows[row * columns.len()..][..columns.len()];
+            for ((name, _), &y) in columns.iter().zip(values) {
+                out.comma();
+                out.value(y, || format!(".tran: {name} at t={t:e}"))?;
+            }
+            out.text("\n");
+        }
     }
     Ok(())
 }

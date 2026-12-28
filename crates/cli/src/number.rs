@@ -33,24 +33,32 @@ pub fn write(x: f64, out: &mut Vec<u8>) {
     }
     // First digit, point, digits, e, sign, exponent.
     let mut text = *b"0.000000000000000e+00";
-    let mut rest = digits;
-    for pair in text[2..17].rchunks_mut(2) {
-        let two = (rest % 100) as u8;
-        if let [tens, ones] = pair {
-            (*tens, *ones) = (b'0' + two / 10, b'0' + two % 10);
-            rest /= 100;
-        } else {
-            pair[0] = b'0' + two % 10;
-            rest /= 10;
-        }
-    }
-    text[0] = b'0' + rest as u8;
+    const HALF: u64 = 100_000_000;
+    text[1..9].copy_from_slice(&eight((digits / HALF) as u32));
+    text[9..17].copy_from_slice(&eight((digits % HALF) as u32));
+    (text[0], text[1]) = (text[1], b'.');
     if exponent < 0 {
         text[18] = b'-';
     }
     let size = exponent.unsigned_abs() as u8;
     (text[19], text[20]) = (b'0' + size / 10, b'0' + size % 10);
     out.extend_from_slice(&text);
+}
+
+/// The eight digits of `n`, which has no more, as text. All at once: halves of
+/// it are split into halves again, side by side in one number.
+#[inline]
+fn eight(n: u32) -> [u8; 8] {
+    // Two numbers of four digits, four of two, and eight of one, the first in
+    // the lowest bits. The divisions are multiplications that are exact for
+    // numbers this small.
+    let (n, first) = (u64::from(n), u64::from(n / 10_000));
+    let fours = first | (n - 10_000 * first) << 32;
+    let hundreds = (fours * 10_486) >> 20 & 0x7f_0000_007f;
+    let twos = hundreds | (fours - 100 * hundreds) << 16;
+    let tens = (twos * 103) >> 10 & 0x000f_000f_000f_000f;
+    let ones = tens | (twos - 10 * tens) << 8;
+    (ones + 0x3030_3030_3030_3030).to_le_bytes()
 }
 
 /// The 16 digits of `x`, which isn't negative, as a whole number, and the power
@@ -129,6 +137,16 @@ mod tests {
             write(x, &mut out);
             String::from_utf8(out).unwrap()
         })
+    }
+
+    #[test]
+    fn eight_digits() {
+        for n in (0..100_000_000)
+            .step_by(997)
+            .chain([99_999_999, 9_999, 10_000])
+        {
+            assert_eq!(eight(n), *format!("{n:08}").as_bytes(), "{n}");
+        }
     }
 
     #[test]

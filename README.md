@@ -83,12 +83,13 @@ vntol=1e-10 abstol=1e-13 trtol=1`, where its voltages are about as accurate:
 
 | Circuit | ngspice | `--engine fast` | default |
 |---|---|---|---|
-| 200 inverters with wires, level 1, 0.3 ns | 0.80 | 0.65 | 2.50 |
-| The same with BSIM4 | 1.68 | 1.02 | 4.37 |
-| 2,000 inverters with wires, level 1, 0.04 ns | 1.59 | 2.29 | 8.19 |
+| 200 inverters with wires, level 1, 0.3 ns | 0.80 | 0.58 | 2.59 |
+| The same with BSIM4 | 1.73 | 1.04 | 4.57 |
+| 2,000 inverters with wires, level 1, 0.04 ns | 1.55 | 1.34 | 8.19 |
 
-The last one is slower because its steps are kept short enough to draw straight
-lines between the points: it writes 853 of them, and ngspice 235.
+Where the waveforms are smooth it takes longer steps than straight lines between
+them allow, and adds interpolated points inside them. So not every point of its
+output is one that was solved for.
 
 What it leaves out is the default engine's bound on the error of every solution.
 An ill-conditioned circuit that the default engine refuses can get a wrong
