@@ -98,7 +98,7 @@
 //! - Transient: as at DC, at each time point. The bulk junction charges and
 //!   the gate's three voltages are state variables.
 
-use crate::compact::CompactModel;
+use crate::compact::{CompactModel, Same};
 use crate::device::{Depletion, Extras};
 use crate::limiting::{fetlim, limvds, pnjlim};
 use crate::recent::{Recent, Tangent};
@@ -975,11 +975,11 @@ fn bsim3(m: &Model, _: Polarity) -> Result<Box<dyn Card>, DeviceError> {
 fn build_compact(
     e: &Element,
     b: &Build,
-    card: &Model,
+    model: &Model,
     level: u8,
     polarity: Polarity,
 ) -> Result<Box<dyn Device>, DeviceError> {
-    let (card, tnom) = compact_card(card, level, polarity)?;
+    let (card, tnom) = compact_card(model, level, polarity)?;
     let mut x = Extras::new(e, 0);
     let l = x.take_positive("l")?.unwrap_or(5e-6);
     let w = x.take_positive("w")?.unwrap_or(5e-6);
@@ -1033,15 +1033,17 @@ fn build_compact(
     let off = x.flag("off");
     let temps = b.temperatures(&mut x, tnom)?;
     x.finish()?;
-    let model = card
-        .at(&geometry, temps.t, temps.tnom, b.gmin())
-        .map_err(|why| DeviceError::at(e.line, format!("{}: {why}", e.name)))?;
+    let same = b
+        .compact_models
+        .get(model, &geometry, [temps.t, temps.tnom], || {
+            let model = card
+                .at(&geometry, temps.t, temps.tnom, b.gmin())
+                .map_err(|why| DeviceError::at(e.line, format!("{}: {why}", e.name)))?;
+            Ok(Same::new(model, level != 8))
+        })?;
     let ohms = [rd, rs].map(|r| r / geometry.m);
     let instance = instance(e, b, ohms, polarity, off);
-    Ok(Box::new(Transistor::new(
-        instance,
-        CompactModel::new(model),
-    )))
+    Ok(Box::new(Transistor::new(instance, CompactModel::new(same))))
 }
 
 impl Parts {

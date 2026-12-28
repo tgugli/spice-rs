@@ -90,6 +90,12 @@ vntol=1e-10 abstol=1e-13 trtol=1`, where its voltages are about as accurate:
 The last one is slower because its steps are kept short enough to draw straight
 lines between the points: it writes 853 of them, and ngspice 235.
 
+BSIM4 transistors with the same model and dimensions share their evaluations: one
+whose voltages are all within 10 uV of where another was evaluated starts from
+that (closer where it has hardly moved), and is not evaluated itself. This pays
+in circuits of many like blocks. Where few match, they stop looking for most of
+the run. `--device-cache off` turns it off.
+
 What it leaves out is the default engine's bound on the error of every solution.
 An ill-conditioned circuit that the default engine refuses can get a wrong
 answer without an error.

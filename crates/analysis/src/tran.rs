@@ -205,6 +205,7 @@ pub(crate) fn run(
             ..Waveform::default()
         });
     }
+    c.share_evaluations(options.share_evaluations);
     let _t = timing::enter(Phase::StepControl);
     let mut stepper = Stepper::new(c, start, tran, h_max, options)?;
     while let Some(next) = stepper.breaks.next() {
