@@ -32,7 +32,8 @@
 //! - AC: the derivatives at the operating point.
 //! - Noise: `white_noise`, `flicker_noise` and `noise_table`, added to a branch as
 //!   they are or times a constant. The compiler loses any other, such as noise
-//!   times a voltage or in a `ddt`, so `.noise` refuses a model with one.
+//!   times a voltage, in a `ddt` or in an indirect assignment (`V(x): ... == ...`),
+//!   so `.noise` refuses a model with one.
 //! - `analysis("dc")` holds in `.op`, `.dc`, and the operating point of the
 //!   small-signal analyses; `"tran"`, `"ic"` and `"static"` in a transient's.
 //!
@@ -104,8 +105,9 @@ impl Modules {
             let library = Library::open(&compiled.library).map_err(|e| at(f, e))?;
             for module in library.modules {
                 let name = module.name.to_ascii_lowercase();
+                let about = about.get(&module.name).cloned().unwrap_or_default();
                 let found = Found {
-                    refusal: about.refusal.clone(),
+                    refusal: about.refusal,
                     limits_itself: about.limits_itself,
                     loses_noise: about.loses_noise || module.loses_noise,
                     module,
@@ -230,6 +232,13 @@ pub fn model(name: &str, card: &Card, b: &Build) -> Result<Rc<library::Model>, D
     let settings = library::Settings::new(b.gmin(), b.tnom() - ZERO_CELSIUS);
     let made = library::Model::new(module, &given, &Rc::new(settings))
         .map_err(|e| fail(setup_error(module, e)))?;
+    for &k in &made.odd_defaults {
+        eprintln!(
+            "warning: line {}: model {name}: the default of parameter {}, which isn't given, \
+             is out of the range that module {} allows",
+            card.line, module.params[k].names[0], module.name
+        );
+    }
     let made = Rc::new(made);
     let key = card as *const Card;
     b.verilog_a_models.borrow_mut().insert(key, made.clone());
@@ -1293,6 +1302,20 @@ impl Reactive for VerilogADevice {
                 out.extend(self.charges.iter().map(|&k| e.q[k]));
             });
         }
+        out.resize(end, 0.0);
+    }
+
+    fn capacitances(&self, x: &[f64], out: &mut Vec<f64>) {
+        let end = out.len() + self.states.len();
+        self.exact(self.charging(), x, |_, e| {
+            let instance = self.instance.borrow();
+            out.extend(self.charges.iter().map(|&row| {
+                let entries = instance.entries.iter().zip(&e.c);
+                let of_row =
+                    entries.filter(|([r, c], _)| *r == row && self.coarse.get(*c) == Some(&true));
+                of_row.map(|(_, c)| c.abs()).sum::<f64>()
+            }));
+        });
         out.resize(end, 0.0);
     }
 

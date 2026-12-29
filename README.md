@@ -146,10 +146,11 @@ compiler than `~/.local/openvaf-r/bin/openvaf-r` or the `openvaf-r` in `PATH`.
 `.hdl` names the file, whose modules are types for `.model`, and an `N` element
 is an instance. Compiled models are kept in `~/.cache/spice-rs/verilog-a`.
 `crates/devices/src/verilog_a.rs` says what is supported. What the compiler would
-leave out of a model without an error (such as `@(cross(...))`, `ac_stim` and
-`last_crossing`) is refused. It also loses noise that isn't just added to one
-branch, such as noise times a voltage, in a `ddt` or in two branches: such a model
-works, but not in `.noise`.
+leave out of a model without an error (such as `@(cross(...))`, `@(timer(...))`,
+`ac_stim`, `last_crossing`, and arrays that have to keep their values from one time
+point to the next) is refused. It also loses noise that isn't just added to one
+branch, such as noise times a voltage, in a `ddt`, in an indirect assignment
+(`V(x): V(p) == ...`) or in two branches: such a model works, but not in `.noise`.
 
 A chain of 20 inverters for 4 ns takes, in seconds, with ngspice-47 at the same
 settings as above and the same compiled model:

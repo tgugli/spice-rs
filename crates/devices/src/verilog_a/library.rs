@@ -448,6 +448,10 @@ pub struct Model {
     pub module: Rc<Module>,
     settings: Rc<Settings>,
     memory: RefCell<Memory>,
+    /// The parameters that were given.
+    given: Vec<usize>,
+    /// Those that weren't, and whose defaults are out of their ranges.
+    pub odd_defaults: Vec<usize>,
 }
 
 /// Set parameters, each by its index, in an instance or (without one) a model.
@@ -477,7 +481,16 @@ fn set_params(
 }
 
 /// Run a setup function, and turn what it reports into an error.
-fn setup(flags: u32, seed: u32, run: impl FnOnce(&mut ffi::InitInfo)) -> Result<(), SetupError> {
+///
+/// The language checks the range of a parameter only when it is `given`
+/// (Verilog-AMS 2023, 3.4.2), but the compiler checks its default too. This
+/// returns the parameters whose defaults are out of range.
+fn setup(
+    flags: u32,
+    seed: u32,
+    given: &[usize],
+    run: impl FnOnce(&mut ffi::InitInfo),
+) -> Result<Vec<usize>, SetupError> {
     let mut info = ffi::InitInfo {
         flags,
         num_errors: 0,
@@ -490,13 +503,17 @@ fn setup(flags: u32, seed: u32, run: impl FnOnce(&mut ffi::InitInfo)) -> Result<
     // allocation, which nothing says how to free.)
     let errors = unsafe { ffi::list(info.errors, info.num_errors) };
     let messages = take_messages();
-    match errors.first() {
+    let is_default =
+        |e: &ffi::InitError| e.code == ffi::OUT_OF_RANGE && !given.contains(&(e.param as usize));
+    let odd_defaults = errors.iter().filter(|e| is_default(e));
+    let odd_defaults = odd_defaults.map(|e| e.param as usize).collect();
+    match errors.iter().find(|e| !is_default(e)) {
         Some(e) if e.code == ffi::OUT_OF_RANGE => Err(SetupError::OutOfRange(e.param as usize)),
         Some(e) => Err(SetupError::Other(format!("error {} in its setup", e.code))),
         None if messages.iter().any(|m| m.level >= ffi::LOG_FATAL) => {
             Err(SetupError::Other(reason(&messages).unwrap_or_default()))
         }
-        None => Ok(()),
+        None => Ok(odd_defaults),
     }
 }
 
@@ -511,13 +528,16 @@ impl Model {
         set_params(module, &mut memory, None, params);
         let sim = settings.params();
         // SAFETY: the memory is the module's size, and `sim` outlives the call.
-        setup(0, 0, |info| unsafe {
+        let given: Vec<usize> = params.iter().map(|p| p.0).collect();
+        let odd_defaults = setup(0, 0, &given, |info| unsafe {
             (d.setup_model)(ptr::null_mut(), memory.pointer(), &sim, info)
         })?;
         Ok(Model {
             module: module.clone(),
             settings: settings.clone(),
             memory: RefCell::new(memory),
+            given,
+            odd_defaults,
         })
     }
 }
@@ -650,7 +670,9 @@ impl Instance {
         let mut shared = model.memory.borrow_mut();
         set_params(module, &mut shared, Some(&mut memory), params);
         let sim = model.settings.params();
-        setup(ffi::INIT_KEPT, seed, |info| {
+        let given: Vec<usize> = params.iter().map(|p| p.0).collect();
+        let given = [given.as_slice(), &model.given].concat();
+        setup(ffi::INIT_KEPT, seed, &given, |info| {
             // SAFETY: the memory is the module's size, and `sim` outlives the
             // call.
             unsafe {

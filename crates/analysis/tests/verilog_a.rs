@@ -275,3 +275,103 @@ fn parameters_of_an_instance() {
     near(run(&format!("temp={}", 2.0 * 300.15 - 273.15)), 0.5, 1e-9);
     near(run("dtemp=300.15"), 0.5, 1e-9);
 }
+
+/// The language checks a parameter's range where it is given, not its default.
+#[test]
+fn a_default_can_be_out_of_range() {
+    let source = "module res(p, n); inout p, n; electrical p, n;\n\
+        parameter real r = 0 from (0:inf); parameter real g = 0 from (0:inf);\n\
+        analog I(p, n) <+ V(p, n) / r + g * V(p, n); endmodule";
+    let cards =
+        |given: &str| format!("V1 a 0 1\nR1 a b 1k\nN1 b 0 rm\n.model rm res({given})\n.op");
+    near(op("range", source, &cards("r=1k"), "b"), 0.5, 1e-9);
+    let e = results("range", source, &cards("r=1k g=0"), Engine::Checked).unwrap_err();
+    assert!(e.contains("parameter g is out of the range"), "{e}");
+}
+
+/// What one module of a file can't do is no reason to refuse another.
+#[test]
+fn a_file_can_have_modules_that_are_not_supported() {
+    let source = "module res(p); inout p; electrical p; analog I(p) <+ V(p) * 1m; endmodule\n\
+        module ev(p); inout p; electrical p; real x;\n\
+        analog begin @(cross(V(p))) x = 1; I(p) <+ x; end endmodule\n\
+        module arr(p); inout p; electrical p; real x[0:1];\n\
+        analog begin if (V(p) > 0) x[1] = 1; I(p) <+ x[1]; end endmodule";
+    let cards = |kind: &str| format!("V1 a 0 1\nR1 a b 1k\nN1 b m\n.model m {kind}\n.op");
+    near(op("modules", source, &cards("res"), "b"), 0.5, 1e-9);
+    for (kind, why) in [("ev", "cross"), ("arr", "the array x")] {
+        let e = results("modules", source, &cards(kind), Engine::Checked).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    }
+}
+
+/// A transfer function of high order, whose states differ by many powers of ten.
+#[test]
+fn a_transfer_function_of_order_ten() {
+    let factors = |w: f64| {
+        (0..10)
+            .map(|k| format!("-{w}*pow(10, 0.3*{k}), 0"))
+            .collect::<Vec<_>>()
+    };
+    let source = format!(
+        "module hf(p, o); inout p, o; electrical p, o;\n\
+         analog V(o) <+ laplace_zp(V(p), '{{{}}}, '{{{}}}); endmodule",
+        factors(1e6).join(", "),
+        factors(2e6).join(", ")
+    );
+    let cards = "V1 a 0 PULSE(0 1 1n 1n 1n 1) AC 1\nN1 a o m\n.model m hf";
+    let r = ac("order", &source, &format!("{cards}\n.ac dec 1 10 1g"));
+    let zeros = |w: f64, f: f64| {
+        let of = |k: i32| {
+            num_complex::Complex64::new(
+                1.0,
+                2.0 * std::f64::consts::PI * f / (w * 10f64.powf(0.3 * f64::from(k))),
+            )
+        };
+        (0..10).map(of).product::<num_complex::Complex64>()
+    };
+    for (f, v) in r.freq.iter().zip(&r.voltages["o"]) {
+        let want = zeros(1e6, *f) / zeros(2e6, *f);
+        assert!(
+            (v - want).norm() < 1e-6 * want.norm(),
+            "{f}: {v} not {want}"
+        );
+    }
+    // The response to the edge, by partial fractions.
+    let w = tran(
+        "order",
+        &source,
+        &format!("{cards}\n.tran 0.1n 10u"),
+        Engine::Checked,
+    );
+    let root = |w: f64, k: i32| w * 10f64.powf(0.3 * f64::from(k));
+    let edge = 1e-9;
+    for t in [1e-9, 3e-9, 30e-9, 300e-9, 3e-6] {
+        let part = |k: i32| {
+            let p = root(2e6, k);
+            let zeros: f64 = (0..10).map(|j| 1.0 - p / root(1e6, j)).product();
+            let others = (0..10).filter(|j| *j != k);
+            let poles: f64 = others.map(|j| 1.0 - p / root(2e6, j)).product();
+            let ramp = ((p * edge).exp() - 1.0) / (p * edge);
+            zeros / poles * ramp * (-p * t).exp()
+        };
+        let want = 1.0 - (0..10).map(part).sum::<f64>();
+        near(at(&w, "o", 1e-9 + t), want, 1e-3 * 1024.0);
+    }
+}
+
+/// A current that switches on into a large capacitor without a charge.
+#[test]
+fn a_large_capacitor_starts_to_charge() {
+    let source = "module charger(p, h); inout p, h; electrical p, h;\n\
+        analog begin\n\
+        I(h) <+ 10u * ddt(V(h));\n\
+        if ($abstime > 50u) I(h, p) <+ V(h, p); else I(h) <+ 1p * V(h);\n\
+        end endmodule";
+    let cards = "V1 a 0 1\nN1 a h m\n.model m charger\n.tran 1u 100u";
+    for engine in [Engine::Checked, Engine::Fast] {
+        let w = tran("large", source, cards, engine);
+        near(at(&w, "h", 49e-6), 0.0, 1e-9);
+        near(at(&w, "h", 60e-6), 1.0 - (-1.0_f64).exp(), 1e-3);
+    }
+}

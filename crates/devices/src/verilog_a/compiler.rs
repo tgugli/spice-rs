@@ -19,16 +19,17 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::{env, fs, process};
 
-/// Every model is compiled for these:
-/// - its variables keep their values from one time point to the next, as the
-///   language says. Without this the compiler lets them go without a message;
-/// - an event that nothing schedules is an error. By default the compiler warns,
-///   and runs what the event guards at every evaluation.
+/// Every model is compiled for its variables to keep their values from one time
+/// point to the next, as the language says. Without this the compiler lets them
+/// go without a message.
+///
+/// (An event that nothing schedules isn't made an error here, as that would refuse
+/// the file's other modules too: `source` finds the modules with one.)
 const FLAGS: &[&str] = &[
     "--hidden-state",
     "--deny",
     "hidden_state_operator",
-    "--deny",
+    "--allow",
     "unscheduled_event",
 ];
 

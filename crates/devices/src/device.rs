@@ -892,6 +892,12 @@ pub trait Reactive {
         out.extend((0..self.states().len()).map(|j| self.state(j, x)));
     }
 
+    /// Add for each state, if it is a charge, how much it changes per volt around
+    /// solution `x`, or 0 if that isn't known: what an error in volts allows.
+    fn capacitances(&self, _x: &[f64], out: &mut Vec<f64>) {
+        out.resize(out.len() + self.states().len(), 0.0);
+    }
+
     /// The state history at the transient run's operating point `x_op`:
     /// each state at its value there, with a zero derivative (capacitors
     /// carry no current and inductors hold no voltage at DC).

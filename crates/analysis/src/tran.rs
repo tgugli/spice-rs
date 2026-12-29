@@ -240,7 +240,7 @@ impl<'a> Stepper<'a> {
             tran,
             h_max,
             h_min,
-            control: Control::new(c, options),
+            control: Control::new(c, options, &now.x),
             h: breaks.next().map_or(h, |next| h.min(0.1 * next)),
             bound: asked.longest_step,
             breaks,
