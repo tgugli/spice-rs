@@ -375,3 +375,78 @@ fn a_large_capacitor_starts_to_charge() {
         near(at(&w, "h", 60e-6), 1.0 - (-1.0_f64).exp(), 1e-3);
     }
 }
+
+/// An amplifier that sets its output to whatever makes its input 0.
+#[test]
+fn an_ideal_amplifier_is_an_indirect_assignment() {
+    let source = "module amp(o, p, n); inout o, p, n; electrical o, p, n;\n\
+        analog V(o): V(p, n) == 0; endmodule";
+    let cards = "V1 a 0 DC 0.5 AC 1\nR1 a m 1k\nR2 m o 4k\nC1 m o 1n\nN1 o 0 m amp1\n\
+        .model amp1 amp";
+    near(
+        op("ideal", source, &format!("{cards}\n.op"), "o"),
+        -2.0,
+        1e-9,
+    );
+    let r = ac("ideal", source, &format!("{cards}\n.ac dec 1 1k 1meg"));
+    for (f, v) in r.freq.iter().zip(&r.voltages["o"]) {
+        let pole = num_complex::Complex64::new(1.0, 2.0 * std::f64::consts::PI * f * 4e-6);
+        assert!((v + 4.0 / pole).norm() < 1e-9, "{f}: {v}");
+    }
+}
+
+/// A mass on a spring, whose position and speed are given by equations. The
+/// compiler loses the noise in one, so `.noise` must refuse it.
+#[test]
+fn a_resonator_is_two_indirect_assignments() {
+    let model = |noise: &str| {
+        format!(
+            "module beam(f, x); inout f, x; electrical f, x; electrical v;\n\
+             parameter real w = 1 from (0:inf); parameter real q = 1 from (0:inf);\n\
+             analog begin\n\
+             V(x): ddt(V(x)) == w * V(v);\n\
+             V(v): ddt(V(v)) == w * (V(f) - V(x) - V(v) / q{noise});\n\
+             end endmodule"
+        )
+    };
+    let (w, q) = (2.0 * std::f64::consts::PI * 1e6, 100.0);
+    let cards =
+        format!("V1 f 0 DC 0 AC 1 PULSE(0 1 0 1n 1n 1)\nN1 f x m\n.model m beam(w={w:e} q={q})");
+    let r = ac(
+        "beam",
+        &model(""),
+        &format!("{cards}\n.ac lin 201 0.99meg 1.01meg"),
+    );
+    for (f, v) in r.freq.iter().zip(&r.voltages["x"]) {
+        let s = f / 1e6;
+        let want = 1.0 / num_complex::Complex64::new(1.0 - s * s, s / q);
+        assert!(
+            (v - want).norm() < 1e-6 * want.norm(),
+            "{f}: {v} not {want}"
+        );
+    }
+    // It rings around 1, and has lost little after five periods.
+    let t = tran(
+        "beam",
+        &model(""),
+        &format!("{cards}\n.tran 5n 5u"),
+        Engine::Checked,
+    );
+    let damping = w / (2.0 * q);
+    for time in [0.5e-6, 1e-6, 2.5e-6, 4.5e-6] {
+        // The middle of the source's edge is at 0.5 ns.
+        let since = time - 0.5e-9;
+        let rings = w * (1.0 - 0.25 / (q * q)).sqrt() * since;
+        let want = 1.0 - (-damping * since).exp() * (rings.cos() + rings.sin() / (2.0 * q));
+        near(at(&t, "x", time), want, 0.02);
+    }
+    let noisy = model(" + white_noise(1)");
+    let e = results(
+        "beam",
+        &noisy,
+        &format!("{cards}\n.noise v(x) V1 lin 1 1meg 1meg"),
+        Engine::Checked,
+    );
+    let e = e.unwrap_err();
+    assert!(e.contains("the noise of n1 is not supported"), "{e}");
+}
