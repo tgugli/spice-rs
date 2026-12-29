@@ -1,0 +1,19 @@
+// A frequency divider: a period of the output for every n rising crossings of the
+// input. Each crossing must count once.
+`include "disciplines.vams"
+module va_divider(in, out);
+  inout in, out;
+  electrical in, out;
+  parameter integer n = 2 from [2:inf);
+  parameter real vth = 0.0;
+  parameter real vhigh = 1.0;
+  parameter real tr = 1e-9 from (0:inf);
+  integer count;
+  analog begin
+    @(initial_step)
+      count = 0;
+    @(cross(V(in) - vth, +1))
+      count = (count + 1) % n;
+    V(out) <+ transition(2 * count >= n ? vhigh : 0.0, 0.0, tr);
+  end
+endmodule

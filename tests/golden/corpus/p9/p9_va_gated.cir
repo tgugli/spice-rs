@@ -1,0 +1,21 @@
+Verilog-A counters of crossings in each direction, enabled for a while
+* features: va va_cross va_state va_transition res vsrc src_sin src_pwl tran
+* golden: v(up) v(down) v(both) v(none)
+* ngspice: twin, ngspice-47 runs what an event guards at every evaluation
+.hdl "va/gated.va"
+V1 in 0 SIN(0 1 1meg 0 0 45)
+V2 en 0 PWL(0 0 2.05u 0 2.15u 1 6.05u 1 6.15u 0)
+N1 in en up mup
+N2 in en down mdown
+N3 in en both mboth
+N4 in en none mnone
+R1 up 0 1k
+R2 down 0 1k
+R3 both 0 1k
+R4 none 0 1k
+.model mup va_gated dir=1 tr=50n
+.model mdown va_gated dir=-1 tr=50n
+.model mboth va_gated dir=0 tr=50n
+.model mnone va_gated dir=2 tr=50n
+.tran 10n 10u
+.end

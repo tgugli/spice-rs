@@ -1,0 +1,24 @@
+// A square wave whose half periods grow: each run of the timer sets the next.
+`include "disciplines.vams"
+module va_chirp(out);
+  inout out;
+  electrical out;
+  parameter real first = 1e-6 from (0:inf);
+  parameter real growth = 1.0 from (0:inf);
+  parameter real tr = 1e-9 from (0:inf);
+  integer high;
+  real half, next;
+  analog begin
+    @(initial_step) begin
+      high = 0;
+      half = first;
+      next = first;
+    end
+    @(timer(next)) begin
+      high = !high;
+      half = half * growth;
+      next = next + half;
+    end
+    V(out) <+ transition(high, 0.0, tr);
+  end
+endmodule

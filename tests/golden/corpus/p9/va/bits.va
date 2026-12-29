@@ -1,0 +1,17 @@
+// A pseudo-random bit stream out of a shift register of four bits.
+`include "disciplines.vams"
+module va_bits(out);
+  inout out;
+  electrical out;
+  parameter integer seed = 1 from [1:15];
+  parameter real period = 1e-6 from (0:inf);
+  parameter real tr = 1e-9 from (0:inf);
+  integer x;
+  analog begin
+    @(initial_step)
+      x = seed;
+    @(timer(0, period))
+      x = ((x << 1) | (((x >> 3) ^ (x >> 2)) & 1)) & 15;
+    V(out) <+ transition(x & 1, 0.0, tr);
+  end
+endmodule

@@ -1,0 +1,9 @@
+The resonator of p9_va_resonator_tran.cir as an RLC circuit, whose capacitor has its voltage
+V1 f 0 PULSE(0 1 0.1u 10n 10n 5u 20u)
+R1 f a 100
+L1 a c 0.000159154943092
+C1 c 0 1.59154943092e-10
+E1 x 0 c 0 1
+R2 x 0 1k
+.tran 5n 10u
+.end

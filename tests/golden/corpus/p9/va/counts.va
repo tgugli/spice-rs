@@ -1,0 +1,22 @@
+// Counts the rises of its input through vth with above(), which also counts an
+// input that starts there, and with cross(), which doesn't.
+`include "disciplines.vams"
+module va_counts(in, a, c);
+  inout in, a, c;
+  electrical in, a, c;
+  parameter real vth = 0.5;
+  parameter real tr = 1e-9 from (0:inf);
+  integer na, nc;
+  analog begin
+    @(initial_step) begin
+      na = 0;
+      nc = 0;
+    end
+    @(above(V(in) - vth))
+      na = na + 1;
+    @(cross(V(in) - vth, +1))
+      nc = nc + 1;
+    V(a) <+ transition(na, 0.0, tr);
+    V(c) <+ transition(nc, 0.0, tr);
+  end
+endmodule

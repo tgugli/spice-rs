@@ -1,0 +1,6 @@
+The counter of p9_va_counter_dc.cir as a B source: sin(x) rises through 0.5 at pi/6, 13 pi/6 and 25 pi/6
+V1 s 0 0
+B1 out 0 V=u(v(s)-0.523598775598)+u(v(s)-6.80678408278)+u(v(s)-13.08996939)
+R1 out 0 1k
+.dc V1 0 14 0.25
+.end

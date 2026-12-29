@@ -1,0 +1,10 @@
+The switch and capacitor of p9_va_hold_cap.cir as S and C elements
+V1 in 0 1
+V2 ctl 0 PULSE(0 1 20u 1n 1n 30u 200u)
+S1 in out ctl 0 sw
+C1 out 0 10u
+R2 out 0 1g
+R1 out 0 1meg
+.model sw SW(VT=0.5 VH=0 RON=1 ROFF=1e12)
+.tran 0.5u 100u
+.end

@@ -1,0 +1,12 @@
+A Verilog-A sample and hold follows a sine
+* features: va va_cross va_state va_transition res vsrc src_pulse src_sin tran
+* golden: v(out)
+* ngspice: twin, ngspice-47 runs what an event guards at every evaluation
+.hdl "va/sample_hold.va"
+V1 in 0 SIN(0.5 0.8 1meg)
+V2 clk 0 PULSE(0 1 50n 1n 1n 40n 100n)
+N1 in clk out sh
+R1 out 0 1k
+.model sh va_sample_hold tr=5n
+.tran 1n 1.5u
+.end

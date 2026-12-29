@@ -1,0 +1,12 @@
+A Verilog-A meter of the time between crossings
+* features: va va_cross va_state va_time va_transition res vsrc src_pwl tran
+* golden: v(out)
+* ngspice: twin, ngspice-47 runs what an event guards at every evaluation
+.hdl "va/period.va"
+V1 in 0 PWL(0 -1 0.9u -1 1.1u 1 1.3u 1 1.5u -1 1.9u -1 2.1u 1 2.3u 1 2.5u -1
++ 3.4u -1 3.6u 1 3.8u 1 4u -1 4.15u -1 4.35u 1 4.55u 1 4.75u -1 6.15u -1 6.35u 1 6.55u 1 6.75u -1)
+N1 in out meter
+R1 out 0 1k
+.model meter va_period gain=1meg tr=20n
+.tran 10n 7u
+.end

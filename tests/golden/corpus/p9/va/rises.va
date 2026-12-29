@@ -1,0 +1,15 @@
+// Counts the rises of its input through vth, in any analysis.
+`include "disciplines.vams"
+module va_rises(in, out);
+  inout in, out;
+  electrical in, out;
+  parameter real vth = 0.5;
+  integer n;
+  analog begin
+    @(initial_step)
+      n = 0;
+    @(above(V(in) - vth))
+      n = n + 1;
+    V(out) <+ n;
+  end
+endmodule

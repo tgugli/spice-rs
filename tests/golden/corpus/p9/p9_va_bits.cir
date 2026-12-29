@@ -1,0 +1,10 @@
+A Verilog-A bit stream from a timer that starts at 0
+* features: va va_timer va_state va_transition res tran
+* golden: v(out)
+* ngspice: twin, ngspice-47 runs what an event guards at every evaluation
+.hdl "va/bits.va"
+N1 out prbs
+R1 out 0 1k
+.model prbs va_bits seed=2 period=0.1u tr=5n
+.tran 1n 1.99u
+.end

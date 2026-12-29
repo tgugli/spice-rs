@@ -1,0 +1,20 @@
+// A D flip-flop: it takes d when clk rises through vth.
+`include "disciplines.vams"
+module va_dff(d, clk, q, qb);
+  inout d, clk, q, qb;
+  electrical d, clk, q, qb;
+  parameter real vdd = 1.0;
+  parameter real vth = 0.5;
+  parameter integer start = 0 from [0:1];
+  parameter real td = 1e-9 from [0:inf);
+  parameter real tr = 1e-9 from (0:inf);
+  integer state;
+  analog begin
+    @(initial_step)
+      state = start;
+    @(cross(V(clk) - vth, +1))
+      state = V(d) > vth;
+    V(q) <+ transition(state ? vdd : 0.0, td, tr);
+    V(qb) <+ transition(state ? 0.0 : vdd, td, tr);
+  end
+endmodule

@@ -1,0 +1,6 @@
+The clock of p9_va_clock.cir as a PULSE source
+V1 clk 0 PULSE(0 1 0.3u 10n 10n 0.49u 1u)
+R1 clk out 1k
+C1 out 0 100p
+.tran 10n 5u
+.end

@@ -1,0 +1,16 @@
+The small signals of a Verilog-A amplifier that above starts in the operating point
+* features: va va_above va_state res cap vsrc ac
+* golden: v(out) v(off)
+* ngspice: twin, ngspice-47 runs what an event guards at every evaluation
+.hdl "va/latch.va"
+V1 in 0 DC 0.3 AC 1
+V2 sup 0 1.5
+V3 low 0 0.5
+N1 in sup x amp
+N2 in low off amp
+R1 x out 1k
+C1 out 0 1n
+R2 off 0 1k
+.model amp va_latch gain=10 von=1
+.ac dec 5 10k 1meg
+.end

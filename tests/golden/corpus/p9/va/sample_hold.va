@@ -1,0 +1,17 @@
+// A sample and hold: the output is what the input was when clk last rose
+// through vth.
+`include "disciplines.vams"
+module va_sample_hold(in, clk, out);
+  inout in, clk, out;
+  electrical in, clk, out;
+  parameter real vth = 0.5;
+  parameter real tr = 1e-9 from (0:inf);
+  real held;
+  analog begin
+    @(initial_step)
+      held = V(in);
+    @(cross(V(clk) - vth, +1))
+      held = V(in);
+    V(out) <+ transition(held, 0.0, tr);
+  end
+endmodule

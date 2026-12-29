@@ -1,0 +1,10 @@
+A Verilog-A resonator given by implicit equations
+* features: va vsrc res ac_lin ac
+* golden: v(x)
+.hdl "va/resonator.va"
+V1 f 0 AC 1
+N1 f x beam
+R1 x 0 1k
+.model beam va_resonator w=6283185.30718 q=50
+.ac lin 101 0.9meg 1.1meg
+.end

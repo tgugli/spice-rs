@@ -1,0 +1,9 @@
+The amplifiers of p9_va_latch_ac.cir: a B source, and nothing where the supply is low
+V1 in 0 DC 0.3 AC 1
+B1 x 0 V=10*tanh(v(in))
+V2 off 0 0
+R1 x out 1k
+C1 out 0 1n
+R2 off 0 1k
+.ac dec 5 10k 1meg
+.end

@@ -1,0 +1,10 @@
+A Verilog-A transfer function of order eight
+* features: va res vsrc ac
+* golden: v(out)
+.hdl "va/ladder8.va"
+V1 in 0 AC 1
+N1 in out filt
+R1 out 0 1k
+.model filt va_ladder8 w=1e6
+.ac dec 3 10k 1g
+.end

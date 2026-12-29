@@ -1,0 +1,11 @@
+A Verilog-A current that initial_step sets, in a run without an operating point
+* features: va va_state cap res ic_element uic tran
+* golden: v(c)
+* ngspice: twin, ngspice-47 keeps no variables from one time point to the next
+.hdl "va/pump.va"
+C1 c 0 1n IC=0.5
+R1 c 0 1k
+N1 c pm
+.model pm va_pump i0=1m
+.tran 20n 5u uic
+.end

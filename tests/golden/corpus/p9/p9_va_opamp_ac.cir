@@ -1,0 +1,15 @@
+A low-pass filter around an ideal Verilog-A amplifier
+* features: va res cap vsrc ac
+* golden: v(o1) v(out)
+.hdl "va/opamp.va"
+V1 in 0 AC 1
+R1 in m 1k
+R2 m out 4k
+C1 m out 1n
+N1 out 0 m amp
+N2 o1 in x amp
+R3 o1 x 2k
+R4 x 0 1k
+.model amp va_opamp
+.ac dec 5 1k 1meg
+.end

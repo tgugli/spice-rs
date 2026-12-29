@@ -538,3 +538,18 @@ detect = []
 phase = 9
 summary = "slew in Verilog-A models"
 detect = []
+
+[feature.va_cross]
+phase = 9
+summary = "@(cross(...)) in Verilog-A models: what it guards runs once, at a time point just after each crossing"
+detect = []
+
+[feature.va_timer]
+phase = 9
+summary = "@(timer(...)) in Verilog-A models: what it guards runs once, at a time point at each time it is set to"
+detect = []
+
+[feature.va_above]
+phase = 9
+summary = "@(above(...)) in Verilog-A models: cross in one direction, and also in an operating point and a DC sweep"
+detect = []

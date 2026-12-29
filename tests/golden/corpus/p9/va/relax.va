@@ -1,0 +1,20 @@
+// A relaxation oscillator: a current that turns round when the voltage it makes
+// crosses vlow or vhigh. An error in the time of one crossing moves all later ones.
+`include "disciplines.vams"
+module va_relax(c);
+  inout c;
+  electrical c;
+  parameter real i0 = 1e-3;
+  parameter real vlow = 1.0;
+  parameter real vhigh = 2.0;
+  integer dir;
+  analog begin
+    @(initial_step)
+      dir = 1;
+    @(cross(V(c) - vhigh, +1, 1p, 1u))
+      dir = -1;
+    @(cross(V(c) - vlow, -1, 1p, 1u))
+      dir = 1;
+    I(c) <+ -i0 * dir;
+  end
+endmodule

@@ -1,0 +1,6 @@
+The current of p9_va_pump_uic.cir as an I element
+C1 c 0 1n IC=0.5
+R1 c 0 1k
+I1 0 c 2m
+.tran 20n 5u uic
+.end

@@ -1,0 +1,17 @@
+// Counts the crossings of its input in one direction while it is enabled.
+`include "disciplines.vams"
+module va_gated(in, en, out);
+  inout in, en, out;
+  electrical in, en, out;
+  parameter integer dir = 1;
+  parameter real step = 1.0;
+  parameter real tr = 1e-9 from (0:inf);
+  integer count;
+  analog begin
+    @(initial_step)
+      count = 0;
+    @(cross(V(in), dir, 1n, 1m, V(en) > 0.5))
+      count = count + 1;
+    V(out) <+ transition(step * count, 0.0, tr);
+  end
+endmodule

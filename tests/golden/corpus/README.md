@@ -79,7 +79,21 @@ model as spice-rs, so agreeing with it can't show that the compiler was right.
 half of the tolerance. The two `p9_va_sums` netlists are here because the
 compiler's release v24.0.3mob gets them wrong, which this check catches. Where
 a model does what ngspice doesn't support through OSDI (`va_state`,
-`va_delay`, `va_transition`, `va_slew`), the twin's result is the reference.
+`va_delay`, `va_transition`, `va_slew`, `va_cross`, `va_timer`, `va_above`), the
+twin's result is the reference.
+
+The twins of models with events are sources that do what the model must, at
+times worked out by hand from its input. They take from the standard
+(Verilog-AMS 2023, 5.10) that:
+
+- what an event guards runs once for each event, at a time point just after a
+  crossing, where the input has crossed; and at the time that a `timer` is set to,
+  `timer(0, period)` at 0 included;
+- `cross` never happens in an operating point or a DC sweep, nor for an input
+  that starts beyond its threshold. `above` does, in the solution itself, so a
+  transient run and the small signals start from what it set;
+- in a DC sweep, `initial_step` holds at the first point only, and `above` happens
+  at the first point past a rise.
 
 What the simulator can't do as the model says is an error
 (`tests/acceptance/tests/verilog_a.rs`).

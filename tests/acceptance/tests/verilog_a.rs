@@ -80,19 +80,88 @@ fn the_test_circuit_itself_runs() {
 }
 
 /// The compiler only warns that nothing schedules these events, and runs what
-/// they guard at every evaluation.
+/// they guard at every evaluation. So each is refused until it is built.
 #[test]
-fn analog_events_are_refused() {
+fn analog_events_are_refused_until_built() {
+    for (feature, name, event) in [
+        ("va_cross", "cross", "cross(V(p, n) - 0.5, 1)"),
+        ("va_above", "above", "above(V(p, n) - 0.5)"),
+        ("va_timer", "timer", "timer(1u, 1u)"),
+        ("", "absdelta", "absdelta(V(p, n), 0.1)"),
+    ] {
+        if !has(feature) {
+            let body = format!(
+                "real x;\nanalog begin @({event}) x = V(p, n);\n\
+                 I(p, n) <+ 1m * x; end"
+            );
+            refuses(name, &body, CIRCUIT, &[name]);
+        }
+    }
+}
+
+/// An event has to be watched all the time, so the language doesn't allow one
+/// where a condition decides whether it is, or how often.
+#[test]
+fn events_under_a_condition_are_refused() {
     for (name, event) in [
         ("cross", "cross(V(p, n) - 0.5, 1)"),
         ("above", "above(V(p, n) - 0.5)"),
         ("timer", "timer(1u, 1u)"),
     ] {
-        let body = format!(
-            "real x;\nanalog begin @({event}) x = V(p, n);\n\
-             I(p, n) <+ 1m * x; end"
-        );
-        refuses(name, &body, CIRCUIT, &[name]);
+        for around in ["if (V(p, n) > 0.1)", "while (x < 1.0)"] {
+            let body = format!(
+                "real x;\nanalog begin x = 0; {around} @({event}) x = 2;\n\
+                 I(p, n) <+ 1m * x; end"
+            );
+            refuses(&format!("{name}, {around}"), &body, CIRCUIT, &[name]);
+        }
+    }
+}
+
+/// A module that can't be simulated is no reason to refuse another in its file.
+#[test]
+fn a_file_can_have_modules_that_are_refused() {
+    let other = "\nendmodule\nmodule other(p); inout p; electrical p;\n\
+                 analog I(p) <+ ac_stim(\"ac\", 1.0);";
+    if has("va") {
+        run(&format!("{RESISTOR}{other}"), CIRCUIT).unwrap();
+    }
+}
+
+/// The language checks a parameter's range where it is given, not its default.
+#[test]
+fn a_default_can_be_out_of_its_range() {
+    let body = RESISTOR.replace("r = 1e3", "r = 0");
+    let given = CIRCUIT.replace("mm m\n", "mm m r=1k\n");
+    if has("va") {
+        run(&body, &given).unwrap();
+    }
+    let given = CIRCUIT.replace("mm m\n", "mm m r=0\n");
+    refuses("range", &body, &given, &["parameter r", "range"]);
+}
+
+/// An array's elements keep their values from one time point to the next, as
+/// other variables do. The compiler makes them 0 without a message.
+#[test]
+fn a_kept_array_is_kept_or_refused() {
+    if !has("va_state") {
+        return;
+    }
+    let body = "real most[0:1];\nanalog begin @(initial_step) most[1] = 0;\n\
+                if (V(p, n) > most[1]) most[1] = V(p, n);\n\
+                I(p, n) <+ -1m * most[1]; end";
+    let cards = "V1 a 0 PWL(0 0 1m 1 2m 0)\nR1 a b 1\nN1 b 0 mm\n.hdl \"m.va\"\n\
+                 .model mm m\n.tran 10u 2m";
+    match run(body, cards) {
+        Err(e) => assert!(e.contains("most") && e.contains("keep"), "{e}"),
+        Ok(r) => {
+            let [AnalysisResult::Tran(r)] = &r[..] else {
+                panic!("not a transient");
+            };
+            // The most is 1 V but for the current's own drop across R1.
+            let last = r.voltages["b"].last().unwrap();
+            assert!((last - 1e-3).abs() < 1e-5, "{last}");
+        }
     }
 }
 
@@ -137,6 +206,8 @@ fn noise_is_right_or_refused() {
         ("I(p, n) <+ absdelay(x, 1n);", 1.0),
         // One source in two branches: V(i) is x too.
         ("I(i) <+ V(i) - x; I(p, n) <+ V(i) + x;", 4.0),
+        // In the equation of an indirect assignment.
+        ("V(i): V(i) == x; I(p, n) <+ V(i);", 1.0),
     ] {
         let body = format!(
             "electrical i;\nreal x;\n\

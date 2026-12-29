@@ -1,0 +1,15 @@
+// A relay: its conductance jumps when the control crosses vth, either way.
+`include "disciplines.vams"
+module va_relay(p, n, cp, cn);
+  inout p, n, cp, cn;
+  electrical p, n, cp, cn;
+  parameter real vth = 0.5;
+  parameter real gon = 1e-2 from (0:inf);
+  parameter real goff = 1e-9 from (0:inf);
+  integer closed;
+  analog begin
+    @(initial_step or cross(V(cp, cn) - vth, 0))
+      closed = V(cp, cn) > vth;
+    I(p, n) <+ (closed ? gon : goff) * V(p, n);
+  end
+endmodule

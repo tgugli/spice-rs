@@ -1,0 +1,11 @@
+A Verilog-A clock from a periodic timer drives an RC
+* features: va va_timer va_state va_transition res cap tran
+* golden: v(clk) v(out)
+* ngspice: twin, ngspice-47 runs what an event guards at every evaluation
+.hdl "va/clock.va"
+N1 clk ck
+R1 clk out 1k
+C1 out 0 100p
+.model ck va_clock start=0.3u half=0.5u tr=10n
+.tran 10n 5u
+.end

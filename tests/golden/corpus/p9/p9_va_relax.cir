@@ -1,0 +1,10 @@
+A Verilog-A relaxation oscillator with a capacitor
+* features: va va_cross va_state cap tran ic_element uic
+* golden: v(c)
+* ngspice: twin, ngspice-47 runs what an event guards at every evaluation
+.hdl "va/relax.va"
+C1 c 0 1n IC=0
+N1 c osc
+.model osc va_relax i0=1m vlow=1 vhigh=2
+.tran 20n 20u uic
+.end

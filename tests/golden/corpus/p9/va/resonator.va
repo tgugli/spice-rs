@@ -1,0 +1,12 @@
+// A mass on a spring, as two equations for its position and its speed.
+`include "disciplines.vams"
+module va_resonator(f, x);
+  inout f, x;
+  electrical f, x, v;
+  parameter real w = 1.0 from (0:inf);
+  parameter real q = 1.0 from (0:inf);
+  analog begin
+    V(x): ddt(V(x)) == w * V(v);
+    V(v): ddt(V(v)) == w * (V(f) - V(x) - V(v) / q);
+  end
+endmodule

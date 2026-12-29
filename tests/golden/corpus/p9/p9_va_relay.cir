@@ -1,0 +1,13 @@
+A Verilog-A relay charges and discharges a capacitor
+* features: va va_cross va_state res cap vsrc src_sin tran
+* golden: v(out)
+* ngspice: twin, ngspice-47 runs what an event guards at every evaluation
+.hdl "va/relay.va"
+V1 in 0 1
+V2 c 0 SIN(0 1 200k)
+N1 in out c 0 sw
+R1 out 0 1k
+C1 out 0 1n
+.model sw va_relay vth=0.5 gon=10m goff=1n
+.tran 20n 15u
+.end
