@@ -208,8 +208,10 @@ fn from_initial_conditions(
     }
     let mut eval = vec![0.0; c.eval_len];
     for (d, slot, states) in c.nonlinear() {
-        d.uic_start(&x, &hist[states.clone()], &mut eval[slot.clone()]);
-        d.accept(&eval[slot], &mut hist[states]);
+        let eval = &mut eval[slot];
+        d.uic_start(&x, &hist[states.clone()], eval);
+        d.accept(eval, &mut hist[states.clone()]);
+        d.uic_started(&hist[states], eval);
     }
     let (x, eval, logs) = release(c, options, tran, h_max, hist, &x, &eval)?;
     Ok(Start {

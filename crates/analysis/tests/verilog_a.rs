@@ -152,6 +152,26 @@ fn a_sweep_remembers() {
     );
 }
 
+/// `initial_step` holds at the first point of a sweep only, so a count that it
+/// clears goes on from there.
+#[test]
+fn the_first_step_of_a_sweep_is_its_first_point() {
+    let source = "module counter(i, o); inout i, o; electrical i, o; integer n; real last;\n\
+                  analog begin @(initial_step) n = 0;\n\
+                  if (last < 0.5 && V(i) >= 0.5) n = n + 1;\n\
+                  last = V(i); V(o) <+ n; end endmodule";
+    let cards = "V1 a 0 0\nB1 i 0 V=abs(v(a))\nN1 i o cm\nR1 o 0 1k\n.model cm counter\n";
+    let r = dc(
+        "sweep_first",
+        source,
+        &format!("{cards}.dc V1 -1.5 1.5 0.375"),
+    );
+    assert_eq!(
+        r.voltages["o"],
+        [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0]
+    );
+}
+
 #[test]
 fn a_model_can_bound_the_steps() {
     let source = "module res(p, n); inout p, n; electrical p, n;\n\
@@ -171,6 +191,12 @@ fn a_start_without_an_operating_point() {
     let cards = "V1 i 0 1\nN1 i o im\nR1 o 0 1meg\n.model im int\n.tran 10n 1u uic";
     let w = tran("uic", source, cards, Engine::Checked);
     near(at(&w, "o", 0.5e-6), 0.75, 1e-5);
+    // What the first step sets is there too.
+    let source = "module pump(c); inout c; electrical c; integer dir;\n\
+                  analog begin @(initial_step) dir = 2; I(c) <+ -1m * dir; end endmodule";
+    let cards = "C1 c 0 1n IC=0.5\nN1 c pm\n.model pm pump\n.tran 10n 1u uic";
+    let w = tran("uic_first", source, cards, Engine::Checked);
+    near(at(&w, "c", 0.5e-6), 1.5, 1e-5);
 }
 
 const COMPARATOR: &str = "module cmp(i, o); inout i, o; electrical i, o;\n\

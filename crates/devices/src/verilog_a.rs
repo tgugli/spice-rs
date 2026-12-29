@@ -1059,6 +1059,13 @@ impl Nonlinear for VerilogADevice {
         self.start_from(x, &self.first_kept.borrow().clone(), eval);
     }
 
+    fn uic_started(&self, hist: &[History], eval: &mut [f64]) {
+        let kept = &mut eval[self.nodes.len() + self.limits..];
+        for (v, h) in kept.iter_mut().zip(&hist[self.charges.len()..]) {
+            *v = h.y;
+        }
+    }
+
     fn limit(&self, x: &[f64], eval: &mut [f64]) -> bool {
         let new = self.unknowns_at(x);
         let n = new.len();
@@ -1183,11 +1190,13 @@ impl Nonlinear for VerilogADevice {
         });
     }
 
-    fn resume(&self, eval: &mut [f64]) {
+    fn resume(&self, eval: &mut [f64], first: bool) {
         if self.kept == 0 {
             return;
         }
         let (x, _, kept) = self.parts(eval);
+        // As it was evaluated there: `initial_step` holds at the first point only.
+        self.resumed.set(!first);
         let new = self.at(Analysis::Dc, x, None, kept, |e| e.kept.clone());
         self.resumed.set(true);
         *self.seen.borrow_mut() = [None, None];

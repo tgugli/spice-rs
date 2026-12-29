@@ -746,6 +746,11 @@ pub trait Nonlinear {
         self.eval_from(x, hist, eval);
     }
 
+    /// With `uic`, once [`Nonlinear::accept`] has recorded the start in `hist`:
+    /// have the evaluation points `eval`, from [`Nonlinear::uic_start`], go on
+    /// from it. For a device whose points hold what it remembers.
+    fn uic_started(&self, _hist: &[History], _eval: &mut [f64]) {}
+
     /// Set the next evaluation points from the new iterate `x`, starting
     /// from the previous ones in `eval` and limiting the step as the device
     /// requires (SPICE's `pnjlim` and the like). Returns whether any point
@@ -845,9 +850,10 @@ pub trait Nonlinear {
 
     /// Before the next point of a DC sweep is solved, whose circuit this device is
     /// of: continue from the last one, where the same device converged at the
-    /// evaluation points `eval`, and make those the ones to start from. For a
-    /// device that remembers more than its evaluation points say.
-    fn resume(&self, _eval: &mut [f64]) {}
+    /// evaluation points `eval`, and make those the ones to start from. `first` is
+    /// whether that was the sweep's first point. For a device that remembers more
+    /// than its evaluation points say.
+    fn resume(&self, _eval: &mut [f64], _first: bool) {}
 
     /// Called once for each solution that stands (an operating point, a point of
     /// a DC sweep, the start and every accepted step of a transient), at the
