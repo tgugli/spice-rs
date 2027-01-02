@@ -1,0 +1,16 @@
+// A large capacitor that a switch connects to a source.
+`include "disciplines.vams"
+module va_hold_cap(in, out, ctl);
+  inout in, out, ctl;
+  electrical in, out, ctl;
+  parameter real c = 1e-6 from (0:inf);
+  parameter real gon = 1.0 from (0:inf);
+  analog begin
+    if (V(ctl) > 0.5)
+      I(in, out) <+ gon * V(in, out);
+    else
+      I(in, out) <+ 1e-12 * V(in, out);
+    I(out) <+ c * ddt(V(out));
+    I(out) <+ 1e-9 * V(out);
+  end
+endmodule

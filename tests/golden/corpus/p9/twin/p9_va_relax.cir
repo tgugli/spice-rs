@@ -1,0 +1,4 @@
+The triangles of p9_va_relax.cir: 1 mA into 1 nF is 1 V/us
+V1 c 0 PWL(0 0 2u 2 3u 1 4u 2 5u 1 6u 2 7u 1 8u 2 9u 1 10u 2 11u 1 12u 2 13u 1 14u 2 15u 1 16u 2 17u 1 18u 2 19u 1 20u 2 21u 1)
+.tran 20n 20u
+.end

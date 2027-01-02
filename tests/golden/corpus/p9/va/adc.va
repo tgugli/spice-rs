@@ -1,0 +1,27 @@
+// A clocked analog-to-digital converter with three output bits, bit 0 first.
+`include "disciplines.vams"
+module va_adc(in, clk, out);
+  inout in, clk;
+  inout [0:2] out;
+  electrical in, clk;
+  electrical [0:2] out;
+  parameter real full = 1.0 from (0:inf);
+  parameter real vdd = 1.0;
+  parameter real vth = 0.5;
+  parameter real tr = 1e-9 from (0:inf);
+  integer code;
+  genvar i;
+  analog begin
+    @(initial_step)
+      code = 0;
+    @(cross(V(clk) - vth, +1)) begin
+      code = floor(8.0 * V(in) / full);
+      if (code > 7)
+        code = 7;
+      if (code < 0)
+        code = 0;
+    end
+    for (i = 0; i < 3; i = i + 1)
+      V(out[i]) <+ transition((code >> i) & 1 ? vdd : 0.0, 0.0, tr);
+  end
+endmodule

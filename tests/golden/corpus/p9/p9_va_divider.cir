@@ -1,0 +1,11 @@
+A Verilog-A frequency divider by three, driven by a sine
+* features: va va_cross va_state va_transition res vsrc src_sin tran
+* golden: v(out)
+* ngspice: twin, ngspice-47 runs what an event guards at every evaluation
+.hdl "va/divider.va"
+V1 in 0 SIN(0 1 1meg)
+N1 in out div
+R1 out 0 1k
+.model div va_divider n=3 vth=0.3 tr=50n
+.tran 10n 11u
+.end

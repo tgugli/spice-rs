@@ -1,0 +1,13 @@
+// A sine voltage source out of $abstime, which asks for enough time steps.
+`include "constants.vams"
+`include "disciplines.vams"
+module va_sine(p, n);
+  inout p, n;
+  electrical p, n;
+  parameter real ampl = 1.0;
+  parameter real freq = 1e3 from (0:inf);
+  analog begin
+    V(p, n) <+ ampl * sin(2.0 * `M_PI * freq * $abstime);
+    $bound_step(1.0 / (200.0 * freq));
+  end
+endmodule

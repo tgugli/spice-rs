@@ -1,0 +1,16 @@
+// A NAND gate that looks at its inputs only when one of them crosses vth.
+`include "disciplines.vams"
+module va_nand(a, b, y);
+  inout a, b, y;
+  electrical a, b, y;
+  parameter real vdd = 1.0;
+  parameter real vth = 0.5;
+  parameter real td = 1e-9 from [0:inf);
+  parameter real tr = 1e-9 from (0:inf);
+  integer high;
+  analog begin
+    @(initial_step or cross(V(a) - vth) or cross(V(b) - vth))
+      high = !(V(a) > vth && V(b) > vth);
+    V(y) <+ transition(high ? vdd : 0.0, td, tr, tr);
+  end
+endmodule

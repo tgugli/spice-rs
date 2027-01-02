@@ -1,0 +1,22 @@
+// A phase and frequency detector with a charge pump: a rising ref turns its
+// current towards out, a rising fb away from it.
+`include "disciplines.vams"
+module va_pfd(ref, fb, out);
+  inout ref, fb, out;
+  electrical ref, fb, out;
+  parameter real iout = 1e-4;
+  parameter real vth = 0.5;
+  parameter real tr = 1e-9 from (0:inf);
+  integer state;
+  analog begin
+    @(initial_step)
+      state = 0;
+    @(cross(V(ref) - vth, +1))
+      if (state < 1)
+        state = state + 1;
+    @(cross(V(fb) - vth, +1))
+      if (state > -1)
+        state = state - 1;
+    I(out) <+ -iout * transition(state, 0.0, tr);
+  end
+endmodule

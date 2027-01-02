@@ -18,6 +18,8 @@ them, so the corpus carries this repository's license.
   features. `p1/inc/` holds files the phase 1 netlists include.
 - `p<N>/<name>.ngspice.csv`, `p<N>/<name>.xyce.csv`: each simulator's
   result for that netlist.
+- `p9/va/*.va`: the Verilog-A models of phase 9, and `p9/twin/<name>.cir`:
+  each of its circuits without them (see below).
 - `xcheck.csv`: for each netlist, whether the two references agree within
   `tests/acceptance/tolerances.toml`, and if not, by how much and where.
 - `VERSIONS`: the simulator versions and options the references came from.
@@ -42,9 +44,63 @@ Comment lines after the title carry directives:
   `off` and settles at the latch's metastable point). Only `v(c1)` is
   compared there, which tells the latch's two states apart: Xyce's older
   physical constants move `v(c2)`, 73 mV, by 3e-5 relative.
+- `* ngspice: twin, <reason>`: for a netlist with Verilog-A models that
+  ngspice can't simulate; its reference comes from its twin.
 
 A netlist has exactly one main analysis (`.op`, `.dc`, `.tran`, `.ac`,
 `.noise`, `.tf`, `.sens` or `.pz`), plus any `.meas` and `.four` cards.
+
+## Verilog-A models
+
+A phase 9 netlist names the Verilog-A files it uses, instantiates their
+modules as `N` elements and names a module where `.model` has a type:
+
+```
+.hdl "va/diode.va"
+N1 a c dm
+.model dm va_diode is=1e-14 rs=5
+```
+
+- `.hdl "file"` is HSPICE's card. The file is found as an `.include`'s is.
+  ngspice has no such card, so `generate.py` compiles the file and loads it
+  with ngspice's `pre_osdi`.
+- `N<name> nodes... model [parameter=value ...]` and `.model name module
+  [parameter=value ...]` are ngspice's. As there, an instance line can set the
+  parameters the module declares with `(* type = "instance" *)`, and the
+  model can set any. The module's name and its parameters' are matched
+  without regard to case. (ngspice-47 silently drops the first parameter of
+  `module(a=1 b=2)` for such a model. The netlists here have no parentheses;
+  the simulator must read both.)
+
+Each of these netlists has a **twin**, `p9/twin/<name>.cir`: the same circuit
+out of elements that ngspice has built in. ngspice loads the same compiled
+model as spice-rs, so agreeing with it can't show that the compiler was right.
+`generate.py` runs both and rejects the netlist if they differ by more than
+half of the tolerance. Where a model does what ngspice doesn't support through
+OSDI (`va_state`, `va_delay`, `va_transition`, `va_slew`, `va_cross`, `va_timer`,
+`va_above`), the twin's result is the reference.
+
+The compiler's release v24.0.3mob makes other values of some sums, without a
+message: see `p9/va/sums.va`. The two netlists with them, `p9_va_sums_ac` and
+`p9_va_sums_dc`, have their twins' results as references too, and wait under
+`va_sums` for a release that gets them right. Then, take out their `* ngspice:`
+lines, and change the release in `generate.py` and in CI.
+
+The twins of models with events are sources that do what the model must, at
+times worked out by hand from its input. They take from the standard
+(Verilog-AMS 2023, 5.10) that:
+
+- what an event guards runs once for each event, at a time point just after a
+  crossing, where the input has crossed; and at the time that a `timer` is set to,
+  `timer(0, period)` at 0 included;
+- `cross` never happens in an operating point or a DC sweep, nor for an input
+  that starts beyond its threshold. `above` does, in the solution itself, so a
+  transient run and the small signals start from what it set;
+- in a DC sweep, `initial_step` holds at the first point only, and `above` happens
+  at the first point past a rise.
+
+What the simulator can't do as the model says is an error
+(`tests/acceptance/tests/verilog_a.rs`).
 
 ## Reference files
 
@@ -93,7 +149,9 @@ tests/golden/corpus/generate.py [--no-xyce] [name ...]
 
 needs ngspice-47 on `PATH`, the version `../generate.sh` requires (it refuses
 any other; `../build-ngspice.sh` builds it), and uses Xyce if `Xyce` is on `PATH` or `XYCE`
-names it. For each netlist it:
+names it. Netlists with Verilog-A models also need the
+release of OpenVAF-Reloaded that `generate.py` names, as `openvaf-r` on `PATH` or
+named by `OPENVAF`. For each netlist it:
 
 1. runs ngspice with tighter options than its defaults (see `VERSIONS`),
    the netlist otherwise unchanged, and records the `* golden:` vectors;
@@ -111,7 +169,9 @@ names it. For each netlist it:
    `* xyce: skip` or the analysis is one this script doesn't read from Xyce
    (`.tf`, `.sens`, `.pz`, `.four`). A netlist that says `* ngspice: skip`
    skips steps 1 to 3 and gets a Xyce reference only;
-5. rewrites `xcheck.csv` from every pair of references.
+5. for a netlist with Verilog-A models, compares ngspice's result with its
+   twin's;
+6. rewrites `xcheck.csv` from every pair of references.
 
 Never edit a reference by hand: change the netlist and regenerate it. CI
 fails a PR that changes anything here until the owner adds the

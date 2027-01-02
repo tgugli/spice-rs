@@ -1,0 +1,10 @@
+// A second-order low-pass filter: 1 / (1 + a1 s + a2 s^2).
+`include "disciplines.vams"
+module va_filter(in, out);
+  inout in, out;
+  electrical in, out;
+  parameter real a1 = 1e-6;
+  parameter real a2 = 1e-12;
+  analog
+    V(out) <+ laplace_nd(V(in), '{1.0}, '{1.0, a1, a2});
+endmodule

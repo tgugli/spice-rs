@@ -1,0 +1,21 @@
+// Measures the time between rising crossings, in volts per second.
+`include "disciplines.vams"
+module va_period(in, out);
+  inout in, out;
+  electrical in, out;
+  parameter real gain = 1e6;
+  parameter real tr = 1e-9 from (0:inf);
+  real last, period;
+  analog begin
+    @(initial_step) begin
+      last = -1.0;
+      period = 0.0;
+    end
+    @(cross(V(in), +1)) begin
+      if (last >= 0.0)
+        period = $abstime - last;
+      last = $abstime;
+    end
+    V(out) <+ transition(gain * period, 0.0, tr);
+  end
+endmodule

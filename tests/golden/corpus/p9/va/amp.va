@@ -1,0 +1,14 @@
+// A saturating amplifier with a voltage output and an input resistance.
+`include "disciplines.vams"
+module va_amp(in, out, ref);
+  inout in, out, ref;
+  electrical in, out, ref;
+  parameter real gain = 10.0;
+  parameter real vmax = 2.0 from (0:inf);
+  parameter real rin = 1e6 from (0:inf);
+  parameter real rout = 100.0 from [0:inf);
+  analog begin
+    I(in, ref) <+ V(in, ref) / rin;
+    V(out, ref) <+ vmax * tanh(gain * V(in, ref) / vmax) + rout * I(out, ref);
+  end
+endmodule

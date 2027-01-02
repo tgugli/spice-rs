@@ -1,0 +1,9 @@
+The electrical and thermal equations of p9_va_thermal.cir as B sources
+I1 0 a PULSE(1m 20m 10u 1u 1u 1 2)
+B1 a 0 I=v(a)/(100*(1+5m*v(t)))
+B2 0 t I=v(a)*v(a)/(100*(1+5m*v(t)))
+Rth t 0 500
+Cth t 0 0.1u
+Rt t 0 1meg
+.tran 2u 500u
+.end

@@ -1,0 +1,25 @@
+// Eight zeros and eight poles an octave apart, each pole at twice its zero.
+`include "disciplines.vams"
+module va_ladder8(in, out);
+  inout in, out;
+  electrical in, out;
+  parameter real w = 1e6 from (0:inf);
+  analog
+    V(out) <+ laplace_zp(V(in),
+      '{-w * 1.0, 0.0,
+        -w * 2.0, 0.0,
+        -w * 4.0, 0.0,
+        -w * 8.0, 0.0,
+        -w * 16.0, 0.0,
+        -w * 32.0, 0.0,
+        -w * 64.0, 0.0,
+        -w * 128.0, 0.0},
+      '{-w * 2.0, 0.0,
+        -w * 4.0, 0.0,
+        -w * 8.0, 0.0,
+        -w * 16.0, 0.0,
+        -w * 32.0, 0.0,
+        -w * 64.0, 0.0,
+        -w * 128.0, 0.0,
+        -w * 256.0, 0.0});
+endmodule

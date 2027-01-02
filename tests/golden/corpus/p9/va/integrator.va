@@ -1,0 +1,10 @@
+// The integral over time of the input, from an initial value.
+`include "disciplines.vams"
+module va_integrator(in, out);
+  inout in, out;
+  electrical in, out;
+  parameter real gain = 1.0;
+  parameter real start = 0.0;
+  analog
+    V(out) <+ idt(gain * V(in), start);
+endmodule

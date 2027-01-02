@@ -1,0 +1,10 @@
+A Verilog-A oscillator whose timer sets its own next time
+* features: va va_timer va_state va_transition res tran
+* golden: v(out)
+* ngspice: twin, ngspice-47 runs what an event guards at every evaluation
+.hdl "va/chirp.va"
+N1 out osc
+R1 out 0 1k
+.model osc va_chirp first=0.2u growth=1.25 tr=10n
+.tran 10n 5u
+.end

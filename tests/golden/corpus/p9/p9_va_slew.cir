@@ -1,0 +1,12 @@
+A Verilog-A follower with a limited slew rate
+* features: va va_slew res cap vsrc src_pwl tran
+* golden: v(sl) v(out)
+* ngspice: twin, ngspice-47 passes the input of slew straight through
+.hdl "va/slew.va"
+V1 in 0 PWL(0 0 1u 0 1.1u 1 6u 1 6.1u 0)
+N1 in sl fol
+R1 sl out 1k
+C1 out 0 100p
+.model fol va_slew up=1e6 down=0.5e6
+.tran 0.05u 10u
+.end

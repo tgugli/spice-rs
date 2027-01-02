@@ -1,0 +1,12 @@
+A Verilog-A comparator with a delayed transition
+* features: va va_transition res cap vsrc src_pwl tran
+* golden: v(cmp) v(out)
+* ngspice: twin, ngspice-47 passes the input of transition straight through
+.hdl "va/comparator.va"
+V1 in 0 PWL(0 0 10n 1 30n 1 40n 0)
+N1 in cmp cm
+R1 cmp out 1k
+C1 out 0 1p
+.model cm va_comparator vth=0.5 vhigh=2 td=1n tr=2n tf=4n
+.tran 0.2n 60n
+.end

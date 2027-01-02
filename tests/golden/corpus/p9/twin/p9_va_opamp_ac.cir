@@ -1,0 +1,11 @@
+The amplifiers of p9_va_opamp_ac.cir as E elements with a gain of 1e9
+V1 in 0 AC 1
+R1 in m 1k
+R2 m out 4k
+C1 m out 1n
+E1 out 0 0 m 1e9
+E2 o1 0 in x 1e9
+R3 o1 x 2k
+R4 x 0 1k
+.ac dec 5 1k 1meg
+.end

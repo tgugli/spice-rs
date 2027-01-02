@@ -1,0 +1,7 @@
+The gate of p9_va_nand.cir as a PWL source: a crosses at 11, 31, 51 and 71 ns, b at 21 and 61 ns
+V1 y 0 PWL(0 1 2.2e-08 1 2.3e-08 0 3.2e-08 0 3.3e-08 1 5.2e-08 1 5.3e-08 0 6.2e-08 0
++ 6.3e-08 1)
+R1 y out 1k
+C1 out 0 1p
+.tran 0.2n 80n
+.end

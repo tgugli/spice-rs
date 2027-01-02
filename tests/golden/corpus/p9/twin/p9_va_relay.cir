@@ -1,0 +1,9 @@
+The relay of p9_va_relay.cir as an S element, closed for the third of each period where the sine is above 0.5
+V1 in 0 1
+V2 c 0 PULSE(0 1 4.16666166667e-07 1p 1p 1.66666566667e-06 5u)
+S1 in out c 0 sw
+R1 out 0 1k
+C1 out 0 1n
+.model sw SW(VT=0.5 VH=0 RON=100 ROFF=1g)
+.tran 20n 15u
+.end

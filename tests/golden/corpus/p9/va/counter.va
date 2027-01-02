@@ -1,0 +1,18 @@
+// Counts how often the input is found above vth after it was below. initial_step
+// holds only at the first point of a sweep, so the count goes on.
+`include "disciplines.vams"
+module va_counter(in, out);
+  inout in, out;
+  electrical in, out;
+  parameter real vth = 0.5;
+  integer n;
+  real last;
+  analog begin
+    @(initial_step)
+      n = 0;
+    if (last < vth && V(in) >= vth)
+      n = n + 1;
+    last = V(in);
+    V(out) <+ n;
+  end
+endmodule

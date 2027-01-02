@@ -1,0 +1,21 @@
+// Sums that OpenVAF v24.0.3mob compiles to other values without a message.
+`include "disciplines.vams"
+// g + g V as a sum times a factor: g at 0 V and 2 g at 1 V.
+module va_scaled_sum(p, n);
+  inout p, n;
+  electrical p, n;
+  parameter real g = 1e-3;
+  analog
+    I(p, n) <+ g * ((2.0 + 2.0 * V(p, n)) * 0.5);
+endmodule
+// Three capacitors of c in parallel, as one ddt() value used three times.
+module va_triple_cap(p, n);
+  inout p, n;
+  electrical p, n;
+  parameter real c = 1e-9;
+  real t;
+  analog begin
+    t = ddt(c * V(p, n));
+    I(p, n) <+ t + t + t;
+  end
+endmodule

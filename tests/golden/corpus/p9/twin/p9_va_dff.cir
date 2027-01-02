@@ -1,0 +1,9 @@
+The flip-flop of p9_va_dff.cir as PWL sources: the clock rises through 0.5 V at 5.5 ns and every 20 ns
+V1 q 0 PWL(0 1 7.5e-09 1 8.5e-09 0 2.75e-08 0 2.85e-08 1 6.75e-08 1 6.85e-08 0 8.75e-08
++ 0 8.85e-08 1)
+V2 qb 0 PWL(0 0 7.5e-09 0 8.5e-09 1 2.75e-08 1 2.85e-08 0 6.75e-08 0 6.85e-08 1 8.75e-08
++ 1 8.85e-08 0)
+R1 q 0 1k
+R2 qb 0 1k
+.tran 0.2n 100n
+.end

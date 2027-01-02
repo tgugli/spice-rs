@@ -1,0 +1,14 @@
+A clocked Verilog-A converter with three bits samples a ramp
+* features: va va_cross va_state va_transition res vsrc src_pulse src_pwl tran
+* golden: v(b2) v(b1) v(b0)
+* ngspice: twin, ngspice-47 runs what an event guards at every evaluation
+.hdl "va/adc.va"
+V1 in 0 PWL(0 -0.1 1u 1.1)
+V2 clk 0 PULSE(0 1 20n 1n 1n 40n 100n)
+N1 in clk b0 b1 b2 conv
+R2 b2 0 1k
+R1 b1 0 1k
+R0 b0 0 1k
+.model conv va_adc tr=5n
+.tran 2n 1u
+.end

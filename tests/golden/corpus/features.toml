@@ -54,6 +54,10 @@ summary = ".tf, .noise, .sens and .pz."
 title = "Advanced models and distributed elements"
 summary = "MOS levels 2 and 3, BSIM3, BSIM4, JFET level 2, the semiconductor R and C models, lossless (T) and lossy (O) transmission lines and the distributed RC line (U)."
 
+[phase.9]
+title = "Verilog-A models"
+summary = "Models written in Verilog-A, compiled by OpenVAF-Reloaded and loaded through its OSDI interface: .hdl, the N element and .model with a module's name."
+
 # ---------------------------------------------------------- phase 0: baseline
 
 [feature.res]
@@ -496,3 +500,61 @@ detect = ['^o\S*\s', '^\.model\s+\S+\s+ltra\b']
 phase = 8
 summary = "U: uniform distributed RC line"
 detect = ['^u\S*\s', '^\.model\s+\S+\s+urc\b']
+
+# -------------------------------------------------- phase 9: Verilog-A models
+# What the netlist's text doesn't show is what the models in p9/va/ use.
+
+[feature.va]
+phase = 9
+summary = ".hdl, N elements and .model with a Verilog-A module's name: currents, voltages and charges in .op, .dc, .ac and .tran, $limit, internal nodes, thermal nodes, switch branches, submodules, idt and laplace_nd"
+detect = ['^\.hdl\b', '^n\S*\s']
+
+[feature.va_time]
+phase = 9
+summary = "Verilog-A models that depend on $abstime, and $bound_step"
+detect = []
+
+[feature.va_noise]
+phase = 9
+summary = "white_noise and flicker_noise in Verilog-A models under .noise"
+detect = []
+
+[feature.va_state]
+phase = 9
+summary = "Verilog-A variables that keep their value from one time point to the next, and initial_step"
+detect = []
+
+[feature.va_delay]
+phase = 9
+summary = "absdelay in Verilog-A models"
+detect = []
+
+[feature.va_transition]
+phase = 9
+summary = "transition in Verilog-A models"
+detect = []
+
+[feature.va_slew]
+phase = 9
+summary = "slew in Verilog-A models"
+detect = []
+
+[feature.va_cross]
+phase = 9
+summary = "@(cross(...)) in Verilog-A models: what it guards runs once, at a time point just after each crossing"
+detect = []
+
+[feature.va_timer]
+phase = 9
+summary = "@(timer(...)) in Verilog-A models: what it guards runs once, at a time point at each time it is set to"
+detect = []
+
+[feature.va_above]
+phase = 9
+summary = "@(above(...)) in Verilog-A models: cross in one direction, and also in an operating point and a DC sweep"
+detect = []
+
+[feature.va_sums]
+phase = 9
+summary = "Two kinds of sums that the compiler's release v24.0.3mob gets wrong without a message. Enable it with the first release that gets them right"
+detect = []

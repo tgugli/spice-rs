@@ -1,0 +1,10 @@
+The switch of p9_va_switch_dc.cir as an S element, all but ideal
+V1 in 0 5
+Vc c 0 0
+R1 in a 1k
+S1 a b c 0 sw
+R2 b 0 1k
+R3 a 0 10k
+.model sw SW(VT=0.45 VH=0 RON=1u ROFF=1e15)
+.dc Vc 0 1 0.1
+.end

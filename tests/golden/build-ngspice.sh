@@ -24,8 +24,9 @@ tar xzf "$work/ngspice.tar.gz" -C "$work"
 mkdir "$work/build"
 cd "$work/build"
 # XSPICE stays on: ngspice-47 doesn't build without it.
+# OSDI is what loads the corpus's Verilog-A models.
 "$work/ngspice-$VERSION/configure" --prefix="$prefix" --with-x=no --enable-xspice \
-  --disable-debug --with-readline=no --enable-osdi=no >configure.log
+  --disable-debug --with-readline=no --enable-osdi=yes >configure.log
 make -j"$(nproc)" >make.log
 make install >install.log
 "$prefix/bin/ngspice" -v | grep -m1 "ngspice-$VERSION"

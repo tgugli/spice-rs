@@ -1,0 +1,16 @@
+// An amplifier that starts for good when its supply rises above von.
+`include "disciplines.vams"
+module va_latch(in, sup, out);
+  inout in, sup, out;
+  electrical in, sup, out;
+  parameter real gain = 10.0;
+  parameter real von = 1.0;
+  integer on;
+  analog begin
+    @(initial_step)
+      on = 0;
+    @(above(V(sup) - von))
+      on = 1;
+    V(out) <+ on ? gain * tanh(V(in)) : 0.0;
+  end
+endmodule

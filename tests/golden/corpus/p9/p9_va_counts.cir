@@ -1,0 +1,12 @@
+A Verilog-A counter with above and one with cross, from an input that starts high
+* features: va va_above va_cross va_state va_transition res vsrc src_pwl tran
+* golden: v(a) v(c)
+* ngspice: twin, ngspice-47 runs what an event guards at every evaluation
+.hdl "va/counts.va"
+V1 in 0 PWL(0 1 10n 1 11n 0 30n 0 31n 1 50n 1 51n 0 70n 0 71n 1)
+N1 in a c cnt
+R1 a 0 1k
+R2 c 0 1k
+.model cnt va_counts tr=2n
+.tran 0.5n 90n
+.end

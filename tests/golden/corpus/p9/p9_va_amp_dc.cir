@@ -1,0 +1,12 @@
+A saturating Verilog-A amplifier with feedback and a load
+* features: va res vsrc dc
+* golden: v(x) v(out) i(v1)
+.hdl "va/amp.va"
+V1 in 0 0
+R1 in x 10k
+R2 x out 100k
+N1 x out 0 am
+R3 out 0 1k
+.model am va_amp gain=-200 vmax=2 rout=50
+.dc V1 -0.5 0.5 0.05
+.end

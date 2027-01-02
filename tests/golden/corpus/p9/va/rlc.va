@@ -1,0 +1,14 @@
+// R, L and C in series, with the inductor's current as an unknown.
+`include "disciplines.vams"
+module va_rlc(p, n);
+  inout p, n;
+  electrical p, n, a, b;
+  parameter real r = 10.0 from (0:inf);
+  parameter real l = 1e-3 from (0:inf);
+  parameter real c = 1e-6 from (0:inf);
+  analog begin
+    V(p, a) <+ r * I(p, a);
+    V(a, b) <+ l * ddt(I(a, b));
+    I(b, n) <+ c * ddt(V(b, n));
+  end
+endmodule

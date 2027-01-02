@@ -1,0 +1,13 @@
+A Verilog-A D flip-flop
+* features: va va_cross va_state va_transition res vsrc src_pulse src_pwl tran
+* golden: v(q) v(qb)
+* ngspice: twin, ngspice-47 runs what an event guards at every evaluation
+.hdl "va/dff.va"
+V1 clk 0 PULSE(0 1 5n 1n 1n 9n 20n)
+V2 d 0 PWL(0 0 15n 0 16n 1 32n 1 33n 0 38n 0 39n 1 55n 1 56n 0 75n 0 76n 1)
+N1 d clk q qb ff
+R1 q 0 1k
+R2 qb 0 1k
+.model ff va_dff start=1 td=2n tr=1n
+.tran 0.2n 100n
+.end

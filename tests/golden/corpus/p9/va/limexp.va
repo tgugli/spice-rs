@@ -1,0 +1,10 @@
+// A diode without $limit, whose exponential is kept in range by limexp.
+`include "disciplines.vams"
+module va_limexp(a, c);
+  inout a, c;
+  electrical a, c;
+  parameter real is = 1e-14 from (0:inf);
+  parameter real vt = 0.02585 from (0:inf);
+  analog
+    I(a, c) <+ is * (limexp(V(a, c) / vt) - 1.0);
+endmodule

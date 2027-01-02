@@ -1,0 +1,17 @@
+Forward and reverse characteristic of Verilog-A diodes with and without series resistance
+* features: va res vsrc dc
+* golden: v(a) v(b) v(c) i(v1)
+.hdl "va/diode.va"
+.hdl "va/limexp.va"
+V1 in 0 0
+R1 in a 1k
+N1 a 0 d0
+R2 in b 1k
+N2 b 0 d1
+R3 in c 1k
+N3 c 0 d2
+.model d0 va_diode is=1e-14 vt=0.02585
+.model d1 va_diode is=1e-14 vt=0.02585 rs=100
+.model d2 va_limexp is=1e-14 vt=0.02585
+.dc V1 -2 10 0.5
+.end

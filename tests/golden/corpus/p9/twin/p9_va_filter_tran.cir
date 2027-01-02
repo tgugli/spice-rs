@@ -1,0 +1,9 @@
+The filter of p9_va_filter_tran.cir as an RLC circuit
+V1 in 0 PULSE(0 1 1u 0.1u 0.1u 20u 50u)
+R2 in a 1
+L1 a b 4u
+C1 b 0 1u
+E1 out 0 b 0 1
+R1 out 0 1k
+.tran 0.1u 40u
+.end

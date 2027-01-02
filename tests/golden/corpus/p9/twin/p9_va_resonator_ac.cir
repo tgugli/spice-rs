@@ -1,0 +1,9 @@
+The resonator of p9_va_resonator_ac.cir as an RLC circuit, whose capacitor has its voltage
+V1 f 0 AC 1
+R1 f a 20
+L1 a c 0.000159154943092
+C1 c 0 1.59154943092e-10
+E1 x 0 c 0 1
+R2 x 0 1k
+.ac lin 101 0.9meg 1.1meg
+.end

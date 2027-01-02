@@ -1,0 +1,9 @@
+The resistors of p9_va_resistor.cir as R elements
+.temp 85
+V1 in 0 10
+R1 in a 1k
+R2 a b 2.232k
+R3 b c 3.348k
+R4 c 0 1k
+.op
+.end

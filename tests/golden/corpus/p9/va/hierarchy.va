@@ -1,0 +1,18 @@
+// A three-resistor ladder out of submodules, driven through a bus.
+`include "disciplines.vams"
+module va_unit(p, n);
+  inout p, n;
+  electrical p, n;
+  parameter real r = 1.0 from (0:inf);
+  analog I(p, n) <+ V(p, n) / r;
+endmodule
+module va_ladder(bus, out);
+  inout [0:2] bus;
+  inout out;
+  electrical [0:2] bus;
+  electrical out;
+  parameter real r = 1e3 from (0:inf);
+  va_unit #(.r(r)) r0(bus[0], out);
+  va_unit #(.r(2.0 * r)) r1(bus[1], out);
+  va_unit #(.r(4.0 * r)) r2(bus[2], out);
+endmodule

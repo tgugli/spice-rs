@@ -1,0 +1,10 @@
+A second-order Verilog-A filter by its Laplace transform
+* features: va res vsrc ac
+* golden: v(out)
+.hdl "va/filter.va"
+V1 in 0 AC 1
+N1 in out lp
+R1 out 0 1k
+.model lp va_filter a1=1u a2=4e-12
+.ac dec 20 1k 10meg
+.end

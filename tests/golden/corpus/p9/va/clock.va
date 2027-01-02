@@ -1,0 +1,17 @@
+// A clock out of a timer that runs twice a period.
+`include "disciplines.vams"
+module va_clock(out);
+  inout out;
+  electrical out;
+  parameter real start = 0.0 from [0:inf);
+  parameter real half = 1e-6 from (0:inf);
+  parameter real tr = 1e-9 from (0:inf);
+  integer high;
+  analog begin
+    @(initial_step)
+      high = 0;
+    @(timer(start, half))
+      high = !high;
+    V(out) <+ transition(high, 0.0, tr);
+  end
+endmodule

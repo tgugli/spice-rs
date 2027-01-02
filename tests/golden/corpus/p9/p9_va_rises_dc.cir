@@ -1,0 +1,12 @@
+A Verilog-A counter with above in a DC sweep
+* features: va va_above va_state res bsource vsrc dc
+* golden: v(out)
+* ngspice: twin, ngspice-47 runs what an event guards at every evaluation
+.hdl "va/rises.va"
+V1 s 0 0
+B1 in 0 V=sin(v(s))
+N1 in out cnt
+R1 out 0 1k
+.model cnt va_rises vth=0.5
+.dc V1 0 14 0.25
+.end

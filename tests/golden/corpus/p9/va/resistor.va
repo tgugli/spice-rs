@@ -1,0 +1,12 @@
+// A resistor with a linear temperature coefficient. The resistance can be
+// given on the instance or in the model.
+`include "disciplines.vams"
+module va_resistor(p, n);
+  inout p, n;
+  electrical p, n;
+  (* type = "instance" *) parameter real r = 1e3 from (0:inf);
+  parameter real tc1 = 0.0;
+  parameter real tnom = 27.0;
+  analog
+    I(p, n) <+ V(p, n) / (r * (1.0 + tc1 * ($temperature - 273.15 - tnom)));
+endmodule

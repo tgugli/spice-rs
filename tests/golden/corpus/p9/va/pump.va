@@ -1,0 +1,13 @@
+// A current that is set in the first step only.
+`include "disciplines.vams"
+module va_pump(c);
+  inout c;
+  electrical c;
+  parameter real i0 = 1e-3;
+  real i;
+  analog begin
+    @(initial_step)
+      i = 2.0 * i0;
+    I(c) <+ -i;
+  end
+endmodule

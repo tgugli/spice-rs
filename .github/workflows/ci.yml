@@ -69,5 +69,22 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      # The Verilog-A compiler, which the tests of Verilog-A models run: a release
+      # of OpenVAF-Reloaded, the one that made the references (see generate.py in
+      # tests/golden/corpus/). It is a separate program under GPL-3.0.
+      - name: Install the Verilog-A compiler
+        env:
+          VERSION: v24.0.3mob
+          SHA256: 4567e391cbfb5b133a88106f412cb8c296074ed3d68e9a2e29469e064a91ac8f
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libllvm18
+          name=openvaf-r-$VERSION-linux-x86_64
+          cd "$RUNNER_TEMP"
+          curl -fsSLO --retry 3 \
+            "https://github.com/OpenVAF/OpenVAF-Reloaded/releases/download/$VERSION/$name.tar.gz"
+          echo "$SHA256  $name.tar.gz" | sha256sum --check
+          tar -xzf "$name.tar.gz"
+          echo "$RUNNER_TEMP/$name/bin" >>"$GITHUB_PATH"
       - name: scripts/check.sh
         run: scripts/check.sh

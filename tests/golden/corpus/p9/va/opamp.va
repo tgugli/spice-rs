@@ -1,0 +1,8 @@
+// An ideal operational amplifier: its output is what makes its input 0.
+`include "disciplines.vams"
+module va_opamp(out, p, n);
+  inout out, p, n;
+  electrical out, p, n;
+  analog
+    V(out): V(p, n) == 0.0;
+endmodule

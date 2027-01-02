@@ -1,0 +1,19 @@
+The transistors of p9_va_inverters_tran.cir as M elements with capacitors
+Vdd vdd 0 3
+V1 in 0 PULSE(0 3 1n 0.2n 0.2n 10n 20n)
+.subckt inv in out vdd
+M1 out in vdd vdd pm W=8u L=1u
+M2 out in 0 0 nm W=4u L=1u
+C1 out 0 20f
+C2 in vdd 10f
+C3 in out 4f
+C4 in 0 5f
+C5 in out 2f
+.ends
+X1 in a vdd inv
+X2 a b vdd inv
+X3 b out vdd inv
+.model nm NMOS(LEVEL=1 VTO=0.7 KP=100u LAMBDA=0.05 IS=1e-30)
+.model pm PMOS(LEVEL=1 VTO=-0.8 KP=50u LAMBDA=0.05 IS=1e-30)
+.tran 0.05n 25n
+.end

@@ -1,0 +1,11 @@
+The diode of p9_va_diode_tran.cir as a B source, with its charge as a D's
+V1 in 0 SIN(0 5 1meg)
+R1 in a 50
+R3 a i 5
+B1 i out I=1e-14*(exp((v(i)-v(out))/0.02585)-1)
+D1 i out dq
+C1 out 0 1n
+R2 out 0 5k
+.model dq D(IS=1e-30 CJO=20p VJ=50 M=0.5 FC=0.9)
+.tran 5n 3u
+.end

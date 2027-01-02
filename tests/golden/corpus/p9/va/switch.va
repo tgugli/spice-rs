@@ -1,0 +1,12 @@
+// A branch that is an ideal short above a control voltage and open below it.
+`include "disciplines.vams"
+module va_switch(p, n, c);
+  inout p, n, c;
+  electrical p, n, c;
+  parameter real vth = 0.5;
+  analog
+    if (V(c) > vth)
+      V(p, n) <+ 0.0;
+    else
+      I(p, n) <+ 0.0;
+endmodule

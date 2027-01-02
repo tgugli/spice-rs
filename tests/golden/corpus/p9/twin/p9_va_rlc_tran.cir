@@ -1,0 +1,8 @@
+The elements of p9_va_rlc_tran.cir
+V1 in 0 PULSE(0 1 0 1u 1u 1 2)
+R2 in a 10
+L1 a b 1m
+C1 b out 1u
+R1 out 0 10
+.tran 2u 1m
+.end

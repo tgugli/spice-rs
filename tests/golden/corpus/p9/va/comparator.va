@@ -1,0 +1,13 @@
+// A comparator whose output moves between two levels in a set time.
+`include "disciplines.vams"
+module va_comparator(in, out);
+  inout in, out;
+  electrical in, out;
+  parameter real vth = 0.5;
+  parameter real vhigh = 1.0;
+  parameter real td = 0.0 from [0:inf);
+  parameter real tr = 1e-9 from (0:inf);
+  parameter real tf = 1e-9 from (0:inf);
+  analog
+    V(out) <+ transition(V(in) > vth ? vhigh : 0.0, td, tr, tf);
+endmodule

@@ -1,0 +1,21 @@
+// A conductance that switches on above von and off below voff, and keeps its
+// state in between, in a variable that lives from one time point to the next.
+`include "disciplines.vams"
+module va_hysteresis(p, n, cp, cn);
+  inout p, n, cp, cn;
+  electrical p, n, cp, cn;
+  parameter real von = 0.7;
+  parameter real voff = 0.3;
+  parameter real gon = 1e-2 from (0:inf);
+  parameter real goff = 1e-6 from (0:inf);
+  integer on;
+  analog begin
+    @(initial_step)
+      on = 0;
+    if (V(cp, cn) > von)
+      on = 1;
+    else if (V(cp, cn) < voff)
+      on = 0;
+    I(p, n) <+ (on ? gon : goff) * V(p, n);
+  end
+endmodule

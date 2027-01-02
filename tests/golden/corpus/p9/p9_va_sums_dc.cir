@@ -1,0 +1,11 @@
+A sum times a factor, which some Verilog-A compilers get wrong
+* features: va va_sums res vsrc dc
+* golden: v(a) i(v1)
+* ngspice: twin, OpenVAF v24.0.3mob makes another value of a sum times a factor
+.hdl "va/sums.va"
+V1 in 0 0
+R1 in a 1k
+N1 a 0 sm
+.model sm va_scaled_sum g=1m
+.dc V1 -5 5 1
+.end

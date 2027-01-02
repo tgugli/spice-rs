@@ -1,0 +1,10 @@
+A Verilog-A source that computes a sine from the time
+* features: va va_time res cap vsrc tran
+* golden: v(in) v(out)
+.hdl "va/sine.va"
+N1 in 0 osc
+R1 in out 1k
+C1 out 0 1u
+.model osc va_sine ampl=2 freq=1k
+.tran 100u 3m
+.end

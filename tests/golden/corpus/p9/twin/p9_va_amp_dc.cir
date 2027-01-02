@@ -1,0 +1,10 @@
+The amplifier of p9_va_amp_dc.cir as a B source
+V1 in 0 0
+R1 in x 10k
+R2 x out 100k
+Ri x 0 1meg
+B1 o 0 V=2*tanh(-200*v(x)/2)
+Ro o out 50
+R3 out 0 1k
+.dc V1 -0.5 0.5 0.05
+.end
