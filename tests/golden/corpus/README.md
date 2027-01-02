@@ -76,11 +76,15 @@ Each of these netlists has a **twin**, `p9/twin/<name>.cir`: the same circuit
 out of elements that ngspice has built in. ngspice loads the same compiled
 model as spice-rs, so agreeing with it can't show that the compiler was right.
 `generate.py` runs both and rejects the netlist if they differ by more than
-half of the tolerance. The two `p9_va_sums` netlists are here because the
-compiler's release v24.0.3mob gets them wrong, which this check catches. Where
-a model does what ngspice doesn't support through OSDI (`va_state`,
-`va_delay`, `va_transition`, `va_slew`, `va_cross`, `va_timer`, `va_above`), the
-twin's result is the reference.
+half of the tolerance. Where a model does what ngspice doesn't support through
+OSDI (`va_state`, `va_delay`, `va_transition`, `va_slew`, `va_cross`, `va_timer`,
+`va_above`), the twin's result is the reference.
+
+The compiler's release v24.0.3mob makes other values of some sums, without a
+message: see `p9/va/sums.va`. The two netlists with them, `p9_va_sums_ac` and
+`p9_va_sums_dc`, have their twins' results as references too, and wait under
+`va_sums` for a release that gets them right. Then, take out their `* ngspice:`
+lines, and change the release in `generate.py` and in CI.
 
 The twins of models with events are sources that do what the model must, at
 times worked out by hand from its input. They take from the standard
@@ -145,9 +149,9 @@ tests/golden/corpus/generate.py [--no-xyce] [name ...]
 
 needs ngspice-47 on `PATH`, the version `../generate.sh` requires (it refuses
 any other; `../build-ngspice.sh` builds it), and uses Xyce if `Xyce` is on `PATH` or `XYCE`
-names it. Netlists with Verilog-A models also need the compiler that
-`scripts/build-openvaf.sh` builds, as `openvaf-r` on `PATH` or named by
-`OPENVAF`. For each netlist it:
+names it. Netlists with Verilog-A models also need the
+release of OpenVAF-Reloaded that `generate.py` names, as `openvaf-r` on `PATH` or
+named by `OPENVAF`. For each netlist it:
 
 1. runs ngspice with tighter options than its defaults (see `VERSIONS`),
    the netlist otherwise unchanged, and records the `* golden:` vectors;

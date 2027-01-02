@@ -13,6 +13,7 @@ need `openvaf-r` on PATH, or named by OPENVAF. Standard library only.
 """
 
 import argparse
+import hashlib
 import math
 import os
 import re
@@ -246,22 +247,28 @@ def meas_names(meas_lines):
 OFF_FLAG = re.compile(r"^([dqjm]\S*\s.*?)\s+off\b", re.I)
 
 
+# The release of OpenVAF-Reloaded that makes the references: its `openvaf-r` for
+# Linux on x86_64. CI installs the same (.github/workflows/ci.yml).
+OPENVAF_RELEASE = "v24.0.3mob"
+OPENVAF_SHA256 = "360a7662833ba171966e84e936d4f0254815b5f9caf4ab3fde94789a0bf01a01"
+
+
 def openvaf():
-    """The Verilog-A compiler, and the commits it was built from: only the
-    build of scripts/build-openvaf.sh makes references."""
+    """The Verilog-A compiler, which has to be that release. (It can't say its
+    version.)"""
     exe = os.environ.get("OPENVAF") or shutil.which("openvaf-r")
-    script = ROOT / "scripts/build-openvaf.sh"
-    version = Path(exe).resolve().parents[1] / "version" if exe else None
-    commits = version.read_text().split() if version and version.is_file() else []
-    if commits != re.findall(r"\b[0-9a-f]{40}\b", script.read_text()):
-        sys.exit("Verilog-A netlists need the openvaf-r that scripts/build-openvaf.sh builds")
-    return exe, commits
+    if not exe or hashlib.sha256(Path(exe).read_bytes()).hexdigest() != OPENVAF_SHA256:
+        sys.exit(
+            f"Verilog-A netlists need openvaf-r of OpenVAF-Reloaded {OPENVAF_RELEASE} for Linux"
+            " on x86_64, on PATH or named by OPENVAF"
+        )
+    return exe
 
 
 def compile_verilog_a(n, work):
     """The .osdi files of n's Verilog-A files, which ngspice loads."""
     out = []
-    exe = openvaf()[0] if n.hdl else None
+    exe = openvaf() if n.hdl else None
     for va in n.hdl:
         osdi = work / f"{va.stem}.osdi"
         deny = [a for lint in VERILOG_A_DENY for a in ("--deny", lint)]
@@ -851,7 +858,8 @@ def main():
         old = (HERE / "VERSIONS").read_text().splitlines()
         lines += [l for l in old if l.startswith("Xyce ") or l in XYCE_OPTIONS]
     if any(p.parent.name == "p9" for p in all_netlists()):
-        lines.append("OpenVAF-Reloaded at " + " and ".join(openvaf()[1]))
+        openvaf()
+        lines.append(f"OpenVAF-Reloaded {OPENVAF_RELEASE}")
     (HERE / "VERSIONS").write_text("\n".join(lines) + "\n")
     if failed:
         sys.exit(f"{len(failed)} rejected: {' '.join(failed)}")

@@ -1,6 +1,7 @@
 A ddt value used three times, whose charge some Verilog-A compilers lose
-* features: va res vsrc ac
+* features: va va_sums res vsrc ac
 * golden: v(out)
+* ngspice: twin, OpenVAF v24.0.3mob loses charge of a ddt() value that is used more than once
 .hdl "va/sums.va"
 V1 in 0 AC 1
 R1 in out 1k

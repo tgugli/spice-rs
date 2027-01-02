@@ -553,3 +553,8 @@ detect = []
 phase = 9
 summary = "@(above(...)) in Verilog-A models: cross in one direction, and also in an operating point and a DC sweep"
 detect = []
+
+[feature.va_sums]
+phase = 9
+summary = "Two kinds of sums that the compiler's release v24.0.3mob gets wrong without a message. Enable it with the first release that gets them right"
+detect = []

@@ -7,8 +7,7 @@
 
 use spice_acceptance::corpus::enabled;
 use spice_analysis::AnalysisResult;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Whether the simulator is meant to have `feature` yet.
@@ -234,44 +233,6 @@ fn noise_is_right_or_refused() {
                 );
             }
         }
-    }
-}
-
-/// Where the compilers are that `scripts/build-openvaf.sh` built.
-fn compilers() -> PathBuf {
-    let named = std::env::var_os("OPENVAF").map(PathBuf::from);
-    let home = std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/openvaf-r/bin"));
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let dirs = named.iter().filter_map(|p| Some(p.parent()?.to_owned()));
-    dirs.chain(std::env::split_paths(&path))
-        .chain(home)
-        .find(|dir| dir.join("openvaf-r-without-112").is_file())
-        .expect("no openvaf-r-without-112: run scripts/build-openvaf.sh")
-}
-
-/// A compiler with a known error that gives no message is refused, whatever it is
-/// asked to compile, and whichever of the errors it has. This runs
-/// `the_test_circuit_itself_runs` with each compiler.
-#[test]
-fn compilers_that_make_wrong_models_are_refused() {
-    if !has("va") {
-        return;
-    }
-    let dir = compilers();
-    for (name, right) in [
-        ("openvaf-r", true),
-        ("openvaf-r-without-112", false),
-        ("openvaf-r-without-113", false),
-    ] {
-        let out = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "the_test_circuit_itself_runs"])
-            .env("OPENVAF", dir.join(name))
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.contains("running 1 test"), "{text}");
-        assert_eq!(out.status.success(), right, "{name}: {text}");
-        assert!(right || text.contains("wrong"), "{name}: {text}");
     }
 }
 

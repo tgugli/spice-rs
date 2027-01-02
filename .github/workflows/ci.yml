@@ -33,8 +33,7 @@ jobs:
           APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'approved-reference-change') }}
         run: |
           changed=$(git diff --name-only "$BASE_SHA...$HEAD_SHA" -- \
-            'tests/golden/' 'tests/acceptance/' 'scripts/check.sh' \
-            'scripts/build-openvaf.sh' '.claude/')
+            'tests/golden/' 'tests/acceptance/' 'scripts/check.sh' '.claude/')
           if [ -z "$changed" ]; then
             echo "No owner-only files changed."
           elif [ "$APPROVED" = "true" ]; then
@@ -70,21 +69,22 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      # The Verilog-A compiler, which the tests of Verilog-A models run. It is
-      # built once for each version of the script that says what it is.
-      - name: Which system the Verilog-A compiler is for
-        id: system
-        run: (. /etc/os-release; echo "id=$ID$VERSION_ID-$(uname -m)") >>"$GITHUB_OUTPUT"
-      - name: Cache the Verilog-A compiler
-        uses: actions/cache@v4
-        with:
-          path: ~/.local/openvaf-r
-          key: openvaf-${{ steps.system.outputs.id }}-${{ hashFiles('scripts/build-openvaf.sh') }}
-      - name: Build the Verilog-A compiler
+      # The Verilog-A compiler, which the tests of Verilog-A models run: a release
+      # of OpenVAF-Reloaded, the one that made the references (see generate.py in
+      # tests/golden/corpus/). It is a separate program under GPL-3.0.
+      - name: Install the Verilog-A compiler
+        env:
+          VERSION: v24.0.3mob
+          SHA256: 4567e391cbfb5b133a88106f412cb8c296074ed3d68e9a2e29469e064a91ac8f
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm-dev libclang-dev
-          scripts/build-openvaf.sh
-          echo "$HOME/.local/openvaf-r/bin" >>"$GITHUB_PATH"
+          sudo apt-get install -y libllvm18
+          name=openvaf-r-$VERSION-linux-x86_64
+          cd "$RUNNER_TEMP"
+          curl -fsSLO --retry 3 \
+            "https://github.com/OpenVAF/OpenVAF-Reloaded/releases/download/$VERSION/$name.tar.gz"
+          echo "$SHA256  $name.tar.gz" | sha256sum --check
+          tar -xzf "$name.tar.gz"
+          echo "$RUNNER_TEMP/$name/bin" >>"$GITHUB_PATH"
       - name: scripts/check.sh
         run: scripts/check.sh
