@@ -42,8 +42,9 @@
 //! doesn't keep any. `$strobe` and the like write to the standard error, once for
 //! each accepted time point.
 //!
-//! What the compiler ignores with a warning or silently is refused, and so is a
-//! compiler known to make wrong models. A model that calls `$fatal`, `$finish` or
+//! What the compiler ignores with a warning or silently is refused. Two kinds of
+//! sums that released compilers get wrong can't be told from what they make, so
+//! each run warns of them (see `compiler`). A model that calls `$fatal`, `$finish` or
 //! `$stop` at a solution ends the run with an error. Differences from the
 //! language that are left:
 //! - `@(final_step)` can only write messages, and doesn't;

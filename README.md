@@ -130,14 +130,15 @@ variant of the Apache License: see [crates/bsim4/LICENSE](crates/bsim4/LICENSE).
 
 Models written in Verilog-A work once
 [OpenVAF-Reloaded](https://github.com/OpenVAF/OpenVAF-Reloaded) is installed, a
-compiler that is a separate program:
+compiler that is a separate program. Put `openvaf-r` of a
+[release](https://github.com/OpenVAF/OpenVAF-Reloaded/releases) in `PATH`, or name
+it with `OPENVAF`. The tests use v24.0.3mob, whose Linux build needs LLVM 18's
+library (`libllvm18` on Ubuntu).
 
-    scripts/build-openvaf.sh
-
-builds the version that the tests use. Its released versions up to v24.0.3mob
-make models that are wrong without a message, so spice-rs checks what a compiler
-makes of a small model first, and refuses it then. `OPENVAF` names another
-compiler than `~/.local/openvaf-r/bin/openvaf-r` or the `openvaf-r` in `PATH`.
+That release gets two kinds of sums in a model wrong without a message:
+`(a + b) * c` for some constants, and a `ddt()` value that a contribution uses more
+than once. spice-rs can't tell which models are affected, so it prints a warning in
+each run with a Verilog-A model for as long as the compiler has these errors.
 
     .hdl "psp103.va"
     .model nch psp103va type=1

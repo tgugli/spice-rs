@@ -1,9 +1,9 @@
-//! Running the compiler: finding it, checking that it is one whose models are
-//! right, and keeping what it compiled.
+//! Running the compiler: finding it, warning of errors that it is known to make,
+//! and keeping what it compiled.
 //!
 //! OpenVAF-Reloaded is a separate program that the user installs. It is the one
 //! that the environment variable `OPENVAF` names, or else `openvaf-r` in
-//! `PATH`, or else where `scripts/build-openvaf.sh` puts it.
+//! `PATH`.
 //!
 //! What it compiled is kept in `$XDG_CACHE_HOME/spice-rs/verilog-a` (or
 //! `~/.cache/...`) and used again for the same preprocessed source, compiler and
@@ -34,7 +34,7 @@ const FLAGS: &[&str] = &[
 ];
 
 /// A model that shows the errors known of released compilers, none of which is
-/// reported when a model is compiled:
+/// reported when a model is compiled, or can be told from what it compiled:
 /// - a sum times one constant and then another can be another value, in every
 ///   release before OpenVAF-Reloaded's pull request 112. (It depends on the form:
 ///   `(V + V) * g` is right in all of them.);
@@ -56,7 +56,7 @@ end
 endmodule
 ";
 
-/// A compiler, whose models are right as far as [`CHECK`] shows.
+/// A compiler that was checked: see [`CHECK`].
 pub struct Compiler {
     program: PathBuf,
     /// What tells it from any other: where it is, when it was made, and the
@@ -84,7 +84,9 @@ impl Compiler {
             identity,
             cache: cache()?,
         };
-        compiler.check()?;
+        if let Some(wrong) = compiler.check()? {
+            eprintln!("warning: {wrong}");
+        }
         Ok(compiler)
     }
 
@@ -147,50 +149,72 @@ impl Compiler {
         ))
     }
 
-    /// Check what the compiler makes of [`CHECK`]. That it was right is recorded
-    /// in the cache.
-    fn check(&self) -> Result<(), String> {
+    /// What is wrong with what the compiler makes of [`CHECK`], if anything. The
+    /// answer is kept in the cache.
+    fn check(&self) -> Result<Option<String>, String> {
         let mut hash = DefaultHasher::new();
         (CHECK, &self.identity).hash(&mut hash);
-        let passed = self.cache.join(format!("{:016x}.checked", hash.finish()));
-        let text = format!("{}\n{CHECK}", self.identity);
-        if fs::read(&passed).is_ok_and(|t| t == text.as_bytes()) {
-            return Ok(());
-        }
-        let cannot = |e: std::io::Error| format!("writing to {}: {e}", self.cache.display());
-        fs::create_dir_all(&self.cache).map_err(cannot)?;
-        let name = format!("check-{}.va", process::id());
-        let source = self.cache.join(name);
-        fs::write(&source, CHECK).map_err(cannot)?;
-        let compiled = self.library(&source, CHECK);
-        // (Failing to remove it does no harm.)
-        let _ = fs::remove_file(&source);
-        let (amps, coulombs) = Library::open(&compiled?)?.check_model()?;
-        let off = |got: f64, want: f64| (got / want - 1.0).abs() > 1e-9;
+        let record = self.cache.join(format!("{:016x}.checked", hash.finish()));
+        let about = format!("{}\n{CHECK}\n", self.identity);
+        let (amps, coulombs) = match self.recorded(&record, &about) {
+            Some(known) => known,
+            None => {
+                let found = self.try_check()?;
+                let cannot =
+                    |e: std::io::Error| format!("writing to {}: {e}", self.cache.display());
+                // Another process may be doing the same, so it appears whole.
+                let new = record.with_extension(format!("{}.new", process::id()));
+                fs::write(&new, format!("{about}{:e} {:e}", found.0, found.1)).map_err(cannot)?;
+                fs::rename(&new, &record).map_err(cannot)?;
+                found
+            }
+        };
+        let off = |got: f64, want: f64| {
+            let error = (got / want - 1.0).abs();
+            error.is_nan() || error > 1e-9
+        };
         let mut wrong = String::new();
         if off(amps, 2.0) {
             let _ = write!(
                 wrong,
-                "\n- g * ((2 + 2 V) * 0.5) with V = g = 1 is {amps} instead of 2 (fixed by \
-                 OpenVAF-Reloaded's pull request 112)"
+                "\n- some sums times a factor: g * ((2 + 2 V) * 0.5) with V = g = 1 is {amps} \
+                 instead of 2"
             );
         }
         if off(coulombs, 3e-9) {
             let _ = write!(
                 wrong,
-                "\n- a ddt() value used three times holds {coulombs:e} C instead of 3e-9 \
-                 (fixed by its pull request 113)"
+                "\n- a ddt() value that a contribution uses more than once: t + t + t, with \
+                 t = ddt(1n * V) and V = 1, holds {coulombs:e} C instead of 3e-9"
             );
         }
-        if wrong.is_empty() {
-            fs::write(&passed, text).map_err(cannot)?;
-            return Ok(());
-        }
-        Err(format!(
-            "the Verilog-A compiler {} makes models that are wrong without a message:{wrong}\n\
-             spice-rs doesn't use it. scripts/build-openvaf.sh builds one that is right",
-            self.program.display()
-        ))
+        Ok((!wrong.is_empty()).then(|| {
+            format!(
+                "the Verilog-A compiler {} gets these wrong without a message:{wrong}\n\
+                 Results of a model that has one can be wrong. A later release may be right.",
+                self.program.display()
+            )
+        }))
+    }
+
+    /// What `record` says that [`Compiler::try_check`] found, if it is about the
+    /// same compiler.
+    fn recorded(&self, record: &Path, about: &str) -> Option<(f64, f64)> {
+        let text = fs::read_to_string(record).ok()?;
+        let (amps, coulombs) = text.strip_prefix(about)?.split_once(' ')?;
+        Some((amps.parse().ok()?, coulombs.parse().ok()?))
+    }
+
+    /// The current (A) and the charge (C) of [`CHECK`] at 1 V.
+    fn try_check(&self) -> Result<(f64, f64), String> {
+        let cannot = |e: std::io::Error| format!("writing to {}: {e}", self.cache.display());
+        fs::create_dir_all(&self.cache).map_err(cannot)?;
+        let source = self.cache.join(format!("check-{}.va", process::id()));
+        fs::write(&source, CHECK).map_err(cannot)?;
+        let compiled = self.library(&source, CHECK);
+        // (Failing to remove it does no harm.)
+        let _ = fs::remove_file(&source);
+        Library::open(&compiled?)?.check_model()
     }
 }
 
@@ -208,15 +232,15 @@ fn program() -> Result<PathBuf, String> {
         return Ok(PathBuf::from(named));
     }
     let on_path = env::var_os("PATH").unwrap_or_default();
-    let home = env::var_os("HOME").map(|h| Path::new(&h).join(".local/openvaf-r/bin"));
     env::split_paths(&on_path)
-        .chain(home)
         .map(|dir| dir.join(NAME))
         .find(|p| p.is_file())
         .ok_or_else(|| {
             format!(
                 "Verilog-A models need the compiler OpenVAF-Reloaded, and there is no {NAME} \
-                 in PATH. Run scripts/build-openvaf.sh, or set OPENVAF to where it is"
+                 in PATH. Download a release from \
+                 https://github.com/OpenVAF/OpenVAF-Reloaded/releases, or set OPENVAF to \
+                 where it is"
             )
         })
 }
