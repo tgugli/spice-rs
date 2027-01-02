@@ -11,7 +11,7 @@
 //!   `.model NJF/PJF`), [`mosfet`] (M, `.model NMOS/PMOS`), [`bjt`] (Q,
 //!   `.model NPN/PNP`), [`behavioral`] (B, and the expression forms of E, F,
 //!   G and H), [`tline`] (T), [`ltra`] (O, `.model LTRA`), [`urc`] (U,
-//!   `.model URC`). A resistor and a capacitor can have a model too
+//!   `.model URC`), [`verilog_a`] (N, `.hdl`). A resistor and a capacitor can have a model too
 //!   (`.model R`, `.model C`).
 //!
 //! Node arguments are unknown indices, with `None` for ground; branch
@@ -63,12 +63,13 @@ mod transistor;
 pub mod urc;
 pub mod vccs;
 pub mod vcvs;
+pub mod verilog_a;
 pub mod vswitch;
 
 pub use constants::{thermal_voltage, BOLTZMANN, CHARGE, GMIN, T_NOMINAL};
 pub use device::{
-    Ac, Bind, Build, Corner, Dc, DcMode, Delayed, Device, History, Method, Nonlinear, Past,
-    Quantity, Reactive, Step, Tran, Unknowns, SETTLED,
+    Ac, Approval, Bind, Build, Corner, Dc, DcMode, Delayed, Device, History, Method, Nonlinear,
+    Past, Quantity, Reactive, Step, Tran, Unknowns, SETTLED,
 };
 pub use diode::Diode;
 pub use temperature::{Temps, ZERO_CELSIUS};

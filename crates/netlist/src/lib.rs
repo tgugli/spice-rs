@@ -20,6 +20,9 @@
 //!   [`behavioral`] instead;
 //! - each `.model name TYPE(k=v ...)` becomes a generic [`Model`] (type,
 //!   parameters, line), for the types [`MODEL_TYPES`] lists;
+//! - `.hdl file` names a Verilog-A file ([`VerilogA`]), whose modules are more
+//!   such types, and `N` elements are instances of them. Which modules it has
+//!   isn't known here;
 //! - the analysis cards are `.op`, `.dc name start stop incr [name2 start2
 //!   stop2 incr2]` (sweeping independent `V` and `I` sources, resistors and
 //!   `temp`; see [`DcSweep`]), `.tran tstep tstop [tstart [tmax]] [uic]` and `.ac
@@ -103,6 +106,17 @@ pub struct Netlist {
     /// The files `.include` and `.lib` read. Lines are numbered through all
     /// of them: see [`Netlist::place`].
     pub included: Vec<Included>,
+    /// The `.hdl` files, in netlist order, each once.
+    pub verilog_a: Vec<VerilogA>,
+}
+
+/// A Verilog-A file that a `.hdl` card names. Its modules are the types of
+/// `.model` cards, and `N` elements are instances of those.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerilogA {
+    pub path: std::path::PathBuf,
+    /// The line of the card, from 1 (see [`Netlist::place`]).
+    pub line: usize,
 }
 
 /// The value of one `.options` entry.
@@ -198,7 +212,8 @@ pub struct Card {
 /// to the device that uses the model type.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
-    /// Lowercase type, one of [`MODEL_TYPES`].
+    /// Lowercase type: one of [`MODEL_TYPES`], or in a netlist with
+    /// [`Netlist::verilog_a`] files the name of a module.
     pub kind: String,
     /// Parameters in netlist order, keys lowercase. Keys are unique.
     pub params: Vec<(String, f64)>,
@@ -841,6 +856,16 @@ fn parse_element(
             card.nodes.push(c.node(what)?);
         }
     }
+    if layout.open_nodes {
+        // The word before a `=` is a parameter's name.
+        let is_name = |k: usize| {
+            matches!(c.toks.get(k), Some(Tok::Word(_))) && c.toks.get(k + 1) != Some(&Tok::Eq)
+        };
+        let words = (c.pos..).take_while(|&k| is_name(k)).count();
+        for _ in 1..words {
+            card.nodes.push(c.node("node")?);
+        }
+    }
     for what in layout.refs {
         card.refs.push(c.word(what)?.to_owned());
     }
@@ -1180,13 +1205,21 @@ fn version(w: &str) -> Option<f64> {
 }
 
 /// A `.model` card.
-fn parse_model(c: &mut Cursor) -> Result<Model, ParseError> {
+/// Parse a `.model` card. With `modules`, its type may be a Verilog-A module, which
+/// the parser doesn't know.
+fn parse_model(c: &mut Cursor, modules: bool) -> Result<Model, ParseError> {
     let line = c.line;
     c.pos += 1; // .model
     c.word("model name")?;
     let kind = c.word("model type")?.to_owned();
-    if !MODEL_TYPES.contains(&kind.as_str()) {
-        return err(line, format!("model type {kind:?} is not supported"));
+    if !MODEL_TYPES.contains(&kind.as_str()) && !modules {
+        return err(
+            line,
+            format!(
+                "model type {kind:?} is not supported (a Verilog-A module needs a .hdl card \
+                 with its file)"
+            ),
+        );
     }
     let parens = c.peek() == Some(&Tok::Open);
     if parens {
@@ -1350,7 +1383,10 @@ pub fn parse(src: &str) -> Result<Netlist, ParseError> {
 fn parse_source(src: &str, path: Option<&std::path::Path>) -> Result<Netlist, ParseError> {
     let mut loader = Loader::new();
     let netlist = loader.netlist(src, path).and_then(|(title, statements)| {
-        let mut flat = Flat::default();
+        let mut flat = Flat {
+            modules: !loader.verilog_a.is_empty(),
+            ..Flat::default()
+        };
         let body = scope::collect(&statements, &mut flat.globals)?;
         flat.add(&Scope::netlist(&body))?;
         flat.check_nodes()?;
@@ -1373,11 +1409,13 @@ fn parse_source(src: &str, path: Option<&std::path::Path>) -> Result<Netlist, Pa
             fouriers: flat.fouriers,
             options: flat.options,
             included: Vec::new(),
+            verilog_a: Vec::new(),
         })
     });
     match netlist {
         Ok(n) => Ok(Netlist {
             included: loader.files,
+            verilog_a: loader.verilog_a,
             ..n
         }),
         Err(e) => {
@@ -1390,6 +1428,8 @@ fn parse_source(src: &str, path: Option<&std::path::Path>) -> Result<Netlist, Pa
 /// The netlist with every subcircuit instance replaced by its elements.
 #[derive(Default)]
 struct Flat {
+    /// Whether there are Verilog-A modules.
+    modules: bool,
     /// The `.global` nodes.
     globals: HashSet<String>,
     elements: Vec<Element>,
@@ -1421,7 +1461,7 @@ impl Flat {
         scope.check_params().map_err(context)?;
         for (name, l) in &scope.body.models {
             let toks = scope.resolve(&l.toks, true, l.line).map_err(context)?;
-            let model = parse_model(&mut cursor(&toks, l.line)).map_err(context)?;
+            let model = parse_model(&mut cursor(&toks, l.line), self.modules).map_err(context)?;
             self.models.insert(scope.own_model(name), model);
         }
         for item in &scope.body.items {
@@ -1744,7 +1784,7 @@ mod tests {
         assert_eq!((c.nodes.len(), c.model.as_deref()), (4, Some("lm")));
         let c = card("U1 a b 0 um L=1u\n.model um URC");
         assert_eq!((c.nodes.len(), c.model.as_deref()), (3, Some("um")));
-        for letter in "rclvibdefghkswjmqtou".chars() {
+        for letter in "rclvibdefghkswjmqtoun".chars() {
             assert!(layout::layout(letter).is_some(), "{letter}");
         }
         assert!(layout::layout('z').is_none());

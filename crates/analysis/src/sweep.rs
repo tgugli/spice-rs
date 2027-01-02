@@ -26,7 +26,7 @@
 
 use crate::circuit::Circuit;
 use crate::{dc_newton, initial, op_point, DcSweep, Options, SimError};
-use spice_devices::{DcMode, ZERO_CELSIUS};
+use spice_devices::{verilog_a::Modules, DcMode, ZERO_CELSIUS};
 use spice_netlist::{Netlist, OptionValue, SWEEP_TEMPERATURE};
 use spice_timing::{self as timing, Counter};
 
@@ -106,6 +106,7 @@ pub(crate) fn run(
     netlist: &Netlist,
     sweep: &spice_netlist::DcSweep,
     options: &Options,
+    modules: &Modules,
 ) -> Result<DcSweep, SimError> {
     let values = points(sweep)?;
     let target = Target::find(netlist, sweep)?;
@@ -140,12 +141,13 @@ pub(crate) fn run(
             target.set(&mut at_value, value);
             outer_at = format!(", {name} = {value:e}");
         }
-        // The previous point's solution and evaluation points.
-        let mut previous: Option<(Vec<f64>, Vec<f64>)> = None;
+        // The previous point's solution and evaluation points, and whether it was
+        // the first.
+        let mut previous: Option<(Vec<f64>, Vec<f64>, bool)> = None;
         for &value in &values {
             timing::count(Counter::SweepPoints, 1);
             target.set(&mut at_value, value);
-            let c = Circuit::compile(&at_value)?;
+            let c = Circuit::compile(&at_value, modules)?;
             let mut x = Vec::new();
             if c.u.len() > 0 {
                 let lin = c.dc_stamps(DcMode::Op)?;
@@ -153,9 +155,13 @@ pub(crate) fn run(
                 let analysis = format!("dc sweep at {name} = {value:e}{outer_at}");
                 // A failed continuation, of any kind, is retried from
                 // scratch, whose own failure is the one reported.
+                let is_first = previous.is_none();
                 let continued = previous
-                    .filter(|(x, eval)| x.len() == c.u.len() && eval.len() == c.eval_len)
-                    .and_then(|(mut x, mut eval)| {
+                    .filter(|(x, eval, _)| x.len() == c.u.len() && eval.len() == c.eval_len)
+                    .and_then(|(mut x, mut eval, first)| {
+                        for (d, slot, _) in c.nonlinear() {
+                            d.resume(&mut eval[slot], first);
+                        }
                         dc_newton(&c, &lin, &mut x, &mut eval, options, &context, &analysis)
                             .ok()
                             .map(|_| (x, eval))
@@ -164,8 +170,9 @@ pub(crate) fn run(
                     Some(s) => s,
                     None => initial::dc_from_scratch(&c, &lin, options, &context, &analysis)?,
                 };
+                c.approve(&solution.1)?;
                 x.clone_from(&solution.0);
-                previous = Some(solution);
+                previous = Some((solution.0, solution.1, is_first));
             } else {
                 previous = None;
             }

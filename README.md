@@ -126,6 +126,41 @@ was developed by the UC Berkeley BSIM Research Group too. It is in
 `crates/bsim4`, under the Educational Community License, Version 2.0, a
 variant of the Apache License: see [crates/bsim4/LICENSE](crates/bsim4/LICENSE).
 
+## Verilog-A
+
+Models written in Verilog-A work once
+[OpenVAF-Reloaded](https://github.com/OpenVAF/OpenVAF-Reloaded) is installed, a
+compiler that is a separate program. Put `openvaf-r` of a
+[release](https://github.com/OpenVAF/OpenVAF-Reloaded/releases) in `PATH`, or name
+it with `OPENVAF`. The tests use v24.0.3mob, whose Linux build needs LLVM 18's
+library (`libllvm18` on Ubuntu).
+
+That release gets two kinds of sums in a model wrong without a message:
+`(a + b) * c` for some constants, and a `ddt()` value that a contribution uses more
+than once. spice-rs can't tell which models are affected, so it prints a warning in
+each run with a Verilog-A model for as long as the compiler has these errors.
+
+    .hdl "psp103.va"
+    .model nch psp103va type=1
+    N1 d g s b nch w=1u l=0.1u
+
+`.hdl` names the file, whose modules are types for `.model`, and an `N` element
+is an instance. Compiled models are kept in `~/.cache/spice-rs/verilog-a`.
+`crates/devices/src/verilog_a.rs` says what is supported. What the compiler would
+leave out of a model without an error (such as `@(cross(...))`, `@(timer(...))`,
+`ac_stim`, `last_crossing`, and arrays that have to keep their values from one time
+point to the next) is refused. It also loses noise that isn't just added to one
+branch, such as noise times a voltage, in a `ddt`, in an indirect assignment
+(`V(x): V(p) == ...`) or in two branches: such a model works, but not in `.noise`.
+
+A chain of 20 inverters for 4 ns takes, in seconds, with ngspice-47 at the same
+settings as above and the same compiled model:
+
+| Model | ngspice | `--engine fast` | default |
+|---|---|---|---|
+| PSP 103 | 8.0 | 1.7 | 5.2 |
+| BSIM-CMG | 3.9 | 1.6 | 6.1 |
+
 ## License
 
 Except for `crates/bsim3` and `crates/bsim4` (above), licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or

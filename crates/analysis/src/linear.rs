@@ -28,6 +28,7 @@ impl Linearized<'_> {
         analysis: impl FnOnce(&Linearized) -> Result<T, SimError>,
     ) -> Result<T, SimError> {
         let (x, eval) = dc_solution(c, options, DcMode::Op)?;
+        c.approve(&eval)?;
         analysis(&Linearized {
             c,
             x_op: &x,

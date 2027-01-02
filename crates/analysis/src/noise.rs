@@ -48,10 +48,7 @@ pub(crate) fn run(
         let mut power = 0.0;
         for (i, (e, d)) in netlist.elements.iter().zip(&l.c.devices).enumerate() {
             let sources = d.noise(&l.ac(i, omega)).ok_or_else(|| {
-                error(format!(
-                    ".noise: the noise of {} is not supported yet",
-                    e.name
-                ))
+                error(format!(".noise: the noise of {} is not supported", e.name))
             })?;
             for s in sources {
                 power += (l.value(&y, s.a) - l.value(&y, s.b)).norm_sqr() * s.density;

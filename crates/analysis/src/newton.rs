@@ -462,7 +462,7 @@ mod tests {
         // (through 1k to ground, so v(b) = v(a)), and a term in v1's branch
         // row making it v(a) - 0.5 v(b) = 2 + 1. A ground column is dropped.
         let n = spice_netlist::parse("t\nV1 a 0 2\nR1 b 0 1k\n.end\n").unwrap();
-        let c = Circuit::compile(&n).unwrap();
+        let c = Circuit::compile(&n, &Default::default()).unwrap();
         let (a, b, k) = (Some(0), Some(1), 2);
         let mut lin = c.dc_stamps(DcMode::Op).unwrap();
         lin.push(Lin::Terms {

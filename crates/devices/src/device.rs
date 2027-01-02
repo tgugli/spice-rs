@@ -31,6 +31,7 @@
 //! (with each term's own rounding scale), not only assemble the matrix.
 
 use crate::temperature::{kelvin, thermal_voltage_at, Temps};
+use crate::verilog_a::Modules;
 use crate::{DeviceError, Lin, Node, NoiseSource, T_NOMINAL};
 use spice_mna::{Block, System};
 use spice_netlist::{layout, Element, Model, Netlist, OptionValue};
@@ -188,6 +189,8 @@ pub struct Build<'a> {
     pub netlist: &'a Netlist,
     node: &'a dyn Fn(&str) -> Node,
     pub(crate) compact_models: crate::compact::Models,
+    modules: Option<&'a Modules>,
+    pub(crate) verilog_a_models: crate::verilog_a::Models,
 }
 
 impl<'a> Build<'a> {
@@ -196,7 +199,24 @@ impl<'a> Build<'a> {
             netlist,
             node,
             compact_models: Default::default(),
+            modules: None,
+            verilog_a_models: Default::default(),
         }
+    }
+
+    /// The same with the netlist's Verilog-A modules.
+    pub fn with_modules(self, modules: &'a Modules) -> Build<'a> {
+        Build {
+            modules: Some(modules),
+            ..self
+        }
+    }
+
+    /// The netlist's Verilog-A modules.
+    pub(crate) fn modules(&self) -> Result<&'a Modules, DeviceError> {
+        self.modules.ok_or_else(|| {
+            DeviceError::Unsupported("the Verilog-A modules were not compiled".into())
+        })
     }
 
     /// The unknown index of node `name` (`None` for ground).
@@ -597,6 +617,12 @@ pub trait Delayed {
     /// within this time. 0 when there is no such delay.
     fn delay(&self) -> f64;
 
+    /// The longer times after which a corner also comes back out, for a device
+    /// with several delays.
+    fn longer_delays(&self) -> Vec<f64> {
+        Vec::new()
+    }
+
     /// The quantities the device wants kept from solution `x`, always the
     /// same number of them.
     fn record(&self, x: &[f64], out: &mut Vec<f64>);
@@ -685,6 +711,13 @@ pub const SETTLED: f64 = 1e-5;
 const SAME_REL: f64 = 1e-9;
 const SAME_ABS: f64 = 1e-13;
 
+/// Whether the evaluation points `now` are `at` but for rounding.
+pub(crate) fn same(at: &[f64], now: &[f64]) -> bool {
+    at.iter()
+        .zip(now)
+        .all(|(a, b)| (a - b).abs() <= SAME_REL * a.abs().max(b.abs()) + SAME_ABS)
+}
+
 /// The nonlinear part of a device.
 ///
 /// Newton-Raphson evaluates it at its own evaluation points (junction
@@ -713,6 +746,11 @@ pub trait Nonlinear {
         self.eval_from(x, hist, eval);
     }
 
+    /// With `uic`, once [`Nonlinear::accept`] has recorded the start in `hist`:
+    /// have the evaluation points `eval`, from [`Nonlinear::uic_start`], go on
+    /// from it. For a device whose points hold what it remembers.
+    fn uic_started(&self, _hist: &[History], _eval: &mut [f64]) {}
+
     /// Set the next evaluation points from the new iterate `x`, starting
     /// from the previous ones in `eval` and limiting the step as the device
     /// requires (SPICE's `pnjlim` and the like). Returns whether any point
@@ -723,9 +761,7 @@ pub trait Nonlinear {
     /// `now`. A junction may be up to [`SETTLED`] away. By default, no point may
     /// move by more than rounding.
     fn settled(&self, at: &[f64], now: &[f64]) -> bool {
-        at.iter()
-            .zip(now)
-            .all(|(a, b)| (a - b).abs() <= SAME_REL * a.abs().max(b.abs()) + SAME_ABS)
+        same(at, now)
     }
 
     /// For an iteration that ends when no device moves: whether the new iterate
@@ -811,6 +847,41 @@ pub trait Nonlinear {
     /// accepted, after [`Reactive::tran_accept`]. For state the solution
     /// alone doesn't determine, such as a switch's with hysteresis.
     fn accept(&self, _eval: &[f64], _hist: &mut [History]) {}
+
+    /// Before the next point of a DC sweep is solved, whose circuit this device is
+    /// of: continue from the last one, where the same device converged at the
+    /// evaluation points `eval`, and make those the ones to start from. `first` is
+    /// whether that was the sweep's first point. For a device that remembers more
+    /// than its evaluation points say.
+    fn resume(&self, _eval: &mut [f64], _first: bool) {}
+
+    /// Called once for each solution that stands (an operating point, a point of
+    /// a DC sweep, the start and every accepted step of a transient), at the
+    /// evaluation points `eval`. An error ends the run: the device says that this
+    /// isn't an answer. Otherwise, what it asks of the time steps after it.
+    fn approve(&self, _eval: &[f64]) -> Result<Approval, DeviceError> {
+        Ok(Approval::default())
+    }
+}
+
+/// What a device asks of the time steps after a solution
+/// ([`Nonlinear::approve`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Approval {
+    /// The longest next step, s.
+    pub longest_step: f64,
+    /// More corners of what the device does, in the future, as from
+    /// [`Device::breakpoints`].
+    pub breakpoints: Vec<f64>,
+}
+
+impl Default for Approval {
+    fn default() -> Approval {
+        Approval {
+            longest_step: f64::INFINITY,
+            breakpoints: Vec::new(),
+        }
+    }
 }
 
 /// The transient state of a device: state variables under local truncation
@@ -825,6 +896,12 @@ pub trait Reactive {
     /// Add the values of all states in solution `x` at the end of `out`.
     fn all_states(&self, x: &[f64], out: &mut Vec<f64>) {
         out.extend((0..self.states().len()).map(|j| self.state(j, x)));
+    }
+
+    /// Add for each state, if it is a charge, how much it changes per volt around
+    /// solution `x`, or 0 if that isn't known: what an error in volts allows.
+    fn capacitances(&self, _x: &[f64], out: &mut Vec<f64>) {
+        out.resize(out.len() + self.states().len(), 0.0);
     }
 
     /// The state history at the transient run's operating point `x_op`:

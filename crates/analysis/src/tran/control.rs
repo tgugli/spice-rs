@@ -100,7 +100,8 @@ const SAFETY: f64 = 0.9;
 /// that are too large are only just so, and taking those steps again would be a
 /// tenth of the work.
 const FAST_REJECT: f64 = 1.5;
-/// The absolute floor of the allowed local truncation error of a state.
+/// The absolute floor of the allowed local truncation error of a state. (A charge
+/// has another one, [`Control::floors`].)
 fn lte_abstol(q: Quantity, options: &Options) -> f64 {
     match q {
         Quantity::Voltage => LTE_ABSTOL_V.min(options.vntol),
@@ -289,7 +290,6 @@ struct Truncation {
 /// The step control's settings, and the scale it measures voltages on.
 pub(super) struct Control<'a> {
     c: &'a Circuit,
-    options: &'a Options,
     lte_reltol: f64,
     /// Every reported unknown, node voltages first, and the absolute floor
     /// of its allowed interpolation error.
@@ -298,6 +298,10 @@ pub(super) struct Control<'a> {
     bins: VoltageBins,
     /// Which of the voltages in `bins` each state is, if it is one.
     state_bins: Vec<usize>,
+    /// The smallest error that counts of each state: of a charge, what the smallest
+    /// that counts of a voltage makes. A large capacitor that starts without a
+    /// charge, when a current switches on, would need steps too short to take.
+    floors: Vec<f64>,
     /// Every state in the solution that is being judged.
     states: Vec<f64>,
     /// How many times what is allowed an error has to be for the step to be
@@ -311,7 +315,8 @@ pub(super) struct Control<'a> {
 }
 
 impl<'a> Control<'a> {
-    pub(super) fn new(c: &'a Circuit, options: &'a Options) -> Control<'a> {
+    /// Control of a run that starts from solution `x`.
+    pub(super) fn new(c: &'a Circuit, options: &Options, x: &[f64]) -> Control<'a> {
         let voltages = (0..c.u.nodes.len()).map(|i| (i, INTERP_ABSTOL_V));
         let currents = c.u.branches.iter().map(|&(_, k)| (k, INTERP_ABSTOL_I));
         let mut voltage_states = c.u.nodes.len()..;
@@ -319,7 +324,16 @@ impl<'a> Control<'a> {
             Quantity::Voltage => voltage_states.next().unwrap_or(usize::MAX),
             _ => usize::MAX,
         };
+        let mut floors = Vec::new();
+        for (r, _) in c.reactive() {
+            r.capacitances(x, &mut floors);
+        }
+        for (floor, &q) in floors.iter_mut().zip(&c.states) {
+            let volts = lte_abstol(Quantity::Voltage, options);
+            *floor = (*floor * volts).max(lte_abstol(q, options));
+        }
         Control {
+            floors,
             state_bins: c.states.iter().map(state_bin).collect(),
             states: Vec::new(),
             differences: Vec::new(),
@@ -329,7 +343,6 @@ impl<'a> Control<'a> {
                 Engine::Fast => FAST_REJECT,
             },
             c,
-            options,
             lte_reltol: LTE_RELTOL.min(options.reltol),
             reported: voltages.chain(currents).collect(),
             bins: VoltageBins::new(options.vrefmin),
@@ -520,7 +533,7 @@ impl<'a> Control<'a> {
                 Quantity::Voltage => self.bins.reference(self.state_bins[j], peak),
                 _ => peak,
             };
-            let allowed = self.lte_reltol * reference + lte_abstol(c.states[j], self.options);
+            let allowed = self.lte_reltol * reference + self.floors[j];
             if lte / allowed > errors.ratio {
                 errors.ratio = lte / allowed;
                 errors.worst = Some(j);

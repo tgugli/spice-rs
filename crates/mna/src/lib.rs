@@ -43,6 +43,11 @@
 //! cancels exactly, and an answer that depends on the rounding of the values
 //! themselves is still refused.
 //!
+//! If that fails too, both are tried on a matrix balanced over many sweeps of
+//! its rows and columns ([`balance`]). One sweep isn't enough where unknowns are
+//! derivatives of each other, as in a transfer function of high order: at
+//! 1 GHz each is 1e10 times the last, and the last of ten looks like 0.
+//!
 //! The dense [`Lu`] is kept as a reference: the tests run the same checks
 //! on top of it and compare the two factorizations.
 
@@ -2004,9 +2009,23 @@ fn solve_cached(
                 | SolveError::Inaccurate { .. })
         )
     {
-        let extended = solve_once(sys, checks, &pattern, None, None, LinearSolver::Extended);
-        if extended.result.is_ok() {
-            solved = extended;
+        let mut inaccurate = matches!(solved.result, Err(SolveError::Inaccurate { .. }));
+        for (solver, scaling) in [
+            (LinearSolver::Extended, Scaling::Once),
+            (LinearSolver::Sparse, Scaling::Balanced),
+            (LinearSolver::Extended, Scaling::Balanced),
+        ] {
+            // An answer that depends on the rounding of the values does so in any
+            // units, so scaling is no cure for that.
+            if inaccurate && scaling == Scaling::Balanced {
+                break;
+            }
+            let again = solve_scaling(sys, checks, &pattern, None, None, solver, scaling);
+            if again.result.is_ok() {
+                solved = again;
+                break;
+            }
+            inaccurate |= matches!(again.result, Err(SolveError::Inaccurate { .. }));
         }
     }
     LAST.with(|last| {
@@ -2039,6 +2058,29 @@ fn solve_once(
     draft: Option<Draft>,
     solver: LinearSolver,
 ) -> Solved {
+    let scaling = Scaling::Once;
+    solve_scaling(sys, checks, pattern, last_lu, draft, solver, scaling)
+}
+
+/// How to scale the equations and the unknowns before factoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scaling {
+    /// By the largest entry of each row, and then of each column.
+    Once,
+    /// By [`balance`] first.
+    Balanced,
+}
+
+/// [`solve_once`] with a choice of scaling.
+fn solve_scaling(
+    sys: &System,
+    checks: Checks,
+    pattern: &Pattern,
+    last_lu: Option<Factors>,
+    draft: Option<Draft>,
+    solver: LinearSolver,
+    scaling: Scaling,
+) -> Solved {
     // The full solve of the system just solved unverified: finish checking
     // that answer, which is exactly what solving afresh would refine.
     if checks == Checks::All {
@@ -2062,6 +2104,7 @@ fn solve_once(
     let refined = refine(
         sys,
         pattern.assemble(sys),
+        scaling,
         |a: &Csc, rs: &[f64], cs: &[f64]| match solver {
             LinearSolver::Extended => factor_extended(sys, a, (rs, cs), pattern, last_lu),
             _ => factor(a, pattern, last_lu, solver),
@@ -2198,8 +2241,14 @@ fn solve_with<F: Factorization>(
     factor: impl FnOnce(&Csc) -> Result<F, SolveError>,
 ) -> (Checked, Option<F>) {
     let mut lu = None;
-    let result = refine(sys, a, |a: &Csc, _: &[f64], _: &[f64]| factor(a), &mut lu)
-        .and_then(|r| verify(sys, r, lu.as_ref().expect("refining factored")));
+    let result = refine(
+        sys,
+        a,
+        Scaling::Once,
+        |a: &Csc, _: &[f64], _: &[f64]| factor(a),
+        &mut lu,
+    )
+    .and_then(|r| verify(sys, r, lu.as_ref().expect("refining factored")));
     (result, lu)
 }
 
@@ -2245,12 +2294,63 @@ fn solve_scaled<F: Factorization>(lu: &F, rs: &[f64], cs: &[f64], rhs: &[f64]) -
     lu.solve(&rb).iter().zip(cs).map(|(y, s)| y * s).collect()
 }
 
+/// Scale the rows and columns of `a` by powers of two until the largest and the
+/// smallest entry of each are about as far from 1, and set `rowmax` to the
+/// largest of each row. Returns the scales of the rows and of the columns.
+fn balance(a: &mut Csc, rowmax: &mut [f64]) -> (Vec<f64>, Vec<f64>) {
+    const MOST_SWEEPS: usize = 200;
+    /// So that a scaled value stays finite, and its scale too after the last
+    /// equilibration.
+    const LARGEST: f64 = 450.0;
+    let n = rowmax.len();
+    let logs: Vec<f64> = a.val.iter().map(|v| v.abs().log2()).collect();
+    let mut scales = [vec![0.0_f64; n], vec![0.0_f64; n]];
+    for _ in 0..MOST_SWEEPS {
+        let mut change = 0.0_f64;
+        for side in 0..2 {
+            let mut ends = vec![(f64::INFINITY, f64::NEG_INFINITY); n];
+            for c in 0..n {
+                for k in a.col_ptr[c]..a.col_ptr[c + 1] {
+                    if logs[k].is_finite() {
+                        let at = [a.row_idx[k], c];
+                        let v = logs[k] + scales[1 - side][at[1 - side]];
+                        let (low, high) = &mut ends[at[side]];
+                        (*low, *high) = (low.min(v), high.max(v));
+                    }
+                }
+            }
+            for (s, (low, high)) in scales[side].iter_mut().zip(ends) {
+                let new = (-(low + high) / 2.0).clamp(-LARGEST, LARGEST);
+                if low.is_finite() {
+                    change = change.max((new - *s).abs());
+                    *s = new;
+                }
+            }
+        }
+        if change < 0.5 {
+            break;
+        }
+    }
+    let power = |s: &f64| 2.0_f64.powi(s.round() as i32);
+    let [rows, columns] = scales.map(|s| s.iter().map(power).collect::<Vec<f64>>());
+    rowmax.fill(0.0);
+    for (c, scale) in columns.iter().enumerate() {
+        for k in a.col_ptr[c]..a.col_ptr[c + 1] {
+            let r = a.row_idx[k];
+            a.val[k] = a.val[k] * rows[r] * scale;
+            rowmax[r] = larger(rowmax[r], a.val[k].abs());
+        }
+    }
+    (rows, columns)
+}
+
 /// The first part of [`solve`]'s checks: the non-finite and singular
 /// checks, equilibration, factoring (`factor` gets the equilibrated matrix
 /// and its row and column scales; the factorization is left in `keep`) and iterative refinement.
 fn refine<F: Factorization>(
     sys: &System,
     a: Csc,
+    scaling: Scaling,
     factor: impl FnOnce(&Csc, &[f64], &[f64]) -> Result<F, SolveError>,
     keep: &mut Option<F>,
 ) -> Result<Refined, SolveError> {
@@ -2280,7 +2380,8 @@ fn refine<F: Factorization>(
     if let Some(index) = rowmax.iter().position(|&m| m == 0.0) {
         return Err(SolveError::Singular { index });
     }
-    let rs: Vec<f64> = rowmax.into_iter().map(pow2_recip).collect();
+    let before = (scaling == Scaling::Balanced).then(|| balance(&mut scaled, &mut rowmax));
+    let mut rs: Vec<f64> = rowmax.into_iter().map(pow2_recip).collect();
     let mut cs = vec![0.0; n];
     for (c, s) in cs.iter_mut().enumerate() {
         let range = scaled.col_ptr[c]..scaled.col_ptr[c + 1];
@@ -2296,6 +2397,12 @@ fn refine<F: Factorization>(
         *s = pow2_recip(m);
         for v in column {
             *v *= *s;
+        }
+    }
+
+    if let Some((rows, columns)) = before {
+        for (s, b) in rs.iter_mut().zip(rows).chain(cs.iter_mut().zip(columns)) {
+            *s *= b;
         }
     }
 
@@ -2679,6 +2786,44 @@ mod tests {
     }
 
     #[test]
+    fn derivatives_of_high_order_are_solved() {
+        // 1 / (1 + s / w)^n as its chain of derivatives x, s x, s^2 x, ...
+        for (s, w, n) in [
+            (1e3, 1e6, 10),
+            (1e9, 1e6, 10),
+            (1e12, 1e9, 12),
+            (1e-3, 1e6, 12),
+        ] {
+            let mut sys = System::new(n);
+            for k in 0..n - 1 {
+                sys.add(Some(k), Some(k), s);
+                sys.add(Some(k), Some(k + 1), -1.0);
+            }
+            let mut coefficient = 1.0;
+            for k in 0..=n {
+                let (at, scale) = if k == n { (n - 1, s) } else { (k, 1.0) };
+                sys.add(Some(n - 1), Some(at), coefficient * scale);
+                coefficient *= (n - k) as f64 / (k + 1) as f64 / w;
+            }
+            sys.add_rhs(Some(n - 1), 1.0);
+            let x = solve(&sys).unwrap().x[0];
+            let want = (1.0 + s / w).powi(-(n as i32));
+            assert!((x / want - 1.0).abs() < 1e-9, "s = {s}: {x} not {want}");
+        }
+    }
+
+    #[test]
+    fn a_floating_part_is_singular_however_it_is_scaled() {
+        for g in [1e-30, 1e-12, 1e12] {
+            let mut sys = System::new(3);
+            sys.conductance(Some(0), None, 1.0);
+            sys.conductance(Some(1), Some(2), g);
+            sys.add_rhs(Some(0), 1.0);
+            assert!(matches!(solve(&sys), Err(SolveError::Singular { .. })));
+        }
+    }
+
+    #[test]
     fn non_finite_entries_are_rejected() {
         let a = matrix(&[&[f64::INFINITY]]);
         assert_eq!(
@@ -2827,12 +2972,12 @@ mod sparse_tests {
     }
 
     /// What [`solve`] gives for `sys` with nothing kept from another one: the
-    /// answer in `f64`, or in double-double if that is refused, or the first
+    /// answer in `f64`, or by the other ways if that is refused, or the first
     /// error.
     fn fresh(sys: &System) -> Result<Solution, SolveError> {
         solve_with_sparse_lu(sys).map(|(s, _)| s).or_else(|e| {
             LAST.with(|last| last.borrow_mut().take());
-            solve_with_solver(sys, LinearSolver::Extended).map_err(|_| e)
+            solve(sys).map_err(|_| e)
         })
     }
 
@@ -3606,7 +3751,9 @@ mod sparse_tests {
         let s = star(20);
         let mut lu = None;
         let factor = |a: &Csc, _: &[f64], _: &[f64]| Ok(BlockLu::factor(a).unwrap());
-        let mut r = refine(&s, s.assemble(), factor, &mut lu).ok().unwrap();
+        let mut r = refine(&s, s.assemble(), Scaling::Once, factor, &mut lu)
+            .ok()
+            .unwrap();
         let lu = lu.unwrap();
         r.correction = None;
         assert!(r.settled(&s, &lu));

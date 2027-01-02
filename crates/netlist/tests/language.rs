@@ -746,3 +746,44 @@ fn cards_reach_into_instances() {
     refused(&format!("{sub}.ic v(mid)=1"), 9, "no node named mid");
     refused(&format!("{sub}.dc r1 1 2 1"), 9, "no element named r1");
 }
+
+#[test]
+fn verilog_a_files_and_their_instances() {
+    let d = Dir::new(
+        "hdl",
+        &[
+            ("lib/a.va", ""),
+            ("lib/models.inc", ".hdl a.va\n.model rm MyRes(r=1k)\n"),
+            ("b//c.va", ""),
+        ],
+    );
+    // Once each, however often it is named, and relative to the file it is in.
+    let n = d
+        .read(
+            ".include lib/models.inc\n.hdl \"lib/a.va\" ; c\n.HDL b//c.va\nN1 a 0 b rm W=2u m = 2",
+        )
+        .unwrap();
+    let names: Vec<_> = n
+        .verilog_a
+        .iter()
+        .map(|f| f.path.file_name().unwrap())
+        .collect();
+    assert_eq!(names, ["a.va", "c.va"]);
+    assert_eq!(n.models["rm"].kind, "myres");
+    let card = &n.elements[0].card;
+    assert_eq!(card.nodes, ["a", "0", "b"]);
+    assert_eq!(card.model.as_deref(), Some("rm"));
+    let params = [("w".to_owned(), 2e-6), ("m".to_owned(), 2.0)];
+    assert_eq!(card.params, params);
+    // In a subcircuit, its nodes and model are the instance's.
+    let n = d
+        .read(".hdl lib/a.va\n.subckt s p\nN1 p mid rm\n.model rm myres\n.ends\nX1 a s")
+        .unwrap();
+    assert_eq!(n.elements[0].name, "n.x1.n1");
+    assert_eq!(n.elements[0].card.nodes, ["a", "x1.mid"]);
+
+    d.refused("R1 a 0 1\n.hdl none.va", 3, "none.va");
+    d.refused(".hdl", 2, ".hdl");
+    d.refused("N1 rm", 2, "model name");
+    d.refused("N1 a 0 rm\n.model rm myres", 3, "myres");
+}

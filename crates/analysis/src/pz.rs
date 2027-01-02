@@ -98,7 +98,8 @@ pub(crate) fn run(
             // Checked by name: a short delay's stamps are proportional to
             // frequency to within rounding at the frequencies below.
             return Err(error(format!(
-                "{} is a transmission line, which has no finite set of poles",
+                "{} is a transmission line or has another delay, so the circuit has no finite \
+                 set of poles",
                 e.name
             )));
         }

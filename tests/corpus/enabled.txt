@@ -101,3 +101,10 @@ jfet2
 # In crates/bsim3, on in tests of the whole workspace only.
 bsim3
 bsim4
+va
+va_time
+va_noise
+va_state
+va_delay
+va_transition
+va_slew

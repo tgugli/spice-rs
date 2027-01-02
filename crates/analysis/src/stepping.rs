@@ -220,7 +220,7 @@ mod tests {
 
     fn circuit(body: &str) -> (Circuit, Vec<Lin>) {
         let n = spice_netlist::parse(&format!("t\n{body}\n.end\n")).unwrap();
-        let c = Circuit::compile(&n).unwrap();
+        let c = Circuit::compile(&n, &Default::default()).unwrap();
         let lin = c.dc_stamps(DcMode::Op).unwrap();
         (c, lin)
     }

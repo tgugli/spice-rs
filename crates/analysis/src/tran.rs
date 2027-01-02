@@ -180,6 +180,8 @@ struct Stepper<'a> {
     samples: Samples,
     /// The length of the next step, before it is fitted to the breakpoints.
     h: f64,
+    /// The longest next step that the devices allow.
+    bound: f64,
     /// Whether the next step ends a ringing of the trapezoidal rule, or
     /// crosses a jump: the next segment starts after it.
     healing: bool,
@@ -229,6 +231,8 @@ impl<'a> Stepper<'a> {
         breaks.add(logs.take_echoes());
         let h = (tran.tstop / 100.0).min(tran.tstep) / 10.0;
         let samples = Samples::new(c, start.reported.as_deref().unwrap_or(&start.x));
+        let asked = c.approve(&start.eval)?;
+        breaks.add(asked.breakpoints);
         let now = State::new(c, start.x, &start.eval);
         Ok(Stepper {
             c,
@@ -236,8 +240,9 @@ impl<'a> Stepper<'a> {
             tran,
             h_max,
             h_min,
-            control: Control::new(c, options),
+            control: Control::new(c, options, &now.x),
             h: breaks.next().map_or(h, |next| h.min(0.1 * next)),
+            bound: asked.longest_step,
             breaks,
             segment: Segment::new(&now, &samples, &logs),
             now,
@@ -311,7 +316,7 @@ impl<'a> Stepper<'a> {
         // Fit the step to the breakpoint: land on it, or split the gap
         // evenly rather than leave a sliver.
         let left = next - t;
-        let mut h = self.h.min(self.h_max);
+        let mut h = self.h.min(self.h_max).min(self.bound);
         let hits = left <= h;
         if hits {
             h = left;
@@ -442,6 +447,9 @@ impl<'a> Stepper<'a> {
     fn accept(&mut self, mut trial: Trial, h: f64, jumps: bool) -> Result<(), SimError> {
         let (c, step) = (self.c, &trial.step);
         initial::accept(c, step, &trial.x, &trial.eval, &mut self.now.hist);
+        let asked = c.approve(&trial.eval)?;
+        self.bound = asked.longest_step;
+        self.breaks.add(asked.breakpoints);
         if step.method == Method::BackwardEuler && self.segment.len() == 2 {
             if let Some(points) = self.segment.last_two() {
                 sharpen_derivatives(&c.states, step.t, points, &mut self.now.hist);

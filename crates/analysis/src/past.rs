@@ -29,6 +29,7 @@ struct Log {
     /// The device's index in the circuit.
     device: usize,
     delay: f64,
+    longer_delays: Vec<f64>,
     /// Its quantities at each time point, one point after another.
     values: Vec<f64>,
     /// How many quantities it records.
@@ -72,6 +73,7 @@ impl Logs {
             d.delayed().map(|d| Log {
                 device,
                 delay: d.delay(),
+                longer_delays: d.longer_delays(),
                 values: Vec::new(),
                 width: 0,
                 peak: Vec::new(),
@@ -109,7 +111,9 @@ impl Logs {
             }
             if let Some(k) = corner {
                 if log.delay > 0.0 && log.turns(k, &self.times, self.h_max) {
-                    self.echoes.push(self.times[k] + log.delay);
+                    let delays = log.longer_delays.iter().chain([&log.delay]);
+                    self.echoes
+                        .extend(delays.map(|delay| self.times[k] + delay));
                 }
             }
         }
